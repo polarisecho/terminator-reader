@@ -186,7 +186,7 @@ const BBPANELDEF panelDefs[] = {
       0, 7, 21, 22, 3, 5, 0, u8Ink5V2Matrix, sizeof(u8Ink5V2Matrix), 16, -1600}, // BB_PANEL_INKPLATE5V2
 //4,3,5,9,6,10,7,11,  15,12,16,13,17,14,18,21
     {0, 0, 20000000, BB_PANEL_FLAG_NONE, {3,46,9,10, 11,12,13,14,   8,18,17,16, 15,7,6,5   }, 16, 1, 48, 45, 21, 7, 38,
-      47, 0, 40, 39, BB_NOT_USED, 0, 2, u8GrayMatrix, sizeof(u8GrayMatrix), 16, -1600}, // BB_PANEL_EPDIY_V7_16
+      47, 0, 40, 39, BB_NOT_USED, 0, 43, u8GrayMatrix, sizeof(u8GrayMatrix), 16, -1600}, // BB_PANEL_EPDIY_V7_16
 
     {0, 0, 26666666, BB_PANEL_FLAG_NONE, {5,6,7,15,16,17,18,8}, 8, 11, 45, 48, 41, 9, 42,
       4, 14, 39, 40, BB_NOT_USED, 0, 0, u8M5Matrix, sizeof(u8M5Matrix), 16, -1600}, // BB_PANEL_V7_RAW
