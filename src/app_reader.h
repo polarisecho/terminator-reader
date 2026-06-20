@@ -1,0 +1,36 @@
+#pragma once
+
+#include <stdint.h>
+#include <stddef.h>
+#include <stdbool.h>
+
+class FASTEPD;
+
+// ── 应用模式枚举 ──
+typedef enum {
+    APP_MODE_MENU     = 0,  // 主菜单
+    APP_MODE_READER   = 1,  // 文件浏览器
+    APP_MODE_BOOK_SET = 2,  // 阅读设置
+    APP_MODE_SET      = 3,  // 系统设置
+} AppMode;
+
+// ── 四个按钮的位定义（对应 t2_btnReadAll 返回值） ──
+// BTN1=bit3(0x08), BTN2=bit2(0x04), BTN3=bit1(0x02), BTN4=bit0(0x01)
+// 按下为 0
+#define BTN_UP    0x04  // BTN1
+#define BTN_DOWN  0x01  // BTN2
+#define BTN_OK    0x02  // BTN3
+#define BTN_BACK  0x08  // BTN4
+
+// ── 应用框架层（模式 + 按钮分发） ──
+
+// 初始化
+void app_reader_init(FASTEPD& disp);
+
+// 模式管理
+AppMode app_get_mode();
+void app_set_mode(AppMode mode);
+
+// 统一按钮入口
+// btn_state: t2_btnReadAll() 的返回值（4位，0=按下）
+void app_handle_btn(uint8_t btn_state);

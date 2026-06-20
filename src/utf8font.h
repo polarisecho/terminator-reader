@@ -4,6 +4,8 @@
 #include <stdint.h>
 #include <stddef.h>
 
+class FASTEPD;
+
 struct FontIndexHeader {
 	uint16_t version;        
 	uint16_t range_count;   //分段数量
@@ -41,6 +43,22 @@ bool utf8font_read_glyph(uint16_t cp, uint8_t* out_buf, size_t buf_len, GlyphInf
 // Optional global pixel callback for simple rendering.
 void utf8font_set_pixel_callback(void (*set_pixel)(int px, int py, uint8_t color));
 
+// Mode callback: returns current rendering mode (BB_MODE_1BPP=1, BB_MODE_4BPP=3, etc.)
+typedef int (*utf8font_get_mode_fn)(void);
+void utf8font_set_mode_callback(utf8font_get_mode_fn fn);
+
+// Rotation support: set rotation angle and native panel dimensions.
+// Must be called after epaper.setRotation() with matching values.
+void utf8font_set_display_rotation(int angle, int native_w, int native_h);
+
+// Universal: draws a single glyph into buffer, dispatching to 1bpp or 4bpp based on mode callback.
+uint8_t utf8font_draw_glyph_buf(uint16_t cp, int x, int y,
+                                uint8_t* buf, int buf_w, int buf_h);
+
+// Universal: draws a sentence into buffer, dispatching to 1bpp or 4bpp based on mode callback.
+void utf8font_drawSentance_buf(const char* str, int x, int y, int max_width, int line_height,
+                               uint8_t* buf, int buf_w, int buf_h);
+
 // Render a single glyph to a pixel callback. Returns advance width or 0 on failure.
 uint8_t utf8font_draw_glyph(uint16_t cp, int x, int y, void (*set_pixel)(int px, int py, uint8_t color));
 
@@ -53,3 +71,14 @@ uint8_t utf8font_draw_glyph_4bpp(uint16_t cp, int x, int y,
 								 
 void utf8font_drawSentance_4bpp(const char* str, int x, int y, int max_width, int line_height,
                                 uint8_t* buf, int buf_w, int buf_h) ;
+
+// Render a single glyph into a 1bpp buffer (8 pixels per byte, MSB first).
+// Source glyph data is 4bpp; pixels > 2 are rendered as 1 (colored), ≤ 2 as 0 (white).
+uint8_t utf8font_draw_glyph_1bpp(uint16_t cp, int x, int y,
+                                 uint8_t* buf, int buf_w, int buf_h);
+
+void utf8font_drawSentance_1bpp(const char* str, int x, int y, int max_width, int line_height,
+                                uint8_t* buf, int buf_w, int buf_h) ;
+
+// 从 SD 卡加载 BMP 并绘制到屏幕
+bool load_bmp_from_sd(FASTEPD& disp, const char* path, int x, int y, int fg, int bg);

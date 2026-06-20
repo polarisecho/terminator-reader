@@ -6,11 +6,16 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "esp_heap_caps.h"
+#include "FastEPD.h"
 
 static uint8_t* g_font_index = nullptr;
 static size_t g_font_index_size = 0;
 static FILE* g_font_data = nullptr;
 static void (*g_set_pixel)(int px, int py, uint8_t color) = nullptr;
+static utf8font_get_mode_fn g_get_mode = nullptr;
+static int g_rotation = 0;
+static int g_native_width = 0;
+static int g_native_height = 0;
 static char g_font_path[128] = {0};
 
 // 从 SD 读取 .fdx 索引到 PSRAM，后续所有查表都只用内存
@@ -235,13 +240,61 @@ uint8_t utf8font_draw_glyph_at(uint16_t cp, int x, int y) {
     return utf8font_draw_glyph(cp, x, y, g_set_pixel);
 }
 
+// 旋转支持：设置旋转角度和本地分辨率
+void utf8font_set_display_rotation(int angle, int native_w, int native_h) {
+    g_rotation = angle % 360;
+    if (g_rotation % 90 != 0) g_rotation = 0;
+    g_native_width = native_w;
+    g_native_height = native_h;
+}
+
+// 将逻辑坐标 (lx,ly) 变换为本地位图坐标 (nx,ny)
+static inline void logical_to_native(int lx, int ly, int logical_w, int logical_h,
+                                     int* nx, int* ny) {
+    switch (g_rotation) {
+        case 0:
+            *nx = lx;
+            *ny = ly;
+            break;
+        case 90:
+            *nx = ly;
+            *ny = logical_w - 1 - lx;
+            break;
+        case 180:
+            *nx = logical_w - 1 - lx;
+            *ny = logical_h - 1 - ly;
+            break;
+        case 270:
+            *nx = logical_h - 1 - ly;
+            *ny = lx;
+            break;
+        default:
+            *nx = lx;
+            *ny = ly;
+            break;
+    }
+}
+
 // 将字形直接写入 4bpp 帧缓冲（2 像素/字节，高 nibble 为左像素）
 uint8_t utf8font_draw_glyph_4bpp(uint16_t cp, int x, int y,
                                  uint8_t* buf, int buf_w, int buf_h) {
     if (!buf || buf_w <= 0 || buf_h <= 0) return 0;
     const FontIndexHeader* hdr = utf8font_header();
+    if (!hdr) return 0;
+
+    // 空格：渲染宽度为字体高度的一半，不绘制任何像素
+    if (cp == 0x20) {
+        return hdr->glyph_height / 2;
+    }
+    // 制表符：渲染宽度为字体高度的两倍，对齐到制表位（从x=0开始计算）
+    if (cp == 0x09) {
+        int tab_width = hdr->glyph_height * 2;
+        if (tab_width <= 0) tab_width = 1;
+        return tab_width - (x % tab_width);
+    }
+
     const GlyphInfo* gi = utf8font_find_glyph(cp);
-    if (!hdr || !gi || gi->data_size == 0) return 0;
+    if (!gi || gi->data_size == 0) return 0;
 
     uint8_t* glyph_buf = (uint8_t*)ps_malloc(gi->data_size);
     if (!glyph_buf) return 0;
@@ -253,7 +306,8 @@ uint8_t utf8font_draw_glyph_4bpp(uint16_t cp, int x, int y,
     int w = gi->glyph_width;
     int h = hdr->glyph_height;
     int src_pitch = (w + 1) / 2;
-    int dst_pitch = (buf_w + 1) / 2;
+    int native_w = (g_native_width > 0) ? g_native_width : buf_w;
+    int dst_pitch = (native_w + 1) / 2;
 
     for (int row = 0; row < h; row++) {
         int py = y + row + gi->glyph_offset_height;
@@ -265,9 +319,21 @@ uint8_t utf8font_draw_glyph_4bpp(uint16_t cp, int x, int y,
             uint8_t v = s[col >> 1];
             uint8_t pix = (col & 1) ? (v & 0x0F) : (v >> 4);
 
-            int di = (py * dst_pitch) + (px >> 1);
+            int nx, ny;
+            logical_to_native(px, py, buf_w, buf_h, &nx, &ny);
+            if (nx < 0 || nx >= native_w || ny < 0 || ny >= g_native_height) continue;
+
+            int di = (ny * dst_pitch) + (nx >> 1);
             uint8_t d = buf[di];
-            if (px & 1) {
+            // nibble 分配跟随 FastEPD 旋转规则
+            int low_nibble;
+            switch (g_rotation) {
+                case 90:  low_nibble = (py & 1); break;
+                case 180: low_nibble = !(px & 1); break;
+                case 270: low_nibble = !(py & 1); break;
+                default:  low_nibble = (px & 1); break;  // 0°
+            }
+            if (low_nibble) {
                 d = (d & 0xF0) | (pix & 0x0F);
             } else {
                 d = (d & 0x0F) | (pix << 4);
@@ -278,6 +344,140 @@ uint8_t utf8font_draw_glyph_4bpp(uint16_t cp, int x, int y,
 
     free(glyph_buf);
     return gi->advance_width;
+}
+
+// 将字形写入 1bpp 帧缓冲（8像素/字节，MSB优先）
+// 源字形数据为4bpp，像素值 > 2 渲染为1（有色），≤ 2 渲染为0（白色）
+uint8_t utf8font_draw_glyph_1bpp(uint16_t cp, int x, int y,
+                                 uint8_t* buf, int buf_w, int buf_h) {
+    if (!buf || buf_w <= 0 || buf_h <= 0) return 0;
+    const FontIndexHeader* hdr = utf8font_header();
+    if (!hdr) return 0;
+
+    // 空格：渲染宽度为字体高度的一半，不绘制任何像素
+    if (cp == 0x20) {
+        return hdr->glyph_height / 2;
+    }
+    // 制表符：渲染宽度为字体高度的两倍，对齐到制表位（从x=0开始计算）
+    if (cp == 0x09) {
+        int tab_width = hdr->glyph_height * 2;
+        if (tab_width <= 0) tab_width = 1;
+        return tab_width - (x % tab_width);
+    }
+
+    const GlyphInfo* gi = utf8font_find_glyph(cp);
+    if (!gi || gi->data_size == 0) return 0;
+
+    uint8_t* glyph_buf = (uint8_t*)ps_malloc(gi->data_size);
+    if (!glyph_buf) return 0;
+    if (!utf8font_read_glyph(cp, glyph_buf, gi->data_size, nullptr)) {
+        free(glyph_buf);
+        return 0;
+    }
+
+    int w = gi->glyph_width;
+    int h = hdr->glyph_height;
+    int src_pitch = (w + 1) / 2;       // 源数据：4bpp，2像素/字节
+    int native_w = (g_native_width > 0) ? g_native_width : buf_w;
+    int dst_pitch = (native_w + 7) / 8;   // 目标缓冲：1bpp，8像素/字节
+
+    for (int row = 0; row < h; row++) {
+        int py = y + row + gi->glyph_offset_height;
+        if (py < 0 || py >= buf_h) continue;
+        const uint8_t* s = glyph_buf + row * src_pitch;
+        for (int col = 0; col < w; col++) {
+            int px = x + col + gi->glyph_offset_width;
+            if (px < 0 || px >= buf_w) continue;
+            uint8_t v = s[col >> 1];
+            uint8_t pix = (col & 1) ? (v & 0x0F) : (v >> 4);
+
+            int nx, ny;
+            logical_to_native(px, py, buf_w, buf_h, &nx, &ny);
+            if (nx < 0 || nx >= native_w || ny < 0 || ny >= g_native_height) continue;
+
+            int di = (ny * dst_pitch) + (nx >> 3);
+            // mask 跟随 FastEPD 旋转规则
+            uint8_t mask;
+            switch (g_rotation) {
+                case 90:  mask = 0x80 >> (py & 7); break;
+                case 180: mask = 1 << (px & 7);    break;
+                case 270: mask = 1 << (py & 7);    break;
+                default:  mask = 0x80 >> (px & 7); break;  // 0°
+            }
+            if (pix > 2) {
+                buf[di] |= mask;   // 有色
+            } else {
+                buf[di] &= ~mask;  // 白色
+            }
+        }
+    }
+
+    free(glyph_buf);
+    return gi->advance_width;
+}
+
+void utf8font_drawSentance_1bpp(const char* str, int x, int y, int max_width, int line_height,
+                                uint8_t* buf, int buf_w, int buf_h) {
+    const char* p = str;
+    int cur_x = x;
+    int cur_y = y;
+    while (*p) {
+        if (*p == '\n') {
+            cur_x = x;
+            cur_y += line_height;
+            p++;
+            continue;
+        }
+        uint8_t len = utf8_char_length((uint8_t)*p);
+        if (len == 0) {
+            p++;
+            continue;
+        }
+        uint16_t cp = decode_utf8_to_codepoint(p, len);
+        int adv = utf8font_draw_glyph_1bpp(cp, cur_x, cur_y, buf, buf_w, buf_h);
+        if (adv > 0) {
+            if (cur_x + adv > max_width && cur_x > x) {
+                cur_x = x;
+                cur_y += line_height;
+                adv = utf8font_draw_glyph_1bpp(cp, cur_x, cur_y, buf, buf_w, buf_h);
+            }
+            cur_x += adv;
+        }
+        p += len;
+    }
+}
+
+void utf8font_set_mode_callback(utf8font_get_mode_fn fn) {
+    g_get_mode = fn;
+}
+
+// 万能入口：根据模式回调自动分发到 1bpp 或 4bpp 绘制
+uint8_t utf8font_draw_glyph_buf(uint16_t cp, int x, int y,
+                                uint8_t* buf, int buf_w, int buf_h) {
+    if (!g_get_mode) {
+        // 未设置模式回调，默认用 4bpp
+        return utf8font_draw_glyph_4bpp(cp, x, y, buf, buf_w, buf_h);
+    }
+    int mode = g_get_mode();
+    if (mode == 1) { // BB_MODE_1BPP
+        return utf8font_draw_glyph_1bpp(cp, x, y, buf, buf_w, buf_h);
+    }
+    // 默认 4bpp（BB_MODE_4BPP=3 或其他）
+    return utf8font_draw_glyph_4bpp(cp, x, y, buf, buf_w, buf_h);
+}
+
+void utf8font_drawSentance_buf(const char* str, int x, int y, int max_width, int line_height,
+                               uint8_t* buf, int buf_w, int buf_h) {
+    if (!g_get_mode) {
+        utf8font_drawSentance_4bpp(str, x, y, max_width, line_height, buf, buf_w, buf_h);
+        return;
+    }
+    int mode = g_get_mode();
+    if (mode == 1) { // BB_MODE_1BPP
+        utf8font_drawSentance_1bpp(str, x, y, max_width, line_height, buf, buf_w, buf_h);
+    } else {
+        utf8font_drawSentance_4bpp(str, x, y, max_width, line_height, buf, buf_w, buf_h);
+    }
 }
 
 void utf8font_drawSentance_4bpp(const char* str, int x, int y, int max_width, int line_height,
@@ -311,4 +511,32 @@ void utf8font_drawSentance_4bpp(const char* str, int x, int y, int max_width, in
         }
         p += len;
     }
+}
+
+// 从 SD 卡读取 BMP 文件并加载到屏幕缓冲区
+bool load_bmp_from_sd(FASTEPD& disp, const char* path, int x, int y, int fg, int bg) {
+    if (!path || !path[0]) return false;
+    FILE* f = fopen(path, "rb");
+    if (!f) return false;
+    fseek(f, 0, SEEK_END);
+    long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    if (size <= 0) {
+        fclose(f);
+        return false;
+    }
+    uint8_t* buf = (uint8_t*)malloc((size_t)size);
+    if (!buf) {
+        fclose(f);
+        return false;
+    }
+    size_t n = fread(buf, 1, (size_t)size, f);
+    fclose(f);
+    if (n != (size_t)size) {
+        free(buf);
+        return false;
+    }
+    int rc = disp.loadBMP(buf, x, y, fg, bg);
+    free(buf);
+    return rc == BBEP_SUCCESS;
 }
