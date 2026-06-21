@@ -11,6 +11,13 @@ static int g_x = 0, g_y = 0, g_max_w = 0, g_line_h = 0;
 static int g_select = 0;
 static int g_page = 0;
 static int g_per_page = 20;
+static bool g_use_1bpp = true;
+
+// 左侧光标条
+static int bar_x() { return g_x-10; }
+static int bar_w() { int w = g_line_h * 6 / 10;  return w; }
+static int bar_y(int idx, int page) { return g_y + g_line_h + (idx - page * g_per_page) * g_line_h; }
+static void draw_bar(int idx, int page, uint8_t c) { g_disp->fillRect(bar_x(), bar_y(idx, page), bar_w(), g_line_h, c); }
 
 static void format_size(char* out, size_t out_sz, size_t bytes) {
     if (bytes < 1024) {
@@ -47,9 +54,9 @@ static void render_list() {
             if (!e) continue;
             char line[300], sz[32];
             format_size(sz, sizeof(sz), e->size);
-            const char* m = (i == g_select) ? ">" : " ";
-            if (e->is_dir) snprintf(line, sizeof(line), "%s [%s]", m, e->name);
-            else snprintf(line, sizeof(line), "%s %s  %s", m, e->name, sz);
+            const char* m = " ";
+            if (e->is_dir) snprintf(line, sizeof(line), "%s[%s]", m, e->name);
+            else snprintf(line, sizeof(line), "%s%s  %s", m, e->name, sz);
             utf8font_drawSentance_buf(line, g_x, cur_y, g_max_w, g_line_h, buf, w, h);
             cur_y += g_line_h;
             if (cur_y + g_line_h > h) break;
@@ -64,17 +71,38 @@ static void render_list() {
     utf8font_drawSentance_buf(st, g_x, h-g_line_h, g_max_w, g_line_h, buf, w, h);
 }
 
+static int g_select_prev = 0;
+
 static void refresh_full() {
     if (!g_disp) return;
+    g_disp->setMode(BB_MODE_4BPP);
     g_disp->fillScreen(0x0F);
+    if (g_use_1bpp) g_disp->setMode(BB_MODE_1BPP);
     render_list();
-    g_disp->fullUpdate(false, false);  // 不用默认CLEAR_SLOW，减少连续刷新残影
+    draw_bar(g_select, g_page, g_use_1bpp ? BBEP_BLACK : 0x00);
+    g_select_prev = g_select;
+    g_disp->fullUpdate(false, false);
 }
 
 static void refresh_partial() {
-    // partialUpdate 仅支持 1BPP 且 row 为 native 坐标
-    // 当前用 4BPP + rotation，直接用全刷代替
-    refresh_full();
+    if (!g_disp) return;
+    g_disp->setMode(BB_MODE_1BPP);
+    draw_bar(g_select_prev, g_page, BBEP_WHITE);
+    draw_bar(g_select, g_page, BBEP_BLACK);
+
+    int s, e, rot = g_disp->getRotation();
+    if (rot == 0) {
+        int y0 = bar_y(g_select_prev, g_page);
+        int y1 = bar_y(g_select, g_page);
+        s = (y0 < y1 ? y0 : y1);
+        e = (y0 < y1 ? y1 : y0) + g_line_h - 1;
+    } else {
+        int lw = g_disp->width();
+        s = lw - bar_x() - bar_w() - 1;
+        e = lw - bar_x();
+    }
+    g_disp->partialUpdate(false, s, e);
+    g_select_prev = g_select;
 }
 
 void menu_reader_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
@@ -104,6 +132,7 @@ bool menu_reader_up() {
 void menu_reader_select_prev() {
     int n = sd_dir_count(); if (n<=0) return;
     int op = g_page;
+    g_select_prev = g_select;
     if (g_select>0) g_select--; else g_select=n-1;
     if (g_select < g_page*g_per_page) g_page = g_select/g_per_page;
     (g_page!=op) ? refresh_full() : refresh_partial();
@@ -112,10 +141,18 @@ void menu_reader_select_prev() {
 void menu_reader_select_next() {
     int n = sd_dir_count(); if (n<=0) return;
     int op = g_page;
+    g_select_prev = g_select;
     if (g_select<n-1) g_select++; else g_select=0;
     if (g_select >= (g_page+1)*g_per_page) g_page = g_select/g_per_page;
     (g_page!=op) ? refresh_full() : refresh_partial();
 }
+
+// 切换 1bpp / 4bpp 渲染模式，强制全刷
+void menu_reader_toggle_mode() {
+    g_use_1bpp = !g_use_1bpp;
+    refresh_full();
+}
+bool menu_reader_is_1bpp() { return g_use_1bpp; }
 
 void menu_reader_page_up() {
     if (g_page>0) { g_page--; g_select=g_page*g_per_page; }

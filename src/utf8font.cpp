@@ -404,7 +404,7 @@ uint8_t utf8font_draw_glyph_1bpp(uint16_t cp, int x, int y,
                 case 270: mask = 1 << (py & 7);    break;
                 default:  mask = 0x80 >> (px & 7); break;  // 0°
             }
-            if (pix > 2) {
+            if (pix > 13) {
                 buf[di] |= mask;   // 有色
             } else {
                 buf[di] &= ~mask;  // 白色

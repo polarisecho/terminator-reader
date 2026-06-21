@@ -103,7 +103,7 @@ void loop() {
 
   epaper.clearWhite(false); // 上电后先清屏并同步缓冲区
   Serial.printf(" clear: %lu ms\n", millis());
-  epaper.setMode(BB_MODE_4BPP);
+  epaper.setMode(BB_MODE_1BPP);
 
   //epaper.fillScreen(0x0f);
 
@@ -125,9 +125,17 @@ void loop() {
 
 
   app_reader_init(epaper);
-  menu_reader_init(epaper, 20, 20, epaper.width() - 40, 100);
+  menu_reader_init(epaper, 40, 20, epaper.width() - 40, 100);
+  if(!menu_reader_is_1bpp())
+  {
+    menu_reader_toggle_mode();
+  }
   menu_reader_open("/");
+  sysmode_handle_btn();
   LED_OFF;
+  epaper.fullUpdate(false,false);
+  epaper.fillRect(0, 0, epaper.width(), epaper.height()/2, 0x01); // 
+  epaper.fullUpdate(false,false); 
   while (1) 
   {
     // // 在进入睡眠前使能唤醒源

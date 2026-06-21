@@ -28,6 +28,10 @@ void menu_reader_page_up();
 void menu_reader_page_down();
 void menu_reader_goto_page(int page);
 
+// 切换 1bpp/4bpp 渲染模式
+void menu_reader_toggle_mode();
+bool menu_reader_is_1bpp();
+
 // 查询
 int  menu_reader_selected_index();
 const char* menu_reader_selected_path();

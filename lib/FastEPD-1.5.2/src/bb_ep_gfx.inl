@@ -200,6 +200,10 @@ const uint8_t ucSmallFont[] PROGMEM = {
     0x02,0x01,0x02,0x01,0x00,
     0x3c,0x26,0x23,0x26,0x3c};
 
+
+
+
+
 void bbepFillScreen(FASTEPDSTATE *pState, uint8_t u8Color)
 {
     int iPitch;
@@ -1866,7 +1870,7 @@ int iPitch;
     }
 
     if (pBBEP->mode == BB_MODE_1BPP) {
-        iPitch = pBBEP->width / 8;
+        iPitch = pBBEP->native_width / 8;
         for (ty=y; ty<y+h; ty++) {
             s = pBBEP->pCurrent;
             s += (ty * iPitch) + (x >> 3);
