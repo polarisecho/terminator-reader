@@ -18,6 +18,91 @@ static int g_native_width = 0;
 static int g_native_height = 0;
 static char g_font_path[128] = {0};
 
+// ── 字形缓存（按字节预算的 LRU 双向链表） ──
+#define GLYPH_CACHE_MAX_BYTES (512 * 1024)  // 512KB 上限
+
+typedef struct GlyphCacheEntry {
+    uint16_t cp;
+    uint16_t data_size;
+    uint8_t* data;                  // ps_malloc 的字形位图
+    struct GlyphCacheEntry* prev;
+    struct GlyphCacheEntry* next;
+} GlyphCacheEntry;
+
+static GlyphCacheEntry* g_cache_head = nullptr;  // 最近使用 (MRU)
+static GlyphCacheEntry* g_cache_tail = nullptr;  // 最久未用 (LRU)
+static size_t g_cache_bytes = 0;
+
+// 将节点移到链表头部（标记为最近使用）
+static void cache_move_to_head(GlyphCacheEntry* e) {
+    if (e == g_cache_head) return;
+    // 从当前位置摘除
+    if (e->prev) e->prev->next = e->next;
+    if (e->next) e->next->prev = e->prev;
+    if (e == g_cache_tail) g_cache_tail = e->prev;
+    // 插入头部
+    e->prev = nullptr;
+    e->next = g_cache_head;
+    if (g_cache_head) g_cache_head->prev = e;
+    g_cache_head = e;
+    if (!g_cache_tail) g_cache_tail = e;
+}
+
+// 淘汰最旧的节点，直到缓存字节数 <= max_bytes
+static void cache_evict(size_t max_bytes) {
+    while (g_cache_tail && g_cache_bytes > max_bytes) {
+        GlyphCacheEntry* victim = g_cache_tail;
+        // 摘除尾节点
+        g_cache_tail = victim->prev;
+        if (g_cache_tail) g_cache_tail->next = nullptr;
+        else g_cache_head = nullptr;
+        // 释放
+        g_cache_bytes -= victim->data_size;
+        free(victim->data);
+        free(victim);
+    }
+}
+
+static uint8_t* glyph_cache_get(uint16_t cp, uint16_t* out_size) {
+    for (GlyphCacheEntry* e = g_cache_head; e; e = e->next) {
+        if (e->cp == cp && e->data) {
+            cache_move_to_head(e);
+            *out_size = e->data_size;
+            return e->data;
+        }
+    }
+    return nullptr;
+}
+
+static void glyph_cache_put(uint16_t cp, uint8_t* data, uint16_t size) {
+    // 如果已存在同码点，先删旧
+    for (GlyphCacheEntry* e = g_cache_head; e; e = e->next) {
+        if (e->cp == cp && e->data) {
+            g_cache_bytes -= e->data_size;
+            free(e->data);
+            e->data = data;
+            e->data_size = size;
+            g_cache_bytes += size;
+            cache_move_to_head(e);
+            cache_evict(GLYPH_CACHE_MAX_BYTES);
+            return;
+        }
+    }
+    // 新建节点（节点本身用 malloc，字形位图已在 PSRAM）
+    GlyphCacheEntry* e = (GlyphCacheEntry*)malloc(sizeof(GlyphCacheEntry));
+    if (!e) { free(data); return; }
+    e->cp = cp;
+    e->data_size = size;
+    e->data = data;
+    e->prev = nullptr;
+    e->next = g_cache_head;
+    if (g_cache_head) g_cache_head->prev = e;
+    g_cache_head = e;
+    if (!g_cache_tail) g_cache_tail = e;
+    g_cache_bytes += size;
+    cache_evict(GLYPH_CACHE_MAX_BYTES);
+}
+
 // 从 SD 读取 .fdx 索引到 PSRAM，后续所有查表都只用内存
 static bool load_font_index_internal(const char* idx_path) {
     FILE* f = fopen(idx_path, "rb");
@@ -75,6 +160,8 @@ bool utf8font_init(const char* idx_path, const char* fnt_path) {
     return true;
 }
 
+static void glyph_cache_clear();  // 前向声明
+
 // 释放字库资源
 void utf8font_deinit() {
     if (g_font_data) {
@@ -86,6 +173,7 @@ void utf8font_deinit() {
         g_font_index = nullptr;
         g_font_index_size = 0;
     }
+    glyph_cache_clear();
     g_font_path[0] = 0;
 }
 
@@ -184,7 +272,7 @@ uint8_t get_glyph_adv_width(uint16_t cp) {
     return gi->advance_width;
 }
 
-// 从 .fnt 读取某个字形的 4bpp 位图数据
+// 从 .fnt 读取某个字形的 4bpp 位图数据（带缓存）
 bool utf8font_read_glyph(uint16_t cp, uint8_t* out_buf, size_t buf_len, GlyphInfo* out_info) {
     const GlyphInfo* gi = utf8font_find_glyph(cp);
     if (!gi || gi->data_size == 0 || !g_font_data) return false;
@@ -193,9 +281,40 @@ bool utf8font_read_glyph(uint16_t cp, uint8_t* out_buf, size_t buf_len, GlyphInf
     if (out_info) {
         *out_info = *gi;
     }
+
+    // 查缓存
+    uint16_t sz;
+    uint8_t* cached = glyph_cache_get(cp, &sz);
+    if (cached && sz == gi->data_size) {
+        memcpy(out_buf, cached, sz);
+        return true;
+    }
+
+    // 缓存未命中，从SD读取
     if (fseek(g_font_data, gi->data_offset, SEEK_SET) != 0) return false;
     size_t n = fread(out_buf, 1, gi->data_size, g_font_data);
-    return n == gi->data_size;
+    if (n != gi->data_size) return false;
+
+    // 存入缓存
+    uint8_t* copy = (uint8_t*)ps_malloc(gi->data_size);
+    if (copy) {
+        memcpy(copy, out_buf, gi->data_size);
+        glyph_cache_put(cp, copy, gi->data_size);
+    }
+    return true;
+}
+
+static void glyph_cache_clear() {
+    GlyphCacheEntry* e = g_cache_head;
+    while (e) {
+        GlyphCacheEntry* next = e->next;
+        if (e->data) free(e->data);
+        free(e);
+        e = next;
+    }
+    g_cache_head = nullptr;
+    g_cache_tail = nullptr;
+    g_cache_bytes = 0;
 }
 
 // 设置像素回调，用于简化绘制入口

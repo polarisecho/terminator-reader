@@ -92,13 +92,38 @@ static int jpeg_draw(JPEGDRAW* pDraw) {
   for (int row = 0; row < h; row++) {
     int dy = start_y + row;
     if (dy < 0 || dy >= ctx->buf_h) continue;
-    const uint8_t* s = src + (row * w);
-    for (int col = 0; col < w; col++) {
-      int dx = start_x + col;
-      if (dx < 0 || dx >= ctx->buf_w) continue;
-      uint8_t gray = s[col];
-      uint8_t pix = map_gray_to_4bpp(gray);
-      set_4bpp_pixel(ctx->buffer, ctx->buf_w, dx, dy, pix);
+    if (pDraw->iBpp == 16) {
+      // RGB565：2 字节/像素
+      const uint16_t* s16 = (const uint16_t*)(src + row * w * 2);
+      for (int col = 0; col < w; col++) {
+        int dx = start_x + col;
+        if (dx < 0 || dx >= ctx->buf_w) continue;
+        uint8_t gray = rgb565_to_gray(s16[col]);
+        uint8_t pix = map_gray_to_4bpp(gray);
+        set_4bpp_pixel(ctx->buffer, ctx->buf_w, dx, dy, pix);
+      }
+    } else if (pDraw->iBpp == 24) {
+      // RGB888：3 字节/像素
+      const uint8_t* s24 = src + row * w * 3;
+      for (int col = 0; col < w; col++) {
+        int dx = start_x + col;
+        if (dx < 0 || dx >= ctx->buf_w) continue;
+        uint8_t r = s24[col * 3];
+        uint8_t g = s24[col * 3 + 1];
+        uint8_t b = s24[col * 3 + 2];
+        uint8_t gray = (uint8_t)((r * 30 + g * 59 + b * 11) / 100);
+        uint8_t pix = map_gray_to_4bpp(gray);
+        set_4bpp_pixel(ctx->buffer, ctx->buf_w, dx, dy, pix);
+      }
+    } else {
+      // 8-bit 灰度：1 字节/像素
+      const uint8_t* s = src + (row * w);
+      for (int col = 0; col < w; col++) {
+        int dx = start_x + col;
+        if (dx < 0 || dx >= ctx->buf_w) continue;
+        uint8_t pix = map_gray_to_4bpp(s[col]);
+        set_4bpp_pixel(ctx->buffer, ctx->buf_w, dx, dy, pix);
+      }
     }
   }
   return 1;
@@ -219,16 +244,22 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path, int x, int y) {
       delete jpg;
       return false;
     }
-    int rc = jpg->decodeDither(x, y, dither, JPEG_LUMA_ONLY);
-    if (rc != JPEG_SUCCESS) {
-      Serial.printf("img: decode dither error %d\n", jpg->getLastError());
+    int rc = jpg->decodeDither(x, y, dither, 0);
+    if (rc == 0) {
+      Serial.printf("img: dither fail rc=%d err=%d w=%d h=%d\n",
+                    rc, jpg->getLastError(), jpg->getWidth(), jpg->getHeight());
     }
     free(dither);
   } else {
-    jpg->setPixelType(EIGHT_BIT_GRAYSCALE);
-    int rc = jpg->decode(x, y, JPEG_LUMA_ONLY);
-    if (rc != JPEG_SUCCESS) {
-      Serial.printf("img: decode error %d\n", jpg->getLastError());
+    jpg->setPixelType(EIGHT_BIT_GRAYSCALE);  // 输出 8bpp 灰度
+    int rc = jpg->decode(x, y, 0);
+    if (rc == 0) {  // decode() 返回 1=成功 0=失败
+      Serial.printf("img: decode fail rc=%d err=%d w=%d h=%d bpp=%d\n",
+                    rc, jpg->getLastError(), jpg->getWidth(), jpg->getHeight(),
+                    jpg->getBpp());
+      jpg->close();
+      delete jpg;
+      return false;
     }
   }
 
@@ -322,4 +353,114 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path, int x, int y) {
   png->close();
   delete png;
   return rc == PNG_SUCCESS;
+}
+
+// ═══════════════════════════════════════════════════
+//  JPG 缓存显示（temp 目录，防重名双层路径）
+// ═══════════════════════════════════════════════════
+
+#include <sys/stat.h>
+#include <string.h>
+#include <SD_MMC.h>
+#include "esp_heap_caps.h"
+
+// 缓存文件头（6 字节）
+#pragma pack(push, 1)
+struct TmpHdr {
+    uint16_t w;
+    uint16_t h;
+    uint16_t bpp;   // 固定 4
+};
+#pragma pack(pop)
+
+// /sdcard/a/b/c.jpg → /sdcard/temp/a/b/c.jpg.tmp
+static bool make_cache_path(const char* src, char* out, size_t out_sz) {
+    const char* pre = "/sdcard/";
+    size_t plen = strlen(pre);
+    if (strncmp(src, pre, plen) != 0) return false;
+    int n = snprintf(out, out_sz, "/sdcard/temp/%s.tmp", src + plen);
+    return n > 0 && (size_t)n < out_sz;
+}
+
+// 递归创建目录 (跳过 /sdcard 前缀)
+static void mkdir_p(const char* path) {
+    char tmp[512];
+    strncpy(tmp, path, sizeof(tmp) - 1);
+    tmp[sizeof(tmp) - 1] = 0;
+    for (char* p = tmp + 8; *p; p++) {  // 跳过 "/sdcard/"
+        if (*p == '/') {
+            *p = 0;
+            if (!SD_MMC.exists(tmp)) SD_MMC.mkdir(tmp);
+            *p = '/';
+        }
+    }
+    // 最后一级（路径末尾无 '/'）
+    if (!SD_MMC.exists(tmp)) SD_MMC.mkdir(tmp);
+}
+
+bool img_show_jpg_cached(FASTEPD& disp, const char* jpg_path) {
+    if (!jpg_path || !jpg_path[0]) return false;
+
+    char cpath[512];
+    if (!make_cache_path(jpg_path, cpath, sizeof(cpath))) return false;
+
+    uint8_t* scr   = disp.currentBuffer();
+    int      scr_w = disp.width();
+    int      scr_h = disp.height();
+
+    // ── 1. 尝试读取缓存 ──
+    FILE* fc = fopen(cpath, "rb");
+    if (fc) {
+        TmpHdr hdr;
+        if (fread(&hdr, sizeof(hdr), 1, fc) == 1 && hdr.bpp == 4) {
+            size_t data_sz = (size_t)((hdr.w + 1) / 2) * hdr.h;
+            uint8_t* data = (uint8_t*)ps_malloc(data_sz);
+            if (data && fread(data, 1, data_sz, fc) == data_sz) {
+                fclose(fc);
+
+                // 居中 blit（4bpp，源和目标都已对齐偶数 x）
+                int dx = ((scr_w - hdr.w) / 2) & ~1;  // 偶数对齐
+                int dy = (scr_h - hdr.h) / 2;
+                if (dx < 0) dx = 0;
+                if (dy < 0) dy = 0;
+                int cw = (hdr.w > scr_w) ? scr_w : hdr.w;
+                int ch = (hdr.h > scr_h) ? scr_h : hdr.h;
+                int sx = (hdr.w > scr_w) ? ((hdr.w - scr_w) / 2) & ~1 : 0;
+                int sy = (hdr.h > scr_h) ? ((hdr.h - scr_h) / 2) : 0;
+
+                int dpitch = (scr_w + 1) / 2;
+                int spitch = (hdr.w + 1) / 2;
+                int bytes   = (cw + 1) / 2;
+                for (int row = 0; row < ch; row++) {
+                    uint8_t* d = scr + (dy + row) * dpitch + dx / 2;
+                    uint8_t* s = data + (sy + row) * spitch + sx / 2;
+                    memcpy(d, s, bytes);
+                }
+                free(data);
+                return true;
+            }
+            if (data) free(data);
+        }
+        fclose(fc);
+    }
+
+    // ── 2. 缓存未命中：直接渲染（图按原生面板做的，不需要居中） ──
+    if (!img_draw_jpeg_4bpp_from_sd(disp, jpg_path, 0, 0)) return false;
+
+    // ── 4. 保存整屏到缓存 ──
+    char dir[512];
+    strncpy(dir, cpath, sizeof(dir) - 1);
+    dir[sizeof(dir) - 1] = 0;
+    char* ls = strrchr(dir, '/');
+    if (ls) { *ls = 0; mkdir_p(dir); }
+
+    fc = fopen(cpath, "wb");
+    if (fc) {
+        TmpHdr hdr = {(uint16_t)scr_w, (uint16_t)scr_h, 4};
+        fwrite(&hdr, sizeof(hdr), 1, fc);
+        size_t data_sz = (size_t)((scr_w + 1) / 2) * scr_h;
+        fwrite(scr, 1, data_sz, fc);
+        fclose(fc);
+    }
+    return true;
 }

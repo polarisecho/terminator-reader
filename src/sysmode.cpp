@@ -1,8 +1,34 @@
 #include "sysmode.h"
 #include "btn.h"
 #include "app_reader.h"
+#include "FastEPD.h"
+#include "utf8font.h"
+#include "sd.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <Wire.h>
+#include <Pcf8563.h>
+#include <Arduino.h>
+#include "esp_heap_caps.h"
 
-static SysMode g_sys_mode = SYSMODE_APP_READER;
+static FASTEPD* g_sys_epd = nullptr;
+
+static int sys_get_mode() { return g_sys_epd ? g_sys_epd->getMode() : BB_MODE_1BPP; }
+
+// 硬件引脚
+#define SDA_PIN 40
+#define SCL_PIN 39
+#define SD_CLK  42
+#define SD_CMD  41
+#define SD_D0   2
+#define SD_FREQ 40000
+
+// LOGO 三个圆环参数
+#define LOGO_ANGLE_BASE   (10)
+#define LOGO_ANGLE_OFFSET 120
+#define LOGO_RING_RADIUS  600
+
+static SysMode g_sys_mode = SYSMODE_INIT;
 
 SysMode sysmode_get() { return g_sys_mode; }
 void sysmode_set(SysMode mode) { g_sys_mode = mode; }
@@ -10,7 +36,208 @@ void sysmode_set(SysMode mode) { g_sys_mode = mode; }
 void sysmode_handle_btn() {
     uint8_t btn = t2_btnReadAll();
     switch (g_sys_mode) {
+        case SYSMODE_INIT:
+            // 四按钮 → 四个 APP 入口（目前全部进阅读器）
+            switch (btn) {
+                case 0x0B:  // BTN_UP
+                case 0x0E:  // BTN_DOWN
+                case 0x0D:  // BTN_OK
+                case 0x07:  // BTN_BACK
+                    app_reader_init(*g_sys_epd);
+                    sysmode_set(SYSMODE_APP_READER);
+                    break;
+                default: break;
+            }
+            break;
         case SYSMODE_APP_READER: app_handle_btn(btn); break;
         case SYSMODE_SET:        break;
     }
+}
+
+// ═══════════════════════════════════════════
+//  系统初始化
+// ═══════════════════════════════════════════
+
+void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
+    g_sys_epd = &epaper;
+    Serial.begin(115200);
+    delay(100);
+    Wire.begin(SDA_PIN, SCL_PIN);
+    rtc.begin();
+    Serial.printf("Boot: %lums\n", millis());
+    t2_btn_init();
+    LED_ON;
+    if (sd_init(SD_CLK, SD_CMD, SD_D0, SD_FREQ)) {
+        utf8font_init("/sdcard/font/default_font_80.fdx",
+                      "/sdcard/font/default_font_80.fnt");
+    }
+    
+    epaper.initPanel(BB_PANEL_EPDIY_V7_16);
+    epaper.setPanelSize(BBEP_DISPLAY_ED1150C1);
+
+    epaper.setRotation(90);
+    utf8font_set_display_rotation(90, 2760, 2070);
+
+    utf8font_set_mode_callback(sys_get_mode);
+    epaper.setMode(BB_MODE_1BPP);
+    epaper.clearWhite(false);
+    epaper.fillCircle(LOGO_MIDDLE_X+cos(radians(LOGO_ANGLE_BASE))*LOGO_RING_RADIUS, LOGO_MIDDLE_Y+sin(radians(LOGO_ANGLE_BASE))*LOGO_RING_RADIUS, 50, BBEP_BLACK);
+    epaper.fillCircle(LOGO_MIDDLE_X+cos(radians(LOGO_ANGLE_BASE))*LOGO_RING_RADIUS, LOGO_MIDDLE_Y+sin(radians(LOGO_ANGLE_BASE))*LOGO_RING_RADIUS, 48, BBEP_WHITE);
+
+    epaper.fillCircle(LOGO_MIDDLE_X+cos(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET))*LOGO_RING_RADIUS, LOGO_MIDDLE_Y+sin(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET))*LOGO_RING_RADIUS, 50, BBEP_BLACK);
+    epaper.fillCircle(LOGO_MIDDLE_X+cos(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET))*LOGO_RING_RADIUS, LOGO_MIDDLE_Y+sin(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET))*LOGO_RING_RADIUS, 48, BBEP_WHITE);
+
+    epaper.fillCircle(LOGO_MIDDLE_X+cos(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET*2))*LOGO_RING_RADIUS, LOGO_MIDDLE_Y+sin(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET*2))*LOGO_RING_RADIUS, 50, BBEP_BLACK);
+    epaper.fillCircle(LOGO_MIDDLE_X+cos(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET*2))*LOGO_RING_RADIUS, LOGO_MIDDLE_Y+sin(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET*2))*LOGO_RING_RADIUS, 48, BBEP_WHITE);
+
+    epaper.fillRect(LOGO_MIDDLE_X-25, LOGO_MIDDLE_Y-2, 50, 4, BBEP_BLACK);
+    epaper.fillRect(LOGO_MIDDLE_X-2, LOGO_MIDDLE_Y-25, 4, 50, BBEP_BLACK);
+
+    // epaper.drawCircle(LOGO_MIDDLE_X, LOGO_MIDDLE_Y-450, 200, BBEP_BLACK);
+    // epaper.drawCircle(LOGO_MIDDLE_X, LOGO_MIDDLE_Y-750, 150, BBEP_BLACK);
+    // epaper.drawCircle(LOGO_MIDDLE_X, LOGO_MIDDLE_Y-1000, 150, BBEP_BLACK);
+    // epaper.drawCircle(LOGO_MIDDLE_X, LOGO_MIDDLE_Y-1400, 200, BBEP_BLACK);
+    // epaper.fillRect(LOGO_MIDDLE_X-20, LOGO_MIDDLE_Y-1-450, 40, 2, BBEP_BLACK);
+    // epaper.fillRect(LOGO_MIDDLE_X-1, LOGO_MIDDLE_Y-20-450, 2, 40, BBEP_BLACK);
+
+    utf8font_drawSentance_buf("晨昏线", LOGO_MIDDLE_X+300, LOGO_MIDDLE_Y+350, 10000, 200,
+                              epaper.currentBuffer(), epaper.width(), epaper.height());
+
+    epaper.fullUpdate(false, false);
+    LED_OFF;
+}
+
+// ═══════════════════════════════════════════
+//  电池电压（IO4 = ADC1_CH3，分压 2/3）
+// ═══════════════════════════════════════════
+
+int sysmode_read_battery_mv() {
+    // ESP32-S3 ADC 默认 12-bit, 0-3.3V (11dB attenuation)
+    int raw = analogRead(4);
+    if (raw <= 0) raw = 1;  // 避免除零
+    float v_adc = (float)raw * 3.3f / 4095.0f;
+    float v_bat = v_adc * 1.5f;   // 分压比 2/3 → 实际 = ADC × 3/2
+    return (int)(v_bat * 1000.0f);
+}
+
+// ═══════════════════════════════════════════
+//  图标预留接口（静态变量）
+// ═══════════════════════════════════════════
+
+static SysModeIcon g_icons[SYSMODE_MAX_ICONS];
+static int g_icon_count = 0;
+
+// ═══════════════════════════════════════════
+//  状态栏绘制（右上角：电池电压 + 图标区）
+//  使用主字体渲染，后续可换精简字体
+// ═══════════════════════════════════════════
+
+void sysmode_draw_statusbar(FASTEPD& disp) {
+    uint8_t* scr   = disp.currentBuffer();
+    int      scr_w = disp.width();
+    int      scr_h = disp.height();
+
+    const FontIndexHeader* hdr = utf8font_header();
+    int font_h = hdr ? hdr->glyph_height : 100;
+
+    // ── 电池电压（右对齐，位置固定） ──
+    int mv = sysmode_read_battery_mv();
+    char vol[16];
+    if (mv >= 1000)
+        snprintf(vol, sizeof(vol), "%.2fV", mv / 1000.0f);
+    else
+        snprintf(vol, sizeof(vol), "%dmV", mv);
+
+    int text_px = (int)(strlen(vol) * font_h * 0.6f);
+    int vol_x = scr_w - text_px - 20;   // 固定右边距
+    int vol_y = 5;
+
+    utf8font_drawSentance_buf(vol, vol_x, vol_y, 10000, font_h,
+                              scr, scr_w, scr_h);
+
+    // ── Shift 指示块（电压左边，留空） ──
+    if (app_is_shift()) {
+        int s_w = font_h * 6 / 10 + 1;  // 同光标条宽度+1
+        int s_h = font_h;
+        int s_x = vol_x - s_w - 12;     // 电压左边留 12px 空隙
+        int s_y = 2;
+        disp.fillRect(s_x, s_y, s_w, s_h, BBEP_BLACK);
+        // TODO: 白字 S（需反色渲染，后续精简字体时一并处理）
+    }
+
+    // ── 图标占位（小黑块） ──
+    for (int i = 0; i < g_icon_count; i++) {
+        if (!g_icons[i].visible) continue;
+        disp.fillRect(g_icons[i].x, g_icons[i].y,
+                      g_icons[i].w, g_icons[i].h, BBEP_BLACK);
+    }
+}
+
+// ═══════════════════════════════════════════
+//  Shift 指示块局部刷新（不触发全刷）
+// ═══════════════════════════════════════════
+
+void sysmode_refresh_shift_indicator(FASTEPD& disp) {
+    const FontIndexHeader* hdr = utf8font_header();
+    int font_h = hdr ? hdr->glyph_height : 100;
+    int scr_w = disp.width();
+
+    // ── 计算电压位置（与 draw_statusbar 一致） ──
+    int mv = sysmode_read_battery_mv();
+    char vol[16];
+    if (mv >= 1000)
+        snprintf(vol, sizeof(vol), "%.2fV", mv / 1000.0f);
+    else
+        snprintf(vol, sizeof(vol), "%dmV", mv);
+
+    int text_px = (int)(strlen(vol) * font_h * 0.6f);
+    int vol_x = scr_w - text_px - 20;
+
+    int s_w = font_h * 6 / 10 + 1;
+    int s_h = font_h;
+    int s_x = vol_x - s_w - 12;
+    int s_y = 2;
+
+    // ── 画/擦 shift 块 ──
+    disp.setMode(BB_MODE_1BPP);
+    if (app_is_shift())
+        disp.fillRect(s_x, s_y, s_w, s_h, BBEP_BLACK);
+    else
+        disp.fillRect(s_x, s_y, s_w, s_h, BBEP_WHITE);
+
+    // ── Native 行范围（rotation 90） ──
+    int s, e, rot = disp.getRotation();
+    if (rot == 90 || rot == 270) {
+        s = scr_w - s_x - s_w;
+        e = scr_w - s_x;             // +1 覆盖边界
+    } else {
+        s = s_y;
+        e = s_y + s_h - 1;
+    }
+
+    disp.partialUpdate(false, s, e);
+}
+
+// ═══════════════════════════════════════════
+//  图标预留接口
+// ═══════════════════════════════════════════
+
+int sysmode_icon_add(int x, int y, int w, int h) {
+    if (g_icon_count >= SYSMODE_MAX_ICONS) return -1;
+    int id = g_icon_count++;
+    g_icons[id].x = x;
+    g_icons[id].y = y;
+    g_icons[id].w = w;
+    g_icons[id].h = h;
+    g_icons[id].visible = true;
+    return id;
+}
+
+void sysmode_icon_set_visible(int id, bool visible) {
+    if (id >= 0 && id < g_icon_count)
+        g_icons[id].visible = visible;
+}
+
+void sysmode_icon_clear_all() {
+    g_icon_count = 0;
 }

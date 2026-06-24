@@ -15,6 +15,9 @@ void menu_reader_init(FASTEPD& disp, int x, int y, int max_w, int line_h);
 bool menu_reader_open(const char* path);
 void menu_reader_close();
 
+// 强制全刷（shift 状态变化等场景）
+void menu_reader_refresh();
+
 // 目录导航（内置全刷）
 bool menu_reader_enter();
 bool menu_reader_up();

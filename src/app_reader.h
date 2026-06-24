@@ -9,9 +9,10 @@ class FASTEPD;
 // ── 应用模式枚举 ──
 typedef enum {
     APP_MODE_MENU     = 0,  // 主菜单
-    APP_MODE_READER   = 1,  // 文件浏览器
+    APP_MODE_READER   = 1,  // 文本阅读器
     APP_MODE_BOOK_SET = 2,  // 阅读设置
     APP_MODE_SET      = 3,  // 系统设置
+    APP_MODE_IMAGE    = 4,  // 图片查看
 } AppMode;
 
 // ── 四个按钮的位定义（对应 t2_btnReadAll 返回值） ──
@@ -34,3 +35,7 @@ void app_set_mode(AppMode mode);
 // 统一按钮入口
 // btn_state: t2_btnReadAll() 的返回值（4位，0=按下）
 void app_handle_btn(uint8_t btn_state);
+
+// ── Shift 状态（BACK 键切换，影响所有按钮行为） ──
+bool app_is_shift();
+void app_toggle_shift();

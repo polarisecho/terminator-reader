@@ -1,15 +1,32 @@
 #include "app_reader.h"
 #include "app_reader_menu.h"
+#include "app_reader_txt.h"
+#include "sysmode.h"
+#include "img.h"
+#include "btn.h"
+#include "FastEPD.h"
 #include <Arduino.h>
+#include <string.h>
 
 static FASTEPD* g_disp = nullptr;
 static AppMode g_mode = APP_MODE_MENU;
 static uint8_t g_btn_prev = 0x0F;
+static bool g_shift = false;
 
 void app_reader_init(FASTEPD& disp) {
     g_disp = &disp;
     g_mode = APP_MODE_MENU;
     g_btn_prev = 0x0F;
+    g_shift = false;
+
+    disp.setMode(BB_MODE_1BPP);
+
+    menu_reader_init(disp, 40, 50, disp.width() - 40, 100);
+    if (!menu_reader_is_1bpp()) menu_reader_toggle_mode();
+    menu_reader_open("/");
+
+    // 同步当前按钮状态，避免进入时残留按键触发误操作
+    //g_btn_prev = t2_btnReadAll() & 0x0F;
 }
 
 AppMode app_get_mode() { return g_mode; }
@@ -18,6 +35,9 @@ void app_set_mode(AppMode mode) {
     g_mode = mode;
     g_btn_prev = 0x0F;
 }
+
+bool app_is_shift()     { return g_shift; }
+void app_toggle_shift() { g_shift = !g_shift; }
 
 // ── 边沿检测 ──
 static inline bool btn_pressed(uint8_t mask, uint8_t cur, uint8_t prev) {
@@ -29,49 +49,131 @@ void app_handle_btn(uint8_t btn_state) {
     uint8_t cur = btn_state & 0x0F;
     uint8_t prev = g_btn_prev;
     g_btn_prev = cur;
-    if (cur == 0x0F) return;  // 无按键按下，快速返回
+    if (cur == 0x0F) return;
+
+    // ── BACK 键：纯 Shift 切换 / 图片/阅读模式退出 ──
+    if (btn_pressed(BTN_BACK, cur, prev)) {
+        if (g_mode == APP_MODE_IMAGE || g_mode == APP_MODE_READER) {
+            if (g_mode == APP_MODE_READER) reader_txt_save_page();
+            app_set_mode(APP_MODE_MENU);
+            menu_reader_refresh();
+            return;
+        }
+        app_toggle_shift();
+        Serial.printf("BTN BACK shift=%s\n", g_shift ? "ON" : "OFF");
+        sysmode_refresh_shift_indicator(*g_disp);
+        return;
+    }
+
+    // ── 以下按钮受 shift 影响 ──
 
     if (btn_pressed(BTN_UP, cur, prev)) {
-        Serial.printf("BTN UP  mode=%d\n", g_mode);
+        Serial.printf("BTN UP  mode=%d shift=%d\n", g_mode, g_shift);
         switch (g_mode) {
-            case APP_MODE_READER:    break;
-            case APP_MODE_MENU:     menu_reader_select_prev();  break;
-            case APP_MODE_BOOK_SET: break;
-            case APP_MODE_SET:      break;
-        }
-    }
-
-    if (btn_pressed(BTN_DOWN, cur, prev)) {
-        Serial.printf("BTN DOWN mode=%d\n", g_mode);
-        switch (g_mode) {
-            case APP_MODE_READER:    break;
-            case APP_MODE_MENU:     menu_reader_select_next();  break;
-            case APP_MODE_BOOK_SET: break;
-            case APP_MODE_SET:      break;
-        }
-    }
-
-    if (btn_pressed(BTN_OK, cur, prev)) {
-        Serial.printf("BTN OK  mode=%d\n", g_mode);
-        switch (g_mode) {
-            case APP_MODE_READER:    break;
+            case APP_MODE_READER:
+                reader_txt_prev_page();
+                break;
             case APP_MODE_MENU:
-                if (menu_reader_selected_is_dir()) {
-                    menu_reader_enter();
-                }
+                if (g_shift) menu_reader_page_up();
+                else         menu_reader_select_prev();
                 break;
             case APP_MODE_BOOK_SET: break;
             case APP_MODE_SET:      break;
         }
     }
 
-    if (btn_pressed(BTN_BACK, cur, prev)) {
-        Serial.printf("BTN BACK mode=%d\n", g_mode);
+    if (btn_pressed(BTN_DOWN, cur, prev)) {
+        Serial.printf("BTN DOWN mode=%d shift=%d\n", g_mode, g_shift);
         switch (g_mode) {
-            case APP_MODE_READER:    break;
-            case APP_MODE_MENU:     menu_reader_up(); break;
-            case APP_MODE_BOOK_SET: app_set_mode(APP_MODE_READER); break;
-            case APP_MODE_SET:      app_set_mode(APP_MODE_READER); break;
+            case APP_MODE_READER:
+                reader_txt_next_page();
+                break;
+            case APP_MODE_MENU:
+                if (g_shift) menu_reader_page_down();
+                else         menu_reader_select_next();
+                break;
+            case APP_MODE_BOOK_SET: break;
+            case APP_MODE_SET:      break;
+        }
+    }
+
+    if (btn_pressed(BTN_OK, cur, prev)) {
+        Serial.printf("BTN OK  mode=%d shift=%d\n", g_mode, g_shift);
+        switch (g_mode) {
+            case APP_MODE_IMAGE:
+            case APP_MODE_READER:
+                if (g_mode == APP_MODE_READER) reader_txt_save_page();
+                app_set_mode(APP_MODE_MENU);
+                menu_reader_refresh();
+                break;
+
+            case APP_MODE_MENU:
+                if (g_shift) {
+                    menu_reader_up();
+                } else {
+                    int sel = menu_reader_selected_index();
+                    int n   = menu_reader_count();
+                    if (sel == 0) {
+                        menu_reader_up();
+                    } else if (menu_reader_selected_is_dir()) {
+                        menu_reader_enter();
+                    } else {
+                        const char* path = menu_reader_selected_path();
+                        const char* ext = strrchr(path, '.');
+                        if (!ext) break;
+
+                        if (strcasecmp(ext, ".jpg") == 0 ||
+                            strcasecmp(ext, ".jpeg") == 0)
+                        {
+                            char full[544];
+                            snprintf(full, sizeof(full), "/sdcard%s", path);
+                            Serial.printf("IMG: opening %s\n", full);
+                            app_set_mode(APP_MODE_IMAGE);
+                            g_disp->setMode(BB_MODE_4BPP);
+                            g_disp->fillScreen(0x0F);
+                            if (img_show_jpg_cached(*g_disp, full)) {
+                                g_disp->fullUpdate(false, false);
+                                g_disp->backupPlane();
+                            } else {
+                                Serial.printf("IMG: 打开失败 %s\n", full);
+                                app_set_mode(APP_MODE_MENU);
+                                menu_reader_refresh();
+                            }
+                        }
+                        else if (strcasecmp(ext, ".txt") == 0)
+                        {
+                            char full[544];
+                            snprintf(full, sizeof(full), "/sdcard%s", path);
+                            Serial.printf("TXT: opening %s\n", full);
+                            app_set_mode(APP_MODE_READER);
+                            g_disp->setMode(BB_MODE_4BPP);
+                            g_disp->clearWhite(false);
+                            reader_txt_init(*g_disp,
+                                            READER_MARGIN_LEFT,
+                                            READER_MARGIN_TOP,
+                                            g_disp->width() - READER_MARGIN_LEFT - READER_MARGIN_RIGHT,
+                                            100);
+                            if (reader_txt_open(full)) {
+                                reader_txt_render();
+                                g_disp->fullUpdate(false, false);
+                                g_disp->backupPlane();
+                                reader_txt_pre_render();  // 后台预渲染第1页
+                            } else {
+                                Serial.printf("TXT: 打开失败 %s\n", full);
+                                app_set_mode(APP_MODE_MENU);
+                                menu_reader_refresh();
+                            }
+                        }
+                        else {
+                            Serial.printf("FILE: unsupported ext=%s path=%s\n", ext, path);
+                        }
+                    }
+                }
+                break;
+
+            case APP_MODE_BOOK_SET:
+            case APP_MODE_SET:
+                break;
         }
     }
 }

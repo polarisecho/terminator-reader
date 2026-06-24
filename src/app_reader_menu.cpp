@@ -3,6 +3,7 @@
 #include "sd.h"
 #include "utf8font.h"
 #include "FastEPD.h"
+#include "sysmode.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -16,7 +17,7 @@ static bool g_use_1bpp = true;
 // 左侧光标条
 static int bar_x() { return g_x-10; }
 static int bar_w() { int w = g_line_h * 6 / 10;  return w; }
-static int bar_y(int idx, int page) { return g_y + g_line_h + (idx - page * g_per_page) * g_line_h; }
+static int bar_y(int sel, int page) { return g_y + g_line_h + (sel - page * g_per_page) * g_line_h; }
 static void draw_bar(int idx, int page, uint8_t c) { g_disp->fillRect(bar_x(), bar_y(idx, page), bar_w(), g_line_h, c); }
 
 static void format_size(char* out, size_t out_sz, size_t bytes) {
@@ -45,6 +46,11 @@ static void render_list() {
     utf8font_drawSentance_buf(title, g_x, g_y, g_max_w, g_line_h, buf, w, h);
 
     int cur_y = g_y + g_line_h;
+
+    // "返回" 虚拟条目（始终在第一行）
+    utf8font_drawSentance_buf(" \xE2\x86\x90 返回", g_x, cur_y, g_max_w, g_line_h, buf, w, h);
+    cur_y += g_line_h;
+
     if (n > 0) {
         int start = g_page * g_per_page;
         int end = start + g_per_page;
@@ -66,7 +72,8 @@ static void render_list() {
     int total = menu_reader_total_pages();
     const char* mn[] = {"菜单","文件","阅读设置","系统设置"};
     char st[128];
-    snprintf(st, sizeof(st), " %s  %d/%d页  OK进入  返回",
+    snprintf(st, sizeof(st), " %s%s %d/%d页  OK进入  BACK切换",
+             app_is_shift() ? "[S] " : "",
              mn[app_get_mode()], g_page+1, total>0?total:0);
     utf8font_drawSentance_buf(st, g_x, h-g_line_h, g_max_w, g_line_h, buf, w, h);
 }
@@ -75,17 +82,28 @@ static int g_select_prev = 0;
 
 static void refresh_full() {
     if (!g_disp) return;
-    g_disp->setMode(BB_MODE_4BPP);
-    g_disp->fillScreen(0x0F);
-    if (g_use_1bpp) g_disp->setMode(BB_MODE_1BPP);
+    unsigned long t0 = millis();
+    g_disp->clearWhite(false);
+    unsigned long t1 = millis();
+    g_disp->setMode(BB_MODE_1BPP);
+
+    unsigned long t2 = millis();
     render_list();
-    draw_bar(g_select, g_page, g_use_1bpp ? BBEP_BLACK : 0x00);
+    unsigned long t3 = millis();
+    draw_bar(g_select, g_page, BBEP_BLACK);
     g_select_prev = g_select;
+    sysmode_draw_statusbar(*g_disp);
     g_disp->fullUpdate(false, false);
+    g_disp->backupPlane();  // 同步 pPrevious，保证后续局部刷新正确
+    unsigned long t4 = millis();
+    Serial.printf(">> full: clear=%lums render=%lums update=%lums total=%lums\n",
+                  t1-t0, t3-t2, t4-t3, t4-t0);
 }
 
 static void refresh_partial() {
     if (!g_disp) return;
+    Serial.printf("partial: prev=%d cur=%d page=%d x=%d w=%d\n",
+                  g_select_prev, g_select, g_page, bar_x(), bar_w());
     g_disp->setMode(BB_MODE_1BPP);
     draw_bar(g_select_prev, g_page, BBEP_WHITE);
     draw_bar(g_select, g_page, BBEP_BLACK);
@@ -111,16 +129,27 @@ void menu_reader_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
 }
 
 bool menu_reader_open(const char* path) {
-    if (sd_dir_open(path) < 0) return false;
+    unsigned long t0 = millis();
+    int n = sd_dir_open(path);
+    unsigned long t1 = millis();
+    Serial.printf(">> dir read: %lums (%d items)\n", t1-t0, n);
+    if (n < 0) return false;
     g_select=0; g_page=0;
+    g_select_prev = 0;
     if (g_disp) refresh_full();
     return true;
 }
 
 void menu_reader_close() { sd_dir_close(); g_select=0; g_page=0; }
 
+void menu_reader_refresh() {
+    if (g_disp) refresh_full();
+}
+
 bool menu_reader_enter() {
-    if (!sd_dir_enter(g_select)) return false;
+    if (g_select == 0) return menu_reader_up();          // "返回"
+    if (g_select == sd_dir_count()) return false;         // 末项预留
+    if (!sd_dir_enter(g_select - 1)) return false;
     g_select=0; g_page=0; refresh_full(); return true;
 }
 
@@ -130,21 +159,32 @@ bool menu_reader_up() {
 }
 
 void menu_reader_select_prev() {
-    int n = sd_dir_count(); if (n<=0) return;
+    int n = sd_dir_count();
+    if (n <= 0) {
+        if (g_select != 0) { g_select_prev = g_select; g_select = 0; refresh_full(); }
+        return;
+    }
     int op = g_page;
     g_select_prev = g_select;
-    if (g_select>0) g_select--; else g_select=n-1;
-    if (g_select < g_page*g_per_page) g_page = g_select/g_per_page;
-    (g_page!=op) ? refresh_full() : refresh_partial();
+    if (g_select > 0) g_select--;
+    else g_select = n;  // 绕回末项
+    // 页面跟踪
+    g_page = (g_select == 0) ? 0 : ((g_select - 1) / g_per_page);
+    (g_page != op) ? refresh_full() : refresh_partial();
 }
 
 void menu_reader_select_next() {
-    int n = sd_dir_count(); if (n<=0) return;
+    int n = sd_dir_count();
+    if (n <= 0) {
+        if (g_select != 0) { g_select_prev = g_select; g_select = 0; refresh_full(); }
+        return;
+    }
     int op = g_page;
     g_select_prev = g_select;
-    if (g_select<n-1) g_select++; else g_select=0;
-    if (g_select >= (g_page+1)*g_per_page) g_page = g_select/g_per_page;
-    (g_page!=op) ? refresh_full() : refresh_partial();
+    if (g_select < n) g_select++;
+    else g_select = 0;  // 绕回"返回"
+    g_page = (g_select == 0) ? 0 : ((g_select - 1) / g_per_page);
+    (g_page != op) ? refresh_full() : refresh_partial();
 }
 
 // 切换 1bpp / 4bpp 渲染模式，强制全刷
@@ -174,14 +214,20 @@ void menu_reader_goto_page(int page) {
 }
 
 int  menu_reader_selected_index() { return g_select; }
-bool menu_reader_selected_is_dir() { const DirEntry* e=sd_dir_get(g_select); return e&&e->is_dir; }
+bool menu_reader_selected_is_dir() {
+    if (g_select == 0) return false;       // "返回" 不是目录
+    if (g_select == sd_dir_count()) return false;  // 末项预留
+    const DirEntry* e = sd_dir_get(g_select - 1);
+    return e && e->is_dir;
+}
 int  menu_reader_per_page()    { return g_per_page; }
 int  menu_reader_current_page(){ return g_page; }
 int  menu_reader_count()       { return sd_dir_count(); }
 int  menu_reader_total_pages() { int n=sd_dir_count(); return n>0 ? (n+g_per_page-1)/g_per_page : 0; }
 
 const char* menu_reader_selected_path() {
-    const DirEntry* e = sd_dir_get(g_select);
+    if (g_select == 0 || g_select == sd_dir_count()) return "";
+    const DirEntry* e = sd_dir_get(g_select - 1);
     if (!e) return "";
     const char* base = sd_dir_path();
     static char full[512];

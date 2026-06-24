@@ -1,0 +1,550 @@
+#include "app_reader_txt.h"
+#include "utf8font.h"
+#include "FastEPD.h"
+#include "sysmode.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <SD_MMC.h>
+#include "esp_heap_caps.h"
+#include <Arduino.h>
+
+// ═══════════════════════════════════
+//  索引文件结构（0.1 版，全 u32）
+// ═══════════════════════════════════
+
+#define IDX_FILE_VER    1        // 0.1
+#define IDX_HEADER_SLOTS 16      // 0-15 为头部保留
+#define IDX_MAGIC        0x32584449  // "IDX2"
+#define PAGE_FLAG_INDENT 0x80000000  // 页偏移高位=1 表示该页首行缩进
+
+// 头部各槽位
+enum {
+    IDX_SCREEN_W    = 0,
+    IDX_SCREEN_H    = 1,
+    IDX_VERSION     = 2,
+    IDX_CUR_PAGE    = 3,
+    IDX_TOTAL_PAGES = 4,
+    IDX_READ_TIME   = 5,
+    IDX_BM0         = 6,
+    IDX_BM1         = 7,
+    IDX_BM2         = 8,
+    IDX_BM3         = 9,
+    IDX_BM4         = 10,
+    // 11-15 留空
+};
+
+// ═══════════════════════════════════
+//  全局状态
+// ═══════════════════════════════════
+
+static FASTEPD* g_disp = nullptr;
+static int g_x = 0, g_y = 0, g_max_w = 0, g_line_h = 0;
+static int g_cur_page = 0;
+
+static uint32_t* g_page_offsets = nullptr;  // PSRAM
+static uint32_t  g_total_pages  = 0;
+static char      g_txt_path[512] = {0};
+static char      g_idx_path[512] = {0};
+static FILE*     g_txt_file = nullptr;
+
+// 阅读计时
+static uint32_t g_reading_total_sec = 0;
+static uint32_t g_last_turn_ms = 0;
+
+// 预渲染中断标志
+static volatile bool g_pre_abort = false;
+static bool g_in_pre_render = false;  // 区分预渲染和正常渲染
+#define PCA9535_INT 1
+
+static void IRAM_ATTR btn_isr() { g_pre_abort = true; }
+
+// 前向声明
+static void pre_render_next_page();
+
+// ═══════════════════════════════════
+//  路径工具
+// ═══════════════════════════════════
+
+static void make_idx_path(const char* txt_path, char* out, size_t sz) {
+    const char* pre = "/sdcard/";
+    size_t n = strlen(pre);
+    if (strncmp(txt_path, pre, n) == 0) {
+        snprintf(out, sz, "/sdcard/t2/index/%s.idx", txt_path + n);
+    }
+}
+
+static void mkdir_p(const char* path) {
+    char tmp[512];
+    strncpy(tmp, path, sizeof(tmp) - 1);
+    tmp[sizeof(tmp) - 1] = 0;
+    // SD_MMC.mkdir 不认 /sdcard 前缀，从第 8 字节（跳过 "/sdcard/"）开始
+    char* sd_root = tmp + 7;  // 指向 "/sdcard" 的末尾 '\0'→'/'
+    for (char* p = tmp + 8; *p; p++) {
+        if (*p == '/') {
+            *p = 0;
+            if (!SD_MMC.exists(sd_root)) SD_MMC.mkdir(sd_root);
+            *p = '/';
+        }
+    }
+    if (!SD_MMC.exists(sd_root)) SD_MMC.mkdir(sd_root);
+}
+
+// ═══════════════════════════════════
+//  索引读写
+// ═══════════════════════════════════
+
+static bool load_index() {
+    Serial.printf("reader: 尝试加载 %s\n", g_idx_path);
+    FILE* f = fopen(g_idx_path, "rb");
+    if (!f) { Serial.println("reader: idx 文件不存在"); return false; }
+
+    uint32_t hdr[IDX_HEADER_SLOTS];
+    if (fread(hdr, sizeof(hdr), 1, f) != 1) { Serial.println("reader: idx 头读取失败"); fclose(f); return false; }
+    if (hdr[IDX_VERSION] != IDX_FILE_VER)     { Serial.printf("reader: idx 版本不匹配 %u != %u\n", hdr[IDX_VERSION], IDX_FILE_VER); fclose(f); return false; }
+
+    g_cur_page   = hdr[IDX_CUR_PAGE];
+    g_total_pages = hdr[IDX_TOTAL_PAGES];
+    if (g_total_pages == 0) { fclose(f); return false; }
+
+    g_page_offsets = (uint32_t*)ps_malloc(g_total_pages * sizeof(uint32_t));
+    if (!g_page_offsets) { fclose(f); return false; }
+
+    if (fread(g_page_offsets, sizeof(uint32_t), g_total_pages, f) != g_total_pages) {
+        free(g_page_offsets);
+        g_page_offsets = nullptr;
+        fclose(f);
+        return false;
+    }
+
+    fclose(f);
+    if (g_cur_page >= g_total_pages) g_cur_page = 0;
+    Serial.printf("reader: 加载索引 %u 页\n", g_total_pages);
+    return true;
+}
+
+static bool save_index() {
+    char dir[512];
+    strncpy(dir, g_idx_path, sizeof(dir) - 1);
+    dir[sizeof(dir) - 1] = 0;
+    char* ls = strrchr(dir, '/');
+    if (ls) { *ls = 0; mkdir_p(dir); }
+
+    FILE* f = fopen(g_idx_path, "wb");
+    if (!f) { Serial.println("reader: 保存索引失败 fopen"); return false; }
+
+    uint32_t hdr[IDX_HEADER_SLOTS] = {0};
+    hdr[IDX_SCREEN_W]    = (uint32_t)g_disp->width();
+    hdr[IDX_SCREEN_H]    = (uint32_t)g_disp->height();
+    hdr[IDX_VERSION]     = IDX_FILE_VER;
+    hdr[IDX_CUR_PAGE]    = (uint32_t)g_cur_page;
+    hdr[IDX_TOTAL_PAGES] = g_total_pages;
+    // bookmarks 全 0；reading_time 留 0；11-15 全 0
+
+    fwrite(hdr, sizeof(hdr), 1, f);
+    fwrite(g_page_offsets, sizeof(uint32_t), g_total_pages, f);
+    fclose(f);
+    Serial.printf("reader: 保存索引 %u 页\n", g_total_pages);
+    return true;
+}
+
+// ═══════════════════════════════════
+//  标点避头尾
+// ═══════════════════════════════════
+
+// 不能出现在行首的标点（除 " 和 ——）
+static bool is_line_start_forbidden(uint16_t cp) {
+    // 中文标点
+    if (cp >= 0x3000 && cp <= 0x303F) {
+        // 、。，．：；！？…～＠＃＄％＾＆＊＋｜＼＝～
+        // 只禁闭口标点：，。、；：！？」
+        if (cp == 0x3001 || cp == 0x3002 ||  // 、。
+            cp == 0xFF0C || cp == 0x300C ||  // ，（全角）
+            cp == 0x300D ||                    // 」
+            cp == 0xFF01 || cp == 0xFF1A ||   // ！：
+            cp == 0xFF1B || cp == 0xFF1F)      // ；？
+            return true;
+    }
+    // 全角逗号句号
+    if (cp == 0xFF0C || cp == 0xFF0E ||   // ，．
+        cp == 0xFF1A || cp == 0xFF1B ||   // ：；
+        cp == 0xFF01 || cp == 0xFF1F)      // ！？
+        return true;
+    // 中文右引号右括号等
+    if (cp == 0x300D || cp == 0x300F ||   // 」』
+        cp == 0x300B || cp == 0x3009 ||   // 》）
+        cp == 0x3011 || cp == 0x3015)      // 】〕
+        return true;
+    return false;
+}
+
+// ═══════════════════════════════════
+//  排版建索引
+// ═══════════════════════════════════
+
+static inline int line_step() { return g_line_h + READER_LINE_SPACING; }
+
+static bool build_page_index() {
+    FILE* f = fopen(g_txt_path, "rb");
+    if (!f) return false;
+
+    int cap = 256, cnt = 0;
+    uint32_t* offs = (uint32_t*)ps_malloc(cap * sizeof(uint32_t));
+    if (!offs) { fclose(f); return false; }
+
+    offs[cnt++] = PAGE_FLAG_INDENT;  // 第 0 页，首行缩进
+    uint32_t fpos = 0;
+    int cur_x = g_x + READER_INDENT;
+    int cur_y = g_y;
+    int step = line_step();
+    int bottom = g_disp->height() - READER_MARGIN_BOTTOM;
+    bool indent_next = false;
+    static char buf[4096];  // static 避免栈溢出
+    size_t remain = 0;
+
+    while (true) {
+        size_t n = fread(buf + remain, 1, sizeof(buf) - remain, f);
+        if (n == 0) break;
+        n += remain;
+        remain = 0;
+
+        size_t i = 0;
+        while (i < n) {
+            uint8_t len = utf8_char_length((uint8_t)buf[i]);
+            if (len == 0) { i++; fpos++; continue; }
+            if (i + len > n) {
+                memmove(buf, buf + i, n - i);
+                remain = n - i;
+                break;
+            }
+
+            uint16_t cp = decode_utf8_to_codepoint(&buf[i], len);
+            i += len;
+            // fpos 暂不推进，保持指向当前字开头
+
+            if (cp == '\n') {
+                cur_y += READER_PARA_SPACING;
+                indent_next = true;
+                cur_x = g_x;
+                cur_y += step;
+                fpos += len;  // \n 之后才推进，页断点指向下一字
+                if (cur_y + step > bottom) {
+                    new_page_indent:
+                    if (cnt >= cap) {
+                        cap *= 2;
+                        offs = (uint32_t*)ps_realloc(offs, cap * sizeof(uint32_t));
+                        if (!offs) { fclose(f); return false; }
+                    }
+                    offs[cnt++] = fpos | PAGE_FLAG_INDENT;  // 段间断页，缩进
+                    cur_y = g_y;
+                    indent_next = true;
+                }
+                continue;
+            }
+            if (cp == '\r') { fpos += len; continue; }
+
+            if (indent_next) {
+                cur_x = g_x + READER_INDENT;
+                indent_next = false;
+            }
+
+            uint8_t adv = get_glyph_adv_width(cp);
+            if (adv == 0) adv = (uint8_t)(g_line_h / 2);
+
+            if (cur_x + adv > g_x + g_max_w && cur_x > g_x) {
+                if (!is_line_start_forbidden(cp)) {
+                    cur_x = g_x;
+                    cur_y += step;
+                    if (cur_y + step > bottom) {
+                        // fpos 指向当前字开头，正是下页第一字（换行断页，不缩进）
+                        if (cnt >= cap) {
+                            cap *= 2;
+                            offs = (uint32_t*)ps_realloc(offs, cap * sizeof(uint32_t));
+                            if (!offs) { fclose(f); return false; }
+                        }
+                        offs[cnt++] = fpos;  // 无 PAGE_FLAG_INDENT
+                        cur_y = g_y;
+                        indent_next = true;
+                    }
+                }
+            }
+            cur_x += adv;
+            fpos += len;  // 字处理完，推进文件位置
+        }
+    }
+    fclose(f);
+
+    g_page_offsets = offs;
+    g_total_pages = cnt;
+    Serial.printf("reader: 建索引完成 %u 页\n", cnt);
+    return true;
+}
+
+// ═══════════════════════════════════
+//  公共接口
+// ═══════════════════════════════════
+
+void reader_txt_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
+    g_disp = &disp;
+    g_x = x;
+    g_y = y;
+    g_max_w = max_w;
+    g_line_h = line_h;
+    g_reading_total_sec = 0;
+    g_last_turn_ms = millis();
+    g_pre_abort = false;
+    pinMode(PCA9535_INT, INPUT_PULLUP);
+    attachInterrupt(digitalPinToInterrupt(PCA9535_INT), btn_isr, FALLING);
+}
+
+bool reader_txt_open(const char* txt_path) {
+    reader_txt_close();
+
+    strncpy(g_txt_path, txt_path, sizeof(g_txt_path) - 1);
+    g_txt_path[sizeof(g_txt_path) - 1] = 0;
+    make_idx_path(txt_path, g_idx_path, sizeof(g_idx_path));
+
+    // 尝试加载已有索引
+#ifdef READER_FORCE_REBUILD
+    Serial.println("reader: 强制重建索引");
+#else
+    if (load_index()) {
+        // 加载成功，打开文本文件用于渲染
+        g_txt_file = fopen(g_txt_path, "rb");
+        if (!g_txt_file) {
+            Serial.printf("reader: 无法打开 %s\n", g_txt_path);
+            free(g_page_offsets);
+            g_page_offsets = nullptr;
+            return false;
+        }
+        if (g_cur_page >= g_total_pages) g_cur_page = 0;
+        return true;
+    }
+#endif
+    // 建索引
+    g_txt_file = fopen(g_txt_path, "rb");
+    if (!g_txt_file) {
+        Serial.printf("reader: 无法打开 %s\n", g_txt_path);
+        return false;
+    }
+    if (!build_page_index()) {
+        fclose(g_txt_file);
+        g_txt_file = nullptr;
+        return false;
+    }
+    if (!save_index()) {
+        Serial.println("reader: 索引保存失败");
+    }
+    // 重新打开（build 已 close）
+    g_txt_file = fopen(g_txt_path, "rb");
+    if (!g_txt_file) {
+        Serial.printf("reader: 无法打开 %s\n", g_txt_path);
+        free(g_page_offsets);
+        g_page_offsets = nullptr;
+        return false;
+    }
+
+    if (g_cur_page >= g_total_pages) g_cur_page = 0;
+    return true;
+}
+
+void reader_txt_close() {
+    if (g_txt_file) { fclose(g_txt_file); g_txt_file = nullptr; }
+    if (g_page_offsets) { free(g_page_offsets); g_page_offsets = nullptr; }
+    g_total_pages = 0;
+    g_cur_page = 0;
+    g_txt_path[0] = 0;
+    g_idx_path[0] = 0;
+}
+
+// ═══════════════════════════════════
+//  预渲染（整页画到 pCurrent，翻页时秒开）
+// ═══════════════════════════════════
+
+static int g_pre_rendered_page = -1;  // pCurrent 里是第几页
+
+static void pre_render_next_page() {
+    int next = g_cur_page + 1;
+    if (next >= (int)g_total_pages) { g_pre_rendered_page = -1; return; }
+    g_pre_abort = false;
+    g_in_pre_render = true;
+    unsigned long t0 = millis();
+
+    int save = g_cur_page;
+    g_cur_page = next;
+    g_disp->setMode(BB_MODE_4BPP);
+    g_disp->fillScreen(0x0F);
+    reader_txt_render();
+    g_cur_page = save;
+
+    g_in_pre_render = false;
+
+    if (g_pre_abort) {
+        g_pre_rendered_page = -1;
+        Serial.printf("pre: aborted %lums\n", millis() - t0);
+    } else {
+        g_pre_rendered_page = next;
+        Serial.printf("pre: page %d ready %lums\n", next, millis() - t0);
+    }
+}
+
+// ═══════════════════════════════════
+//  翻页
+// ═══════════════════════════════════
+
+static void turn_page(int new_page) {
+    uint32_t now = millis();
+    if (g_last_turn_ms > 0 && now > g_last_turn_ms) {
+        g_reading_total_sec += (now - g_last_turn_ms) / 1000;
+    }
+    g_last_turn_ms = now;
+
+    g_cur_page = new_page;
+    g_disp->setMode(BB_MODE_4BPP);
+
+    if (g_pre_rendered_page == new_page) {
+        // 命中！直接刷
+    } else {
+        g_disp->clearWhite(false);
+        reader_txt_render();
+    }
+
+    g_disp->fullUpdate(CLEAR_FAST, false);
+    g_disp->backupPlane();
+
+    pre_render_next_page();
+}
+
+void reader_txt_next_page() {
+    if (g_cur_page + 1 < (int)g_total_pages) turn_page(g_cur_page + 1);
+}
+
+void reader_txt_prev_page() {
+    if (g_cur_page > 0) turn_page(g_cur_page - 1);
+}
+
+void reader_txt_pre_render() {
+    pre_render_next_page();
+}
+
+void reader_txt_save_page() {
+    if (!g_idx_path[0] || !g_page_offsets) return;
+    FILE* f = fopen(g_idx_path, "r+b");
+    if (!f) { Serial.println("reader: 保存页码失败，无法打开 idx"); return; }
+    fseek(f, IDX_CUR_PAGE * sizeof(uint32_t), SEEK_SET);
+    uint32_t v = (uint32_t)g_cur_page;
+    fwrite(&v, sizeof(v), 1, f);
+    fclose(f);
+    Serial.printf("reader: 页码 %u 已保存\n", v);
+}
+
+int reader_txt_current_page() { return g_cur_page; }
+int reader_txt_total_pages()  { return (int)g_total_pages; }
+
+// ═══════════════════════════════════
+//  页渲染
+// ═══════════════════════════════════
+
+void reader_txt_render() {
+    if (!g_disp || !g_txt_file || !g_page_offsets) return;
+    if (g_cur_page >= (int)g_total_pages) return;
+
+    uint8_t* buf = g_disp->currentBuffer();
+    int scr_w = g_disp->width();
+    int scr_h = g_disp->height();
+    int step  = line_step();
+    int bottom = scr_h - READER_MARGIN_BOTTOM;
+
+    uint32_t raw = g_page_offsets[g_cur_page];
+    bool page_indent = (raw & PAGE_FLAG_INDENT) != 0;
+    uint32_t off = raw & ~PAGE_FLAG_INDENT;
+    fseek(g_txt_file, off, SEEK_SET);
+
+    int cur_x = page_indent ? g_x + READER_INDENT : g_x;
+    int cur_y = g_y;
+    bool indent_next = false;
+    bool page_full = false;
+    static char rbuf[4096];
+    size_t remain = 0;
+
+    while (!page_full && cur_y + step <= bottom) {
+        if (g_in_pre_render && g_pre_abort) return;
+        size_t n = fread(rbuf + remain, 1, sizeof(rbuf) - remain, g_txt_file);
+        if (n == 0) break;
+        n += remain;
+        remain = 0;
+
+        size_t i = 0;
+        while (i < n && !page_full && cur_y + step <= bottom) {
+            if (g_in_pre_render && g_pre_abort) return;
+            uint8_t len = utf8_char_length((uint8_t)rbuf[i]);
+            if (len == 0) { i++; continue; }
+            if (i + len > n) {
+                memmove(rbuf, rbuf + i, n - i);
+                remain = n - i;
+                break;
+            }
+
+            uint16_t cp = decode_utf8_to_codepoint(&rbuf[i], len);
+            i += len;
+
+            if (cp == '\n') {
+                cur_y += READER_PARA_SPACING;
+                indent_next = true;
+                cur_x = g_x;
+                cur_y += step;
+                if (cur_y + step > bottom) page_full = true;
+                continue;
+            }
+            if (cp == '\r') continue;
+
+            if (indent_next) {
+                cur_x = g_x + READER_INDENT;
+                indent_next = false;
+            }
+
+            uint8_t adv = get_glyph_adv_width(cp);
+            if (adv == 0) adv = (uint8_t)(g_line_h / 2);
+
+            if (cur_x + adv > g_x + g_max_w && cur_x > g_x) {
+                if (!is_line_start_forbidden(cp)) {
+                    cur_x = g_x;              // 新行从左边界开始
+                    cur_y += step;
+                    if (cur_y + step > bottom) { page_full = true; continue; }
+                    // 继续画这个字
+                }
+            }
+
+            utf8font_draw_glyph_buf(cp, cur_x, cur_y, buf, scr_w, scr_h);
+            cur_x += adv;
+        }
+    }
+
+    // ── 底部居中页码 ──
+    char pn[32];
+    snprintf(pn, sizeof(pn), "%d / %d", g_cur_page + 1, (int)g_total_pages);
+    int pn_w = (int)(strlen(pn) * g_line_h * 0.6f);
+    int pn_x = (scr_w - pn_w) / 2;
+    if (pn_x < 0) pn_x = 0;
+    int foot_y = scr_h - g_line_h - 2;
+    if (foot_y < g_y) foot_y = g_y;
+    utf8font_drawSentance_buf(pn, pn_x, foot_y, 10000, g_line_h, buf, scr_w, scr_h);
+
+    // ── 左下角电压 ──
+    int mv = sysmode_read_battery_mv();
+    char vs[16];
+    snprintf(vs, sizeof(vs), "%.2fV", mv / 1000.0f);
+    utf8font_drawSentance_buf(vs, 5, foot_y, 500, g_line_h, buf, scr_w, scr_h);
+
+    // ── 右下角阅读时间 ──
+    uint32_t sec = g_reading_total_sec;
+    char ts[16];
+    if (sec < 3600)
+        snprintf(ts, sizeof(ts), "%um", (unsigned)(sec / 60));
+    else
+        snprintf(ts, sizeof(ts), "%uh%um", (unsigned)(sec / 3600),
+                 (unsigned)((sec % 3600) / 60));
+    int tw = (int)(strlen(ts) * g_line_h * 0.6f);
+    utf8font_drawSentance_buf(ts, scr_w - tw - 5, foot_y, 500, g_line_h, buf, scr_w, scr_h);
+}

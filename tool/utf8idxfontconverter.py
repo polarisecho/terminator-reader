@@ -5,67 +5,67 @@ import struct
 from PIL import Image, ImageFont, ImageDraw
 
 DEFAULT_OUT_DIR = os.path.dirname(os.path.abspath(__file__))
-DEFAULT_COMBINED_NAME = "default_font_100"
+DEFAULT_COMBINED_NAME = "default_font_80"
 
 # Jobs: list of dicts with ranges/font/fallback/name/height. Add more as needed.
 FONT_JOBS = [
 	{
-		"name": "default_font_100",
+		"name": "default_font_80",
 		"ranges": "00-FF",
 		"font": "cour.ttf",
 		"fallback": "cour.ttf",
-		"height": 100,
+		"height": 80,
 	},
 	{
-		"name": "default_font_100",
+		"name": "default_font_80",
 		"ranges": "0100-024F",
 		"font": "cour.ttf",
 		"fallback": "cour.ttf",
-		"height": 100,
+		"height": 80,
 	},
 	{
-		"name": "default_font_100",
+		"name": "default_font_50",
 		"ranges": "0370-04FF",
 		"font": "cour.ttf",
 		"fallback": "cour.ttf",
-		"height": 100,
+		"height": 80,
 	},
 	{
-		"name": "default_font_100",
+		"name": "default_font_50",
 		"ranges": "2000-206F",
 		"font": "cour.ttf",
 		"fallback": "cour.ttf",
-		"height": 100,
+		"height": 80,
 	},
 	{
-		"name": "default_font_100",
+		"name": "default_font_50",
 		"ranges": "20A0-20CF",
 		"font": "cour.ttf",
 		"fallback": "cour.ttf",
-		"height": 100,
+		"height": 80,
 	},
 
 
 	{
-		"name": "default_font_100",
+		"name": "default_font_50",
 		"ranges": "3000-303F",
 		"font": "fzyx.otf",
 		"fallback": "systb.otf",
-		"height": 100,
+		"height": 80,
 	},
 	{
-		"name": "default_font_100",
+		"name": "default_font_50",
 		"ranges": "4E00-9FFF",
 		"font": "fzyx.otf",
 		"fallback": "systb.otf",
-		"height": 100,
+		"height": 80,
 	},
 	{
-		"name": "default_font_100",
+		"name": "default_font_50",
 		"ranges": "FF00-FFEF",
 		"font": "fzyx.otf",
 		"fallback": "systb.otf",
-		"height": 100,
+		"height": 80,
 	},
 
 ]
