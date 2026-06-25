@@ -19,7 +19,7 @@ bool sd_init(uint8_t clk, uint8_t cmd, uint8_t d0, uint32_t freq_khz) {
         Serial.println("SD_MMC setPins failed");
         return false;
     }
-    if (SD_MMC.begin("/sdcard", true, false, freq_khz)) {
+    if (SD_MMC.begin("/sdcard", true, false, freq_khz)) {       //物理连接仅有1线模式
         return true;
     }
     Serial.printf("SD_MMC init failed (freq %lu kHz)\n", (unsigned long)freq_khz);

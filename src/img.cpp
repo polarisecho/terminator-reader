@@ -8,12 +8,28 @@
 #include <Arduino.h>
 #include "FastEPD.h"
 
+// ── 图片渲染旋转接口（见 img.h） ──
+static int g_img_rotation = 0;
+
+void img_set_rotation(int rot) {
+    rot = ((rot % 360) + 360) % 360;
+    g_img_rotation = rot;
+}
+int img_get_rotation() { return g_img_rotation; }
+
 namespace {
 struct JpegDrawContext {
   uint8_t* buffer;
-  int buf_w;
-  int buf_h;
-  bool dither;
+  int scr_w;        // 逻辑屏宽 = disp.width()
+  int scr_h;        // 逻辑屏高 = disp.height()
+  int rotation;     // 面板旋转（0/90/180/270）
+  int img_rot;      // 图片额外旋转（0/90/180/270）
+  int iw, ih;       // 图片原始尺寸
+  int srx, sry;     // 旋转后坐标的采样步长（>=1，用于下采样缩放）
+  int dst_x, dst_y; // 目标居中偏移（逻辑坐标）
+  // 快速通道：rot=0 且无缩放时跳过 switch/mod/div
+  bool fast_1x;     // img_rot==0 && srx==1 && sry==1
+  int  native_pitch;// native 缓冲区 pitch（预计算）
 };
 
 // 8-bit gray to 4bpp mapping thresholds (0-255). Adjust for contrast.
@@ -22,11 +38,24 @@ static const uint8_t kGrayTo4bppThresholds[16] = {
   206, 220, 232, 242, 248, 251, 253, 254
 };
 
+// 256-entry LUT：避免每像素 16 次比较
+static uint8_t kGrayLUT[256];
+static bool     kGrayLUT_done = false;
+static void init_gray_lut() {
+    if (kGrayLUT_done) return;
+    for (int i = 0; i < 256; i++) {
+        uint8_t g = (uint8_t)i;
+        uint8_t v = 15;
+        for (uint8_t t = 0; t < 16; t++) {
+            if (g <= kGrayTo4bppThresholds[t]) { v = t; break; }
+        }
+        kGrayLUT[i] = v;
+    }
+    kGrayLUT_done = true;
+}
+
 static uint8_t map_gray_to_4bpp(uint8_t gray) {
-  for (uint8_t i = 0; i < 16; i++) {
-    if (gray <= kGrayTo4bppThresholds[i]) return i;
-  }
-  return 15;
+    return kGrayLUT[gray];
 }
 
 struct PngDrawContext {
@@ -61,69 +90,132 @@ static void set_4bpp_pixel(uint8_t* buf, int buf_w, int x, int y, uint8_t val) {
   buf[idx] = cur;
 }
 
+// 旋转感知写入：把逻辑屏幕坐标 (lx,ly) 写入 native 缓冲区。
+// 会根据面板 rotation 做坐标变换，保证逻辑坐标"正立"地落到缓冲区。
+// （与 FastEPD 内部 bbepSetPixelFast16Clr 的旋转分支一致，参考 utf8font）
+static void put_pixel_native(uint8_t* buf, int scr_w, int scr_h, int rotation,
+                             int lx, int ly, uint8_t val) {
+  if (lx < 0 || lx >= scr_w || ly < 0 || ly >= scr_h) return;
+  int native_w, nx, ny;
+  switch (rotation) {
+    case 90:  native_w = scr_h; nx = ly;              ny = scr_w - 1 - lx; break;
+    case 180: native_w = scr_w; nx = scr_w - 1 - lx;  ny = scr_h - 1 - ly; break;
+    case 270: native_w = scr_h; nx = scr_h - 1 - ly;  ny = lx;             break;
+    default:  native_w = scr_w; nx = lx;              ny = ly;             break;
+  }
+  int pitch = (native_w + 1) / 2;
+  int idx = ny * pitch + (nx >> 1);
+  uint8_t cur = buf[idx];
+  if (nx & 1) cur = (cur & 0xF0) | (val & 0x0F);
+  else        cur = (cur & 0x0F) | ((val & 0x0F) << 4);
+  buf[idx] = cur;
+}
+
 static int jpeg_draw(JPEGDRAW* pDraw) {
   JpegDrawContext* ctx = static_cast<JpegDrawContext*>(pDraw->pUser);
   if (!ctx || !ctx->buffer) return 0;
-
-  int start_x = pDraw->x;
-  int start_y = pDraw->y;
-  int w = pDraw->iWidth;
-  int h = pDraw->iHeight;
+  int start_x = pDraw->x, start_y = pDraw->y;
+  int w = pDraw->iWidth, h = pDraw->iHeight;
   if (w <= 0 || h <= 0) return 1;
-
   const uint8_t* src = reinterpret_cast<const uint8_t*>(pDraw->pPixels);
-  if (ctx->dither) {
-    int src_pitch = (w + 1) / 2;
+
+  // ── 快速通道：无旋转、无缩放 ──
+  if (ctx->fast_1x) {
+    uint8_t* buf  = ctx->buffer;
+    int scr_w     = ctx->scr_w;
+    int scr_h     = ctx->scr_h;
+    int pitch     = ctx->native_pitch;
+    int dx        = ctx->dst_x;
+    int dy        = ctx->dst_y;
+    int rot       = ctx->rotation;
+
     for (int row = 0; row < h; row++) {
-      int dy = start_y + row;
-      if (dy < 0 || dy >= ctx->buf_h) continue;
-      const uint8_t* s = src + (row * src_pitch);
-      for (int col = 0; col < w; col++) {
-        int dx = start_x + col;
-        if (dx < 0 || dx >= ctx->buf_w) continue;
-        uint8_t v = s[col >> 1];
-        uint8_t pix = (col & 1) ? (v & 0x0F) : (v >> 4);
-        set_4bpp_pixel(ctx->buffer, ctx->buf_w, dx, dy, pix);
+      int sy = start_y + row;
+      if (sy < 0 || sy >= ctx->ih) continue;
+      int ly = dy + sy;
+      const uint8_t* s = src + row * w;
+
+      // rotation=90 的紧密内循环（最常用）
+      if (rot == 90) {
+        int nx = ly;
+        int nib_sh = (nx & 1) ? 0 : 4;  // 偶数→高半字节, 奇数→低半字节
+        int nx2 = nx >> 1;
+        for (int col = 0; col < w; col++) {
+          int sx = start_x + col;
+          if (sx < 0 || sx >= ctx->iw) continue;
+          int ny = scr_w - 1 - (dx + sx);
+          int idx = ny * pitch + nx2;
+          uint8_t pix = kGrayLUT[s[col]];
+          uint8_t cur = buf[idx];
+          if (nib_sh) cur = (cur & 0x0F) | (pix << 4);
+          else        cur = (cur & 0xF0) | pix;
+          buf[idx] = cur;
+        }
+      } else if (rot == 0) {
+        for (int col = 0; col < w; col++) {
+          int sx = start_x + col;
+          if (sx < 0 || sx >= ctx->iw) continue;
+          int lx = dx + sx;
+          int nx = lx, ny = ly;
+          int idx = ny * pitch + (nx >> 1);
+          uint8_t pix = kGrayLUT[s[col]];
+          uint8_t cur = buf[idx];
+          if (nx & 1) cur = (cur & 0xF0) | pix;
+          else        cur = (cur & 0x0F) | (pix << 4);
+          buf[idx] = cur;
+        }
+      } else if (rot == 180) {
+        for (int col = 0; col < w; col++) {
+          int sx = start_x + col;
+          if (sx < 0 || sx >= ctx->iw) continue;
+          int nx = scr_w - 1 - (dx + sx);
+          int ny = scr_h - 1 - ly;
+          int idx = ny * pitch + (nx >> 1);
+          uint8_t pix = kGrayLUT[s[col]];
+          uint8_t cur = buf[idx];
+          if (nx & 1) cur = (cur & 0xF0) | pix;
+          else        cur = (cur & 0x0F) | (pix << 4);
+          buf[idx] = cur;
+        }
+      } else { // 270
+        for (int col = 0; col < w; col++) {
+          int sx = start_x + col;
+          if (sx < 0 || sx >= ctx->iw) continue;
+          int nx = scr_h - 1 - ly;
+          int ny = dx + sx;
+          int idx = ny * pitch + (nx >> 1);
+          uint8_t pix = kGrayLUT[s[col]];
+          uint8_t cur = buf[idx];
+          if (nx & 1) cur = (cur & 0xF0) | pix;
+          else        cur = (cur & 0x0F) | (pix << 4);
+          buf[idx] = cur;
+        }
       }
     }
     return 1;
   }
 
+  // ── 通用路径：旋转 / 缩放 ──
   for (int row = 0; row < h; row++) {
-    int dy = start_y + row;
-    if (dy < 0 || dy >= ctx->buf_h) continue;
-    if (pDraw->iBpp == 16) {
-      // RGB565：2 字节/像素
-      const uint16_t* s16 = (const uint16_t*)(src + row * w * 2);
-      for (int col = 0; col < w; col++) {
-        int dx = start_x + col;
-        if (dx < 0 || dx >= ctx->buf_w) continue;
-        uint8_t gray = rgb565_to_gray(s16[col]);
-        uint8_t pix = map_gray_to_4bpp(gray);
-        set_4bpp_pixel(ctx->buffer, ctx->buf_w, dx, dy, pix);
+    int sy = start_y + row;
+    if (sy < 0 || sy >= ctx->ih) continue;
+    const uint8_t* s = src + row * w;
+    for (int col = 0; col < w; col++) {
+      int sx = start_x + col;
+      if (sx < 0 || sx >= ctx->iw) continue;
+      int rx, ry;
+      switch (ctx->img_rot) {
+        case 90:  rx = sy;                ry = ctx->iw - 1 - sx; break;
+        case 180: rx = ctx->iw - 1 - sx;  ry = ctx->ih - 1 - sy; break;
+        case 270: rx = ctx->ih - 1 - sy;  ry = sx;               break;
+        default:  rx = sx;                ry = sy;               break;
       }
-    } else if (pDraw->iBpp == 24) {
-      // RGB888：3 字节/像素
-      const uint8_t* s24 = src + row * w * 3;
-      for (int col = 0; col < w; col++) {
-        int dx = start_x + col;
-        if (dx < 0 || dx >= ctx->buf_w) continue;
-        uint8_t r = s24[col * 3];
-        uint8_t g = s24[col * 3 + 1];
-        uint8_t b = s24[col * 3 + 2];
-        uint8_t gray = (uint8_t)((r * 30 + g * 59 + b * 11) / 100);
-        uint8_t pix = map_gray_to_4bpp(gray);
-        set_4bpp_pixel(ctx->buffer, ctx->buf_w, dx, dy, pix);
-      }
-    } else {
-      // 8-bit 灰度：1 字节/像素
-      const uint8_t* s = src + (row * w);
-      for (int col = 0; col < w; col++) {
-        int dx = start_x + col;
-        if (dx < 0 || dx >= ctx->buf_w) continue;
-        uint8_t pix = map_gray_to_4bpp(s[col]);
-        set_4bpp_pixel(ctx->buffer, ctx->buf_w, dx, dy, pix);
-      }
+      if (ctx->srx > 1 && (rx % ctx->srx)) continue;
+      if (ctx->sry > 1 && (ry % ctx->sry)) continue;
+      int lx = ctx->dst_x + rx / ctx->srx;
+      int ly = ctx->dst_y + ry / ctx->sry;
+      put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h,
+                       ctx->rotation, lx, ly, kGrayLUT[s[col]]);
     }
   }
   return 1;
@@ -192,7 +284,7 @@ static int png_draw(PNGDRAW* pDraw) {
 }
 } // namespace
 
-bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path, int x, int y) {
+bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
   if (!path || !path[0]) {
     Serial.println("img: invalid path");
     return false;
@@ -225,42 +317,78 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path, int x, int y) {
     return false;
   }
 
-  // Dithering toggle: set false to disable and use plain 8-bit grayscale.
-  const bool enable_dither = false;
+  int iw = jpg->getWidth();
+  int ih = jpg->getHeight();
+  if (iw <= 0 || ih <= 0) {
+    Serial.println("img: jpeg size invalid");
+    jpg->close();
+    delete jpg;
+    return false;
+  }
+
+  int scr_w   = disp.width();
+  int scr_h   = disp.height();
+  int rotation = disp.getRotation();
+  // img_rot 语义 = 物理屏（native）坐标系旋转。换算为逻辑屏等效旋转。
+  int img_rot = (g_img_rotation - rotation + 360) % 360;
+
+  // 旋转后尺寸
+  int rw, rh;
+  if (img_rot == 90 || img_rot == 270) { rw = ih; rh = iw; }
+  else                                  { rw = iw; rh = ih; }
+
+  // 缩放：小图原尺寸不放大；大图等比缩放到屏内
+  int dst_w, dst_h;
+  if (rw <= scr_w && rh <= scr_h) {
+    dst_w = rw;
+    dst_h = rh;
+  } else {
+    // scale = min(scr_w/rw, scr_h/rh)，用整数交叉比较避免浮点
+    if ((int64_t)scr_w * rh <= (int64_t)scr_h * rw) {
+      dst_w = scr_w;
+      dst_h = (int)((int64_t)rh * scr_w / rw);
+    } else {
+      dst_h = scr_h;
+      dst_w = (int)((int64_t)rw * scr_h / rh);
+    }
+    if (dst_w < 1) dst_w = 1;
+    if (dst_h < 1) dst_h = 1;
+  }
+  int dst_x = (scr_w - dst_w) / 2;
+  int dst_y = (scr_h - dst_h) / 2;
+
+  // 旋转后坐标的采样步长（下采样），使采样点数 ≈ dst 尺寸
+  int srx = rw / dst_w; if (srx < 1) srx = 1;
+  int sry = rh / dst_h; if (sry < 1) sry = 1;
+
+
+  init_gray_lut();  // 确保 LUT 已初始化
 
   JpegDrawContext ctx;
-  ctx.buffer = disp.currentBuffer();
-  ctx.buf_w = disp.width();
-  ctx.buf_h = disp.height();
-  ctx.dither = enable_dither;
+  ctx.buffer  = disp.currentBuffer();
+  ctx.scr_w   = scr_w;
+  ctx.scr_h   = scr_h;
+  ctx.rotation = rotation;
+  ctx.img_rot = img_rot;
+  ctx.iw = iw; ctx.ih = ih;
+  ctx.srx = srx; ctx.sry = sry;
+  ctx.dst_x = dst_x; ctx.dst_y = dst_y;
+  // 快速通道：仅在真正 1:1 无缩放时启用（旋转后尺寸≤屏幕，目标=旋转后）
+  ctx.fast_1x = (img_rot == 0 && srx == 1 && sry == 1
+                  && rw <= scr_w && rh <= scr_h
+                  && dst_w == rw && dst_h == rh);
+  int native_w = (rotation == 90 || rotation == 270) ? scr_h : scr_w;
+  ctx.native_pitch = (native_w + 1) / 2;
   jpg->setUserPointer(&ctx);
 
-  if (enable_dither) {
-    jpg->setPixelType(FOUR_BIT_DITHERED);
-    uint8_t* dither = (uint8_t*)malloc((size_t)jpg->getWidth() * 16);
-    if (!dither) {
-      Serial.println("img: dither alloc failed");
-      jpg->close();
-      delete jpg;
-      return false;
-    }
-    int rc = jpg->decodeDither(x, y, dither, 0);
-    if (rc == 0) {
-      Serial.printf("img: dither fail rc=%d err=%d w=%d h=%d\n",
-                    rc, jpg->getLastError(), jpg->getWidth(), jpg->getHeight());
-    }
-    free(dither);
-  } else {
-    jpg->setPixelType(EIGHT_BIT_GRAYSCALE);  // 输出 8bpp 灰度
-    int rc = jpg->decode(x, y, 0);
-    if (rc == 0) {  // decode() 返回 1=成功 0=失败
-      Serial.printf("img: decode fail rc=%d err=%d w=%d h=%d bpp=%d\n",
-                    rc, jpg->getLastError(), jpg->getWidth(), jpg->getHeight(),
-                    jpg->getBpp());
-      jpg->close();
-      delete jpg;
-      return false;
-    }
+  jpg->setPixelType(EIGHT_BIT_GRAYSCALE);  // 输出 8bpp 灰度
+  int rc = jpg->decode(0, 0, 0);           // 源坐标解码，变换在回调内完成
+  if (rc == 0) {
+    Serial.printf("img: decode fail rc=%d err=%d w=%d h=%d bpp=%d\n",
+                  rc, jpg->getLastError(), iw, ih, jpg->getBpp());
+    jpg->close();
+    delete jpg;
+    return false;
   }
 
   jpg->close();
@@ -268,11 +396,13 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path, int x, int y) {
   return true;
 }
 
-bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path, int x, int y) {
+bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   if (!path || !path[0]) {
     Serial.println("img: invalid path");
     return false;
   }
+
+  init_gray_lut();
 
   PNG* png = new PNG();
   if (!png) {
@@ -340,8 +470,8 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path, int x, int y) {
   ctx.buf_w = disp.width();
   ctx.buf_h = disp.height();
   ctx.line = line;
-  ctx.x = x;
-  ctx.y = y;
+  ctx.x = 0;
+  ctx.y = 0;
 
   int rc = png->decode(&ctx, PNG_CHECK_CRC);
   if (rc != PNG_SUCCESS) {
@@ -360,16 +490,20 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path, int x, int y) {
 // ═══════════════════════════════════════════════════
 
 #include <sys/stat.h>
+#include <errno.h>
 #include <string.h>
 #include <SD_MMC.h>
 #include "esp_heap_caps.h"
 
-// 缓存文件头（6 字节）
+// 缓存文件头（12 字节）
 #pragma pack(push, 1)
 struct TmpHdr {
-    uint16_t w;
-    uint16_t h;
-    uint16_t bpp;   // 固定 4
+    uint16_t w;          // native 宽
+    uint16_t h;          // native 高
+    uint16_t bpp;        // 固定 4
+    uint16_t img_rot;    // 图片旋转角度（0/90/180/270）
+    uint16_t panel_rot;  // 面板旋转角度
+    uint16_t reserved;   // 预留
 };
 #pragma pack(pop)
 
@@ -382,20 +516,25 @@ static bool make_cache_path(const char* src, char* out, size_t out_sz) {
     return n > 0 && (size_t)n < out_sz;
 }
 
-// 递归创建目录 (跳过 /sdcard 前缀)
-static void mkdir_p(const char* path) {
+// 递归创建目录 (跳过 /sdcard 前缀)，用 POSIX mkdir 更可靠
+static bool mkdir_p(const char* path) {
     char tmp[512];
     strncpy(tmp, path, sizeof(tmp) - 1);
     tmp[sizeof(tmp) - 1] = 0;
     for (char* p = tmp + 8; *p; p++) {  // 跳过 "/sdcard/"
         if (*p == '/') {
             *p = 0;
-            if (!SD_MMC.exists(tmp)) SD_MMC.mkdir(tmp);
+            struct stat st;
+            if (stat(tmp, &st) != 0) mkdir(tmp, 0755);
             *p = '/';
         }
     }
-    // 最后一级（路径末尾无 '/'）
-    if (!SD_MMC.exists(tmp)) SD_MMC.mkdir(tmp);
+    struct stat st;
+    if (stat(tmp, &st) != 0 && mkdir(tmp, 0755) != 0) {
+        Serial.printf("img: cache mkdir FAIL %s (errno=%d)\n", tmp, errno);
+        return false;
+    }
+    return true;
 }
 
 bool img_show_jpg_cached(FASTEPD& disp, const char* jpg_path) {
@@ -407,60 +546,67 @@ bool img_show_jpg_cached(FASTEPD& disp, const char* jpg_path) {
     uint8_t* scr   = disp.currentBuffer();
     int      scr_w = disp.width();
     int      scr_h = disp.height();
+    int      rotation = disp.getRotation();
 
-    // ── 1. 尝试读取缓存 ──
+    int native_w = (rotation == 90 || rotation == 270) ? scr_h : scr_w;
+    int native_h = (rotation == 90 || rotation == 270) ? scr_w : scr_h;
+    size_t native_size = (size_t)((native_w + 1) / 2) * native_h;
+
+    // ── 1. 读缓存 ──
+    uint32_t t0 = millis();
     FILE* fc = fopen(cpath, "rb");
     if (fc) {
         TmpHdr hdr;
-        if (fread(&hdr, sizeof(hdr), 1, fc) == 1 && hdr.bpp == 4) {
-            size_t data_sz = (size_t)((hdr.w + 1) / 2) * hdr.h;
-            uint8_t* data = (uint8_t*)ps_malloc(data_sz);
-            if (data && fread(data, 1, data_sz, fc) == data_sz) {
-                fclose(fc);
-
-                // 居中 blit（4bpp，源和目标都已对齐偶数 x）
-                int dx = ((scr_w - hdr.w) / 2) & ~1;  // 偶数对齐
-                int dy = (scr_h - hdr.h) / 2;
-                if (dx < 0) dx = 0;
-                if (dy < 0) dy = 0;
-                int cw = (hdr.w > scr_w) ? scr_w : hdr.w;
-                int ch = (hdr.h > scr_h) ? scr_h : hdr.h;
-                int sx = (hdr.w > scr_w) ? ((hdr.w - scr_w) / 2) & ~1 : 0;
-                int sy = (hdr.h > scr_h) ? ((hdr.h - scr_h) / 2) : 0;
-
-                int dpitch = (scr_w + 1) / 2;
-                int spitch = (hdr.w + 1) / 2;
-                int bytes   = (cw + 1) / 2;
-                for (int row = 0; row < ch; row++) {
-                    uint8_t* d = scr + (dy + row) * dpitch + dx / 2;
-                    uint8_t* s = data + (sy + row) * spitch + sx / 2;
-                    memcpy(d, s, bytes);
-                }
-                free(data);
-                return true;
-            }
-            if (data) free(data);
+        bool ok = false;
+        if (fread(&hdr, sizeof(hdr), 1, fc) == 1 &&
+            hdr.bpp == 4 &&
+            hdr.w == (uint16_t)native_w &&
+            hdr.h == (uint16_t)native_h &&
+            hdr.img_rot == (uint16_t)g_img_rotation &&
+            hdr.panel_rot == (uint16_t)rotation) {
+            ok = (fread(scr, 1, native_size, fc) == native_size);
         }
         fclose(fc);
+        if (ok) {
+            Serial.printf("img: cache HIT %dx%d rot=%d %ums\n",
+                          native_w, native_h, g_img_rotation,
+                          (unsigned)(millis() - t0));
+            return true;
+        }
+        Serial.printf("img: cache STALE, re-render\n");
     }
 
-    // ── 2. 缓存未命中：直接渲染（图按原生面板做的，不需要居中） ──
-    if (!img_draw_jpeg_4bpp_from_sd(disp, jpg_path, 0, 0)) return false;
+    // ── 2. 渲染 ──
+    uint32_t t1 = millis();
+    if (!img_draw_jpeg_4bpp_from_sd(disp, jpg_path)) return false;
+    uint32_t t_render = millis() - t1;
 
-    // ── 4. 保存整屏到缓存 ──
+    // ── 3. 写缓存 ──
+    uint32_t t2 = millis();
     char dir[512];
     strncpy(dir, cpath, sizeof(dir) - 1);
     dir[sizeof(dir) - 1] = 0;
     char* ls = strrchr(dir, '/');
-    if (ls) { *ls = 0; mkdir_p(dir); }
+    if (ls) {
+        *ls = 0;
+        if (!mkdir_p(dir)) {
+            Serial.printf("img: cache mkdir FAIL %s\n", dir);
+        }
+    }
 
     fc = fopen(cpath, "wb");
     if (fc) {
-        TmpHdr hdr = {(uint16_t)scr_w, (uint16_t)scr_h, 4};
+        TmpHdr hdr = {(uint16_t)native_w, (uint16_t)native_h, 4,
+                      (uint16_t)g_img_rotation, (uint16_t)rotation, 0};
         fwrite(&hdr, sizeof(hdr), 1, fc);
-        size_t data_sz = (size_t)((scr_w + 1) / 2) * scr_h;
-        fwrite(scr, 1, data_sz, fc);
+        fwrite(scr, 1, native_size, fc);
         fclose(fc);
     }
+    uint32_t t_write = millis() - t2;
+
+    Serial.printf("img: render=%ums write=%ums total=%ums %dx%d rot=%d\n",
+                  (unsigned)t_render, (unsigned)t_write,
+                  (unsigned)(millis() - t0),
+                  native_w, native_h, g_img_rotation);
     return true;
 }
