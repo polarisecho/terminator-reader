@@ -14,11 +14,11 @@ static int g_page = 0;
 static int g_per_page = 20;
 static bool g_use_1bpp = true;
 
-// 左侧光标条
-static int bar_x() { return g_x-10; }
-static int bar_w() { int w = g_line_h * 6 / 10;  return w; }
+// 左侧光标黑方块（0.8 * 行高）
+static int bar_x() { return g_x-50; }
+static int bar_w() { int w = g_line_h * 8 / 10;  return w; }
 static int bar_y(int sel, int page) { return g_y + g_line_h + (sel - page * g_per_page) * g_line_h; }
-static void draw_bar(int idx, int page, uint8_t c) { g_disp->fillRect(bar_x(), bar_y(idx, page), bar_w(), g_line_h, c); }
+static void draw_bar(int idx, int page, uint8_t c) { g_disp->fillRect(bar_x(), bar_y(idx, page), bar_w(), bar_w(), c);g_disp->fillRect(bar_x()+3, bar_y(idx, page)+3, bar_w()-6, bar_w()-6, BBEP_WHITE); }
 
 static void format_size(char* out, size_t out_sz, size_t bytes) {
     if (bytes < 1024) {

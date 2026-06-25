@@ -1,6 +1,7 @@
 #include "app_reader.h"
 #include "app_reader_menu.h"
 #include "app_reader_txt.h"
+#include "app_reader_txt_set.h"
 #include "sysmode.h"
 #include "img.h"
 #include "btn.h"
@@ -21,9 +22,12 @@ void app_reader_init(FASTEPD& disp) {
 
     disp.setMode(BB_MODE_1BPP);
 
-    menu_reader_init(disp, 40, 50, disp.width() - 40, 100);
+    menu_reader_init(disp, 120, 50, disp.width() - 40, 100);
     if (!menu_reader_is_1bpp()) menu_reader_toggle_mode();
     menu_reader_open("/");
+
+    // 阅读器设置菜单（居中列表，复用主菜单布局参数）
+    reader_txt_set_init(disp, 400, 50, disp.width() - 40, 100);
 
     // 同步当前按钮状态，避免进入时残留按键触发误操作
     //g_btn_prev = t2_btnReadAll() & 0x0F;
@@ -59,6 +63,12 @@ void app_handle_btn(uint8_t btn_state) {
             menu_reader_refresh();
             return;
         }
+        if (g_mode == APP_MODE_BOOK_SET) {
+            // 从设置菜单返回阅读器
+            app_set_mode(APP_MODE_READER);
+            reader_txt_show_current();
+            return;
+        }
         app_toggle_shift();
         Serial.printf("BTN BACK shift=%s\n", g_shift ? "ON" : "OFF");
         sysmode_refresh_shift_indicator(*g_disp);
@@ -77,7 +87,9 @@ void app_handle_btn(uint8_t btn_state) {
                 if (g_shift) menu_reader_page_up();
                 else         menu_reader_select_prev();
                 break;
-            case APP_MODE_BOOK_SET: break;
+            case APP_MODE_BOOK_SET:
+                reader_txt_set_select_prev();
+                break;
             case APP_MODE_SET:      break;
         }
     }
@@ -92,7 +104,9 @@ void app_handle_btn(uint8_t btn_state) {
                 if (g_shift) menu_reader_page_down();
                 else         menu_reader_select_next();
                 break;
-            case APP_MODE_BOOK_SET: break;
+            case APP_MODE_BOOK_SET:
+                reader_txt_set_select_next();
+                break;
             case APP_MODE_SET:      break;
         }
     }
@@ -101,11 +115,36 @@ void app_handle_btn(uint8_t btn_state) {
         Serial.printf("BTN OK  mode=%d shift=%d\n", g_mode, g_shift);
         switch (g_mode) {
             case APP_MODE_IMAGE:
-            case APP_MODE_READER:
-                if (g_mode == APP_MODE_READER) reader_txt_save_page();
                 app_set_mode(APP_MODE_MENU);
                 menu_reader_refresh();
                 break;
+            case APP_MODE_READER:
+                // OK 呼出阅读设置菜单（不再直接退出）
+                app_set_mode(APP_MODE_BOOK_SET);
+                reader_txt_set_open();
+                break;
+
+            case APP_MODE_BOOK_SET: {
+                TxtSetAction act = reader_txt_set_enter();
+                switch (act) {
+                    case TXT_SET_RETURN:
+                        // 返回阅读器，恢复当前页
+                        app_set_mode(APP_MODE_READER);
+                        reader_txt_show_current();
+                        break;
+                    case TXT_SET_EXIT:
+                        // 退出到主菜单
+                        reader_txt_set_close();
+                        app_set_mode(APP_MODE_MENU);
+                        menu_reader_refresh();
+                        break;
+                    default:
+                        // 其余动作（关机/书签/跳转/重建索引）留出入口
+                        // 当前未实现，保持在设置菜单
+                        break;
+                }
+                break;
+            }
 
             case APP_MODE_MENU:
                 if (g_shift) {
@@ -195,7 +234,6 @@ void app_handle_btn(uint8_t btn_state) {
                 }
                 break;
 
-            case APP_MODE_BOOK_SET:
             case APP_MODE_SET:
                 break;
         }

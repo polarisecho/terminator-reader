@@ -441,6 +441,19 @@ void reader_txt_save_page() {
 
 int reader_txt_current_page() { return g_cur_page; }
 int reader_txt_total_pages()  { return (int)g_total_pages; }
+uint32_t reader_txt_reading_time_sec() { return g_reading_total_sec; }
+
+// 重新显示当前页（从设置菜单等界面返回时调用）
+void reader_txt_show_current() {
+    if (!g_disp || !g_txt_file || !g_page_offsets) return;
+    g_disp->setMode(BB_MODE_4BPP);
+    g_disp->clearWhite(false);
+    reader_txt_render();
+    g_disp->fullUpdate(false, false);
+    g_disp->backupPlane();
+    // 恢复后重新预渲染下一页
+    pre_render_next_page();
+}
 
 // ═══════════════════════════════════
 //  页渲染

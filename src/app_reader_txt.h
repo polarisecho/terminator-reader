@@ -30,9 +30,16 @@ void reader_txt_prev_page();
 // 渲染当前页（需主字体已初始化）
 void reader_txt_render();
 
+// 重新显示当前页（clearWhite + 渲染 + 全刷 + backup）
+// 用于从设置菜单等界面返回阅读器时恢复画面
+void reader_txt_show_current();
+
 // 查询
 int reader_txt_current_page();
 int reader_txt_total_pages();
+
+// 当前累计阅读时间（秒）
+uint32_t reader_txt_reading_time_sec();
 
 // 触发下一页预渲染（初始显示后调用）
 void reader_txt_pre_render();

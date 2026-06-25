@@ -8,7 +8,8 @@
 #include <Arduino.h>
 #include "FastEPD.h"
 
-// ── 图片渲染旋转接口（见 img.h） ──
+
+// ── 图片渲染旋转接口（见 img.h�?──
 static int g_img_rotation = 0;
 
 void img_set_rotation(int rot) {
@@ -22,14 +23,14 @@ struct JpegDrawContext {
   uint8_t* buffer;
   int scr_w;        // 逻辑屏宽 = disp.width()
   int scr_h;        // 逻辑屏高 = disp.height()
-  int rotation;     // 面板旋转（0/90/180/270）
-  int img_rot;      // 图片额外旋转（0/90/180/270）
+  int rotation;     // 面板旋转�?/90/180/270�?
+  int img_rot;      // 图片额外旋转�?/90/180/270�?
   int iw, ih;       // 图片原始尺寸
-  int srx, sry;     // 旋转后坐标的采样步长（>=1，用于下采样缩放）
-  int dst_x, dst_y; // 目标居中偏移（逻辑坐标）
-  // 快速通道：rot=0 且无缩放时跳过 switch/mod/div
+  int srx, sry;     // 旋转后坐标的采样步长�?=1，用于下采样缩放�?
+  int dst_x, dst_y; // 目标居中偏移（逻辑坐标�?
+  // 快速通道：rot=0 且无缩放时跳�?switch/mod/div
   bool fast_1x;     // img_rot==0 && srx==1 && sry==1
-  int  native_pitch;// native 缓冲区 pitch（预计算）
+  int  native_pitch;// native 缓冲�?pitch（预计算�?
 };
 
 // 8-bit gray to 4bpp mapping thresholds (0-255). Adjust for contrast.
@@ -38,7 +39,16 @@ static const uint8_t kGrayTo4bppThresholds[16] = {
   206, 220, 232, 242, 248, 251, 253, 254
 };
 
-// 256-entry LUT：避免每像素 16 次比较
+// ── 灰度映射模式�?──
+// 定义 IMG_GRAY_LINEAR  �?线性均匀映射（gray >> 4�?-255 均分 16 级）
+// 不定义（默认�?       �?阈值映射（kGrayTo4bppThresholds，视觉对比更好）
+#ifdef IMG_GRAY_LINEAR
+#define GRAY_TO_4BPP(g) ((uint8_t)((g) >> 4))
+#else
+#define GRAY_TO_4BPP(g) (kGrayLUT[(g)])
+#endif
+
+// 256-entry LUT：避免每像素 16 次比�?
 static uint8_t kGrayLUT[256];
 static bool     kGrayLUT_done = false;
 static void init_gray_lut() {
@@ -55,7 +65,7 @@ static void init_gray_lut() {
 }
 
 static uint8_t map_gray_to_4bpp(uint8_t gray) {
-    return kGrayLUT[gray];
+    return GRAY_TO_4BPP(gray);
 }
 
 struct PngDrawContext {
@@ -64,11 +74,11 @@ struct PngDrawContext {
   int scr_w;        // 逻辑屏宽
   int scr_h;        // 逻辑屏高
   int rotation;     // 面板旋转
-  int img_rot;      // 图片等效旋转（逻辑屏坐标系）
+  int img_rot;      // 图片等效旋转（逻辑屏坐标系�?
   int iw, ih;       // 图片原始尺寸
   int srx, sry;     // 采样步长
   int dst_x, dst_y; // 居中偏移
-  uint16_t* line;   // RGB565 行缓冲
+  uint16_t* line;   // RGB565 行缓�?
 };
 
 static uint8_t rgb565_to_gray(uint16_t rgb565) {
@@ -93,9 +103,9 @@ static void set_4bpp_pixel(uint8_t* buf, int buf_w, int x, int y, uint8_t val) {
   buf[idx] = cur;
 }
 
-// 旋转感知写入：把逻辑屏幕坐标 (lx,ly) 写入 native 缓冲区。
-// 会根据面板 rotation 做坐标变换，保证逻辑坐标"正立"地落到缓冲区。
-// （与 FastEPD 内部 bbepSetPixelFast16Clr 的旋转分支一致，参考 utf8font）
+// 旋转感知写入：把逻辑屏幕坐标 (lx,ly) 写入 native 缓冲区�?
+// 会根据面�?rotation 做坐标变换，保证逻辑坐标"正立"地落到缓冲区�?
+// （与 FastEPD 内部 bbepSetPixelFast16Clr 的旋转分支一致，参�?utf8font�?
 static void put_pixel_native(uint8_t* buf, int scr_w, int scr_h, int rotation,
                              int lx, int ly, uint8_t val) {
   if (lx < 0 || lx >= scr_w || ly < 0 || ly >= scr_h) return;
@@ -138,17 +148,17 @@ static int jpeg_draw(JPEGDRAW* pDraw) {
       int ly = dy + sy;
       const uint8_t* s = src + row * w;
 
-      // rotation=90 的紧密内循环（最常用）
+      // rotation=90 的紧密内循环（最常用�?
       if (rot == 90) {
         int nx = ly;
-        int nib_sh = (nx & 1) ? 0 : 4;  // 偶数→高半字节, 奇数→低半字节
+        int nib_sh = (nx & 1) ? 0 : 4;  // 偶数→高半字�? 奇数→低半字�?
         int nx2 = nx >> 1;
         for (int col = 0; col < w; col++) {
           int sx = start_x + col;
           if (sx < 0 || sx >= ctx->iw) continue;
           int ny = scr_w - 1 - (dx + sx);
           int idx = ny * pitch + nx2;
-          uint8_t pix = kGrayLUT[s[col]];
+          uint8_t pix = GRAY_TO_4BPP(s[col]);
           uint8_t cur = buf[idx];
           if (nib_sh) cur = (cur & 0x0F) | (pix << 4);
           else        cur = (cur & 0xF0) | pix;
@@ -161,7 +171,7 @@ static int jpeg_draw(JPEGDRAW* pDraw) {
           int lx = dx + sx;
           int nx = lx, ny = ly;
           int idx = ny * pitch + (nx >> 1);
-          uint8_t pix = kGrayLUT[s[col]];
+          uint8_t pix = GRAY_TO_4BPP(s[col]);
           uint8_t cur = buf[idx];
           if (nx & 1) cur = (cur & 0xF0) | pix;
           else        cur = (cur & 0x0F) | (pix << 4);
@@ -174,7 +184,7 @@ static int jpeg_draw(JPEGDRAW* pDraw) {
           int nx = scr_w - 1 - (dx + sx);
           int ny = scr_h - 1 - ly;
           int idx = ny * pitch + (nx >> 1);
-          uint8_t pix = kGrayLUT[s[col]];
+          uint8_t pix = GRAY_TO_4BPP(s[col]);
           uint8_t cur = buf[idx];
           if (nx & 1) cur = (cur & 0xF0) | pix;
           else        cur = (cur & 0x0F) | (pix << 4);
@@ -187,7 +197,7 @@ static int jpeg_draw(JPEGDRAW* pDraw) {
           int nx = scr_h - 1 - ly;
           int ny = dx + sx;
           int idx = ny * pitch + (nx >> 1);
-          uint8_t pix = kGrayLUT[s[col]];
+          uint8_t pix = GRAY_TO_4BPP(s[col]);
           uint8_t cur = buf[idx];
           if (nx & 1) cur = (cur & 0xF0) | pix;
           else        cur = (cur & 0x0F) | (pix << 4);
@@ -198,7 +208,7 @@ static int jpeg_draw(JPEGDRAW* pDraw) {
     return 1;
   }
 
-  // ── 通用路径：旋转 / 缩放 ──
+  // ── 通用路径：旋�?/ 缩放 ──
   for (int row = 0; row < h; row++) {
     int sy = start_y + row;
     if (sy < 0 || sy >= ctx->ih) continue;
@@ -218,7 +228,7 @@ static int jpeg_draw(JPEGDRAW* pDraw) {
       int lx = ctx->dst_x + rx / ctx->srx;
       int ly = ctx->dst_y + ry / ctx->sry;
       put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h,
-                       ctx->rotation, lx, ly, kGrayLUT[s[col]]);
+                       ctx->rotation, lx, ly, GRAY_TO_4BPP(s[col]));
     }
   }
   return 1;
@@ -277,11 +287,11 @@ static int png_draw(PNGDRAW* pDraw) {
   int w = pDraw->iWidth;
   if (w <= 0) return 1;
 
-  // 取当前行为 RGB565
+  // 取当前行�?RGB565
   ctx->png->getLineAsRGB565(pDraw, ctx->line, PNG_RGB565_LITTLE_ENDIAN, 0xFFFF);
 
   for (int sx = 0; sx < w; sx++) {
-    // 图片旋转：(sx,sy) -> (rx,ry)
+    // 图片旋转�?sx,sy) -> (rx,ry)
     int rx, ry;
     switch (ctx->img_rot) {
       case 90:  rx = sy;                ry = ctx->iw - 1 - sx; break;
@@ -289,14 +299,14 @@ static int png_draw(PNGDRAW* pDraw) {
       case 270: rx = ctx->ih - 1 - sy;  ry = sx;               break;
       default:  rx = sx;                ry = sy;               break;
     }
-    // 下采样缩放
+    // 下采样缩�?
     if (ctx->srx > 1 && (rx % ctx->srx)) continue;
     if (ctx->sry > 1 && (ry % ctx->sry)) continue;
     int lx = ctx->dst_x + rx / ctx->srx;
     int ly = ctx->dst_y + ry / ctx->sry;
 
     uint8_t gray = rgb565_to_gray(ctx->line[sx]);
-    uint8_t pix = kGrayLUT[gray];
+    uint8_t pix = GRAY_TO_4BPP(gray);
     put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h,
                      ctx->rotation, lx, ly, pix);
   }
@@ -349,15 +359,15 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
   int scr_w   = disp.width();
   int scr_h   = disp.height();
   int rotation = disp.getRotation();
-  // img_rot 语义 = 物理屏（native）坐标系旋转。换算为逻辑屏等效旋转。
+  // img_rot 语义 = 物理屏（native）坐标系旋转。换算为逻辑屏等效旋转�?
   int img_rot = (g_img_rotation - rotation + 360) % 360;
 
-  // 旋转后尺寸
+  // 旋转后尺�?
   int rw, rh;
   if (img_rot == 90 || img_rot == 270) { rw = ih; rh = iw; }
   else                                  { rw = iw; rh = ih; }
 
-  // 缩放：小图原尺寸不放大；大图等比缩放到屏内
+  // 缩放：小图原尺寸不放大；大图等比缩放到屏�?
   int dst_w, dst_h;
   if (rw <= scr_w && rh <= scr_h) {
     dst_w = rw;
@@ -377,7 +387,7 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
   int dst_x = (scr_w - dst_w) / 2;
   int dst_y = (scr_h - dst_h) / 2;
 
-  // 旋转后坐标的采样步长（下采样），使采样点数 ≈ dst 尺寸
+  // 旋转后坐标的采样步长（下采样），使采样点�?�?dst 尺寸
   int srx = rw / dst_w; if (srx < 1) srx = 1;
   int sry = rh / dst_h; if (sry < 1) sry = 1;
 
@@ -393,7 +403,7 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
   ctx.iw = iw; ctx.ih = ih;
   ctx.srx = srx; ctx.sry = sry;
   ctx.dst_x = dst_x; ctx.dst_y = dst_y;
-  // 快速通道：仅在真正 1:1 无缩放时启用（旋转后尺寸≤屏幕，目标=旋转后）
+  // 快速通道：仅在真�?1:1 无缩放时启用（旋转后尺寸≤屏幕，目标=旋转后）
   ctx.fast_1x = (img_rot == 0 && srx == 1 && sry == 1
                   && rw <= scr_w && rh <= scr_h
                   && dst_w == rw && dst_h == rh);
@@ -424,7 +434,7 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
 
   init_gray_lut();
 
-  // PNGIMAGE 结构体很大（含 24KB ucPixels + 33KB ucZLIB），用 PSRAM 分配
+  // PNGIMAGE 结构体很大（�?24KB ucPixels + 33KB ucZLIB），�?PSRAM 分配
   PNG* png = new (ps_malloc(sizeof(PNG))) PNG();
   if (!png) {
     Serial.println("img: png alloc failed");
@@ -448,7 +458,7 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
     free(png);
     return false;
   }
-  // PNG_TOO_BIG 检查（iPitch >= PNG_MAX_BUFFERED_PIXELS）
+  // PNG_TOO_BIG 检查（iPitch >= PNG_MAX_BUFFERED_PIXELS�?
   if (png->getLastError() == PNG_TOO_BIG) {
     Serial.printf("img: png TOO_BIG %dx%d bpp=%d (increase PNG_MAX_BUFFERED_PIXELS)\n",
                   iw, ih, png->getBpp());
@@ -463,12 +473,12 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   int rotation = disp.getRotation();
   int img_rot = (g_img_rotation - rotation + 360) % 360;
 
-  // 旋转后尺寸
+  // 旋转后尺�?
   int rw, rh;
   if (img_rot == 90 || img_rot == 270) { rw = ih; rh = iw; }
   else                                  { rw = iw; rh = ih; }
 
-  // 缩放：小图原尺寸不放大；大图等比缩放到屏内
+  // 缩放：小图原尺寸不放大；大图等比缩放到屏�?
   int dst_w, dst_h;
   if (rw <= scr_w && rh <= scr_h) {
     dst_w = rw; dst_h = rh;
@@ -488,13 +498,13 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   int srx = rw / dst_w; if (srx < 1) srx = 1;
   int sry = rh / dst_h; if (sry < 1) sry = 1;
 
-  // PNG 需要一个整图缓冲区（pImage）或 draw 回调。我们用回调模式，
-  // 但库仍要求 pImage 非 NULL 或 pfnDraw 非 NULL——我们设了 pfnDraw，
-  // 所以 pImage 可以为 NULL。但某些代码路径会检查 pImage，给个 dummy。
-  // 实际上 setBuffer(NULL) 即可，回调模式不需要整图缓冲。
+  // PNG 需要一个整图缓冲区（pImage）或 draw 回调。我们用回调模式�?
+  // 但库仍要�?pImage �?NULL �?pfnDraw �?NULL——我们设�?pfnDraw�?
+  // 所�?pImage 可以�?NULL。但某些代码路径会检�?pImage，给�?dummy�?
+  // 实际�?setBuffer(NULL) 即可，回调模式不需要整图缓冲�?
   png->setBuffer(nullptr);
 
-  // RGB565 行缓冲
+  // RGB565 行缓�?
   uint16_t* line = (uint16_t*)ps_malloc((size_t)iw * sizeof(uint16_t));
   if (!line) {
     Serial.println("img: png line alloc failed");
@@ -519,7 +529,7 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   Serial.printf("img: png %dx%d rot=%d -> rw%d rh%d dst %dx%d @(%d,%d) step %d/%d\n",
                 iw, ih, img_rot, rw, rh, dst_w, dst_h, dst_x, dst_y, srx, sry);
 
-  int rc = png->decode(&ctx, 0);  // 不检查 CRC 以加速
+  int rc = png->decode(&ctx, 0);  // 不检�?CRC 以加�?
   if (rc != PNG_SUCCESS) {
     Serial.printf("img: png decode error %d err=%d\n", rc, png->getLastError());
   }
@@ -531,9 +541,9 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   return rc == PNG_SUCCESS;
 }
 
-// ═══════════════════════════════════════════════════
-//  JPG 缓存显示（temp 目录，防重名双层路径）
-// ═══════════════════════════════════════════════════
+// ══════════════════════════════════════════════════�?
+//  JPG 缓存显示（temp 目录，防重名双层路径�?
+// ══════════════════════════════════════════════════�?
 
 #include <sys/stat.h>
 #include <errno.h>
@@ -541,19 +551,19 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
 #include <SD_MMC.h>
 #include "esp_heap_caps.h"
 
-// 缓存文件头（12 字节）
+// 缓存文件头（12 字节�?
 #pragma pack(push, 1)
 struct TmpHdr {
-    uint16_t w;          // native 宽
-    uint16_t h;          // native 高
+    uint16_t w;          // native �?
+    uint16_t h;          // native �?
     uint16_t bpp;        // 固定 4
-    uint16_t img_rot;    // 图片旋转角度（0/90/180/270）
+    uint16_t img_rot;    // 图片旋转角度�?/90/180/270�?
     uint16_t panel_rot;  // 面板旋转角度
     uint16_t reserved;   // 预留
 };
 #pragma pack(pop)
 
-// /sdcard/a/b/c.jpg → /sdcard/temp/a/b/c.jpg.tmp
+// /sdcard/a/b/c.jpg �?/sdcard/temp/a/b/c.jpg.tmp
 static bool make_cache_path(const char* src, char* out, size_t out_sz) {
     const char* pre = "/sdcard/";
     size_t plen = strlen(pre);
@@ -562,7 +572,7 @@ static bool make_cache_path(const char* src, char* out, size_t out_sz) {
     return n > 0 && (size_t)n < out_sz;
 }
 
-// 递归创建目录 (跳过 /sdcard 前缀)，用 POSIX mkdir 更可靠
+// 递归创建目录 (跳过 /sdcard 前缀)，用 POSIX mkdir 更可�?
 static bool mkdir_p(const char* path) {
     char tmp[512];
     strncpy(tmp, path, sizeof(tmp) - 1);
@@ -583,7 +593,7 @@ static bool mkdir_p(const char* path) {
     return true;
 }
 
-// ── 通用缓存显示实现（JPG/PNG 共用） ──
+// ── 通用缓存显示实现（JPG/PNG 共用�?──
 // render_fn 返回 true=渲染成功
 static bool show_cached_impl(FASTEPD& disp, const char* img_path,
                              bool (*render_fn)(FASTEPD&, const char*)) {
@@ -601,7 +611,7 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
     int native_h = (rotation == 90 || rotation == 270) ? scr_w : scr_h;
     size_t native_size = (size_t)((native_w + 1) / 2) * native_h;
 
-    // ── 1. 读缓存 ──
+    // ── 1. 读缓�?──
     uint32_t t0 = millis();
     FILE* fc = fopen(cpath, "rb");
     if (fc) {
@@ -630,7 +640,7 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
     if (!render_fn(disp, img_path)) return false;
     uint32_t t_render = millis() - t1;
 
-    // ── 3. 写缓存 ──
+    // ── 3. 写缓�?──
     uint32_t t2 = millis();
     char dir[512];
     strncpy(dir, cpath, sizeof(dir) - 1);
