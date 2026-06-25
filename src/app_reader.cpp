@@ -144,6 +144,26 @@ void app_handle_btn(uint8_t btn_state) {
                                 menu_reader_refresh();
                             }
                         }
+                        else if (strcasecmp(ext, ".png") == 0)
+                        {
+                            char full[544];
+                            snprintf(full, sizeof(full), "/sdcard%s", path);
+                            Serial.printf("IMG: opening %s\n", full);
+                            g_disp->clearWhite(false);
+                            app_set_mode(APP_MODE_IMAGE);
+                            g_disp->setMode(BB_MODE_4BPP);
+                            g_disp->fillScreen(0x0F);
+                            // ── 图片旋转入口：0=原始朝向(默认), 90/180/270 ──
+                            img_set_rotation(0);
+                            if (img_show_png_cached(*g_disp, full)) {
+                                g_disp->fullUpdate(false, false);
+                                g_disp->backupPlane();
+                            } else {
+                                Serial.printf("IMG: 打开失败 %s\n", full);
+                                app_set_mode(APP_MODE_MENU);
+                                menu_reader_refresh();
+                            }
+                        }
                         else if (strcasecmp(ext, ".txt") == 0)
                         {
                             char full[544];

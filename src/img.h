@@ -14,11 +14,13 @@ int  img_get_rotation();
 // 显示需处于 BB_MODE_4BPP 且有有效 framebuffer。
 bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path);
 
-// 从 SD 解码 PNG 并绘制到当前 4bpp 缓冲区（同上规则）。
-// 注意：当前 PNG 尚未适配旋转，仍按 ROT0 直接写入（旋转面板上会错位）。
+// 从 SD 解码 PNG 并绘制到当前 4bpp 缓冲区（同 JPG 规则：旋转+缩放居中）。
 bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path);
 
 // ── JPG 缓存显示 ──
 // 1. 先查 /sdcard/temp/<原路径结构>/<文件名>.jpg.tmp
 // 2. 命中则直接恢复；未命中则渲染 JPG（旋转+缩放居中）后存缓存，下次秒开
 bool img_show_jpg_cached(FASTEPD& disp, const char* jpg_path);
+
+// ── PNG 缓存显示（同 JPG 规则） ──
+bool img_show_png_cached(FASTEPD& disp, const char* png_path);

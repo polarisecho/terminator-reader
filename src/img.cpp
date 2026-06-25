@@ -59,13 +59,16 @@ static uint8_t map_gray_to_4bpp(uint8_t gray) {
 }
 
 struct PngDrawContext {
-  PNG* png;
+  PNG* png;          // 用于 getLineAsRGB565
   uint8_t* buffer;
-  int buf_w;
-  int buf_h;
-  uint16_t* line;
-  int x;
-  int y;
+  int scr_w;        // 逻辑屏宽
+  int scr_h;        // 逻辑屏高
+  int rotation;     // 面板旋转
+  int img_rot;      // 图片等效旋转（逻辑屏坐标系）
+  int iw, ih;       // 图片原始尺寸
+  int srx, sry;     // 采样步长
+  int dst_x, dst_y; // 居中偏移
+  uint16_t* line;   // RGB565 行缓冲
 };
 
 static uint8_t rgb565_to_gray(uint16_t rgb565) {
@@ -269,16 +272,33 @@ static void png_close(void* pHandle) {
 static int png_draw(PNGDRAW* pDraw) {
   PngDrawContext* ctx = static_cast<PngDrawContext*>(pDraw->pUser);
   if (!ctx || !ctx->png || !ctx->buffer || !ctx->line) return 0;
-  int y = ctx->y + pDraw->y;
-  if (y < 0 || y >= ctx->buf_h) return 1;
+  int sy = pDraw->y;
+  if (sy < 0 || sy >= ctx->ih) return 1;
+  int w = pDraw->iWidth;
+  if (w <= 0) return 1;
 
+  // 取当前行为 RGB565
   ctx->png->getLineAsRGB565(pDraw, ctx->line, PNG_RGB565_LITTLE_ENDIAN, 0xFFFF);
-  for (int x = 0; x < pDraw->iWidth; x++) {
-    int dx = ctx->x + x;
-    if (dx < 0 || dx >= ctx->buf_w) continue;
-    uint8_t gray = rgb565_to_gray(ctx->line[x]);
-    uint8_t pix = map_gray_to_4bpp(gray);
-    set_4bpp_pixel(ctx->buffer, ctx->buf_w, dx, y, pix);
+
+  for (int sx = 0; sx < w; sx++) {
+    // 图片旋转：(sx,sy) -> (rx,ry)
+    int rx, ry;
+    switch (ctx->img_rot) {
+      case 90:  rx = sy;                ry = ctx->iw - 1 - sx; break;
+      case 180: rx = ctx->iw - 1 - sx;  ry = ctx->ih - 1 - sy; break;
+      case 270: rx = ctx->ih - 1 - sy;  ry = sx;               break;
+      default:  rx = sx;                ry = sy;               break;
+    }
+    // 下采样缩放
+    if (ctx->srx > 1 && (rx % ctx->srx)) continue;
+    if (ctx->sry > 1 && (ry % ctx->sry)) continue;
+    int lx = ctx->dst_x + rx / ctx->srx;
+    int ly = ctx->dst_y + ry / ctx->sry;
+
+    uint8_t gray = rgb565_to_gray(ctx->line[sx]);
+    uint8_t pix = kGrayLUT[gray];
+    put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h,
+                     ctx->rotation, lx, ly, pix);
   }
   return 1;
 }
@@ -404,84 +424,110 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
 
   init_gray_lut();
 
-  PNG* png = new PNG();
+  // PNGIMAGE 结构体很大（含 24KB ucPixels + 33KB ucZLIB），用 PSRAM 分配
+  PNG* png = new (ps_malloc(sizeof(PNG))) PNG();
   if (!png) {
     Serial.println("img: png alloc failed");
     return false;
   }
 
-  if (!png->open(path, png_open, png_close, png_read, png_seek, png_draw)) {
-    Serial.printf("img: png open failed err=%d\n", png->getLastError());
-    delete png;
+  int open_rc = png->open(path, png_open, png_close, png_read, png_seek, png_draw);
+  if (open_rc != PNG_SUCCESS) {
+    Serial.printf("img: png open failed rc=%d err=%d\n", open_rc, png->getLastError());
+    png->~PNG();
+    free(png);
     return false;
   }
 
-  int w = png->getWidth();
-  int h = png->getHeight();
-  if (w <= 0) {
-    Serial.println("img: png width invalid");
+  int iw = png->getWidth();
+  int ih = png->getHeight();
+  if (iw <= 0 || ih <= 0) {
+    Serial.printf("img: png size invalid %dx%d err=%d\n", iw, ih, png->getLastError());
     png->close();
-    delete png;
+    png->~PNG();
+    free(png);
     return false;
   }
-  if (h <= 0) {
-    Serial.println("img: png height invalid");
+  // PNG_TOO_BIG 检查（iPitch >= PNG_MAX_BUFFERED_PIXELS）
+  if (png->getLastError() == PNG_TOO_BIG) {
+    Serial.printf("img: png TOO_BIG %dx%d bpp=%d (increase PNG_MAX_BUFFERED_PIXELS)\n",
+                  iw, ih, png->getBpp());
     png->close();
-    delete png;
+    png->~PNG();
+    free(png);
     return false;
   }
 
-  int png_buf_size = png->getBufferSize();
-  if (png_buf_size <= 0) {
-    int bpp = png->getBpp();
-    int pixel_type = png->getPixelType();
-    int channels = 1;
-    if (pixel_type == PNG_PIXEL_TRUECOLOR) channels = 3;
-    else if (pixel_type == PNG_PIXEL_TRUECOLOR_ALPHA) channels = 4;
-    else if (pixel_type == PNG_PIXEL_GRAY_ALPHA) channels = 2;
-    int bytes_per_channel = (bpp + 7) / 8;
-    if (bytes_per_channel < 1) bytes_per_channel = 1;
-    int line_bytes = (w * channels * bytes_per_channel) + 1;
-    png_buf_size = line_bytes * 2;
-  }
-  
-  uint8_t* png_buf = (uint8_t*)malloc((size_t)png_buf_size);
-  Serial.printf("size of pngbuf: %u\n", png_buf_size);
-  if (!png_buf) {
-    Serial.println("img: png buffer alloc failed");
-    png->close();
-    delete png;
-    return false;
-  }
-  png->setBuffer(png_buf);
+  int scr_w   = disp.width();
+  int scr_h   = disp.height();
+  int rotation = disp.getRotation();
+  int img_rot = (g_img_rotation - rotation + 360) % 360;
 
-  uint16_t* line = (uint16_t*)malloc((size_t)w * sizeof(uint16_t));
+  // 旋转后尺寸
+  int rw, rh;
+  if (img_rot == 90 || img_rot == 270) { rw = ih; rh = iw; }
+  else                                  { rw = iw; rh = ih; }
+
+  // 缩放：小图原尺寸不放大；大图等比缩放到屏内
+  int dst_w, dst_h;
+  if (rw <= scr_w && rh <= scr_h) {
+    dst_w = rw; dst_h = rh;
+  } else {
+    if ((int64_t)scr_w * rh <= (int64_t)scr_h * rw) {
+      dst_w = scr_w;
+      dst_h = (int)((int64_t)rh * scr_w / rw);
+    } else {
+      dst_h = scr_h;
+      dst_w = (int)((int64_t)rw * scr_h / rh);
+    }
+    if (dst_w < 1) dst_w = 1;
+    if (dst_h < 1) dst_h = 1;
+  }
+  int dst_x = (scr_w - dst_w) / 2;
+  int dst_y = (scr_h - dst_h) / 2;
+  int srx = rw / dst_w; if (srx < 1) srx = 1;
+  int sry = rh / dst_h; if (sry < 1) sry = 1;
+
+  // PNG 需要一个整图缓冲区（pImage）或 draw 回调。我们用回调模式，
+  // 但库仍要求 pImage 非 NULL 或 pfnDraw 非 NULL——我们设了 pfnDraw，
+  // 所以 pImage 可以为 NULL。但某些代码路径会检查 pImage，给个 dummy。
+  // 实际上 setBuffer(NULL) 即可，回调模式不需要整图缓冲。
+  png->setBuffer(nullptr);
+
+  // RGB565 行缓冲
+  uint16_t* line = (uint16_t*)ps_malloc((size_t)iw * sizeof(uint16_t));
   if (!line) {
     Serial.println("img: png line alloc failed");
-    free(png_buf);
     png->close();
-    delete png;
+    png->~PNG();
+    free(png);
     return false;
   }
 
   PngDrawContext ctx;
   ctx.png = png;
   ctx.buffer = disp.currentBuffer();
-  ctx.buf_w = disp.width();
-  ctx.buf_h = disp.height();
+  ctx.scr_w = scr_w;
+  ctx.scr_h = scr_h;
+  ctx.rotation = rotation;
+  ctx.img_rot = img_rot;
+  ctx.iw = iw; ctx.ih = ih;
+  ctx.srx = srx; ctx.sry = sry;
+  ctx.dst_x = dst_x; ctx.dst_y = dst_y;
   ctx.line = line;
-  ctx.x = 0;
-  ctx.y = 0;
 
-  int rc = png->decode(&ctx, PNG_CHECK_CRC);
+  Serial.printf("img: png %dx%d rot=%d -> rw%d rh%d dst %dx%d @(%d,%d) step %d/%d\n",
+                iw, ih, img_rot, rw, rh, dst_w, dst_h, dst_x, dst_y, srx, sry);
+
+  int rc = png->decode(&ctx, 0);  // 不检查 CRC 以加速
   if (rc != PNG_SUCCESS) {
-    Serial.printf("img: png decode error %d\n", png->getLastError());
+    Serial.printf("img: png decode error %d err=%d\n", rc, png->getLastError());
   }
 
   free(line);
-  free(png_buf);
   png->close();
-  delete png;
+  png->~PNG();
+  free(png);
   return rc == PNG_SUCCESS;
 }
 
@@ -537,11 +583,14 @@ static bool mkdir_p(const char* path) {
     return true;
 }
 
-bool img_show_jpg_cached(FASTEPD& disp, const char* jpg_path) {
-    if (!jpg_path || !jpg_path[0]) return false;
+// ── 通用缓存显示实现（JPG/PNG 共用） ──
+// render_fn 返回 true=渲染成功
+static bool show_cached_impl(FASTEPD& disp, const char* img_path,
+                             bool (*render_fn)(FASTEPD&, const char*)) {
+    if (!img_path || !img_path[0]) return false;
 
     char cpath[512];
-    if (!make_cache_path(jpg_path, cpath, sizeof(cpath))) return false;
+    if (!make_cache_path(img_path, cpath, sizeof(cpath))) return false;
 
     uint8_t* scr   = disp.currentBuffer();
     int      scr_w = disp.width();
@@ -578,7 +627,7 @@ bool img_show_jpg_cached(FASTEPD& disp, const char* jpg_path) {
 
     // ── 2. 渲染 ──
     uint32_t t1 = millis();
-    if (!img_draw_jpeg_4bpp_from_sd(disp, jpg_path)) return false;
+    if (!render_fn(disp, img_path)) return false;
     uint32_t t_render = millis() - t1;
 
     // ── 3. 写缓存 ──
@@ -609,4 +658,12 @@ bool img_show_jpg_cached(FASTEPD& disp, const char* jpg_path) {
                   (unsigned)(millis() - t0),
                   native_w, native_h, g_img_rotation);
     return true;
+}
+
+bool img_show_jpg_cached(FASTEPD& disp, const char* jpg_path) {
+    return show_cached_impl(disp, jpg_path, img_draw_jpeg_4bpp_from_sd);
+}
+
+bool img_show_png_cached(FASTEPD& disp, const char* png_path) {
+    return show_cached_impl(disp, png_path, img_draw_png_4bpp_from_sd);
 }
