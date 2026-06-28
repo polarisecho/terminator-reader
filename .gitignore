@@ -3,3 +3,12 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+
+# 字体二进制文件
+*.fnt
+*.fdx
+
+# tool 文件夹中的图片
+tool/*.png
+tool/*.jpg
+tool/*.jpeg
