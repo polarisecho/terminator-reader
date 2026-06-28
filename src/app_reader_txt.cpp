@@ -106,6 +106,7 @@ static bool load_index() {
 
     g_cur_page   = hdr[IDX_CUR_PAGE];
     g_total_pages = hdr[IDX_TOTAL_PAGES];
+    g_reading_total_sec = hdr[IDX_READ_TIME];  // 累加：从上次保存的阅读时间恢复
     if (g_total_pages == 0) { fclose(f); return false; }
 
     g_page_offsets = (uint32_t*)ps_malloc(g_total_pages * sizeof(uint32_t));
@@ -432,11 +433,22 @@ void reader_txt_save_page() {
     if (!g_idx_path[0] || !g_page_offsets) return;
     FILE* f = fopen(g_idx_path, "r+b");
     if (!f) { Serial.println("reader: 保存页码失败，无法打开 idx"); return; }
+    // 先把当前会话累计的时间叠加到 g_reading_total_sec
+    uint32_t now = millis();
+    if (g_last_turn_ms > 0 && now > g_last_turn_ms) {
+        g_reading_total_sec += (now - g_last_turn_ms) / 1000;
+    }
+    g_last_turn_ms = now;
+    // 写页码
     fseek(f, IDX_CUR_PAGE * sizeof(uint32_t), SEEK_SET);
     uint32_t v = (uint32_t)g_cur_page;
     fwrite(&v, sizeof(v), 1, f);
+    // 写阅读时间（单位：秒）
+    fseek(f, IDX_READ_TIME * sizeof(uint32_t), SEEK_SET);
+    uint32_t t = g_reading_total_sec;
+    fwrite(&t, sizeof(t), 1, f);
     fclose(f);
-    Serial.printf("reader: 页码 %u 已保存\n", v);
+    Serial.printf("reader: 页码 %u 阅读时间 %us 已保存\n", v, t);
 }
 
 int reader_txt_current_page() { return g_cur_page; }
