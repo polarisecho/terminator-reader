@@ -1377,7 +1377,7 @@ int bbepSetDefinedPanel(FASTEPDSTATE *pState, int iPanel)
             break;
         case BBEP_DISPLAY_ED1150C1:
             bbepSetPanelSize(pState, 2760, 2070, BB_PANEL_FLAG_NONE, -2000);
-            bbepSetCustomMatrix(pState, u8TenPointThreeMatrix, sizeof(u8TenPointThreeMatrix));//原来是u8FivePointTwoMatrix
+            bbepSetCustomMatrix(pState, u8TenPointThreeMatrix, sizeof(u8FivePointTwoMatrix));//原来是u8FivePointTwoMatrix
             break;
     } // switch on panel
     return BBEP_SUCCESS;

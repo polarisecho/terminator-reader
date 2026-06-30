@@ -148,7 +148,6 @@ void menu_reader_refresh() {
 
 bool menu_reader_enter() {
     if (g_select == 0) return menu_reader_up();          // "返回"
-    if (g_select == sd_dir_count()) return false;         // 末项预留
     if (!sd_dir_enter(g_select - 1)) return false;
     g_select=0; g_page=0; refresh_full(); return true;
 }
@@ -216,7 +215,6 @@ void menu_reader_goto_page(int page) {
 int  menu_reader_selected_index() { return g_select; }
 bool menu_reader_selected_is_dir() {
     if (g_select == 0) return false;       // "返回" 不是目录
-    if (g_select == sd_dir_count()) return false;  // 末项预留
     const DirEntry* e = sd_dir_get(g_select - 1);
     return e && e->is_dir;
 }
@@ -226,7 +224,7 @@ int  menu_reader_count()       { return sd_dir_count(); }
 int  menu_reader_total_pages() { int n=sd_dir_count(); return n>0 ? (n+g_per_page-1)/g_per_page : 0; }
 
 const char* menu_reader_selected_path() {
-    if (g_select == 0 || g_select == sd_dir_count()) return "";
+    if (g_select == 0) return "";
     const DirEntry* e = sd_dir_get(g_select - 1);
     if (!e) return "";
     const char* base = sd_dir_path();

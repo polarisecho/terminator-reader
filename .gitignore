@@ -4,6 +4,9 @@
 .vscode/launch.json
 .vscode/ipch
 
+# 嘉立创备份文件夹
+hadrware/*_backup/
+
 # 字体二进制文件
 *.fnt
 *.fdx
