@@ -43,6 +43,7 @@ uint16_t decode_utf8_to_codepoint(const char* s, uint8_t len);
 const FontIndexHeader* utf8font_header();
 const GlyphInfo* utf8font_find_glyph(uint16_t cp);
 uint8_t get_glyph_adv_width(uint16_t cp);
+int utf8font_measure_text(const char* str);
 bool utf8font_read_glyph(uint16_t cp, uint8_t* out_buf, size_t buf_len, GlyphInfo* out_info);
 
 // Optional global pixel callback for simple rendering.

@@ -110,7 +110,6 @@ static void refresh_full() {
     render_list();
     draw_bar(g_select, BBEP_BLACK);
     g_select_prev = g_select;
-    sysmode_draw_statusbar(*g_disp);
     g_disp->fullUpdate(false, false);
     g_disp->backupPlane();
 }

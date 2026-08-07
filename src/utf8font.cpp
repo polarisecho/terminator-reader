@@ -317,6 +317,29 @@ static void glyph_cache_clear() {
     g_cache_bytes = 0;
 }
 
+int utf8font_measure_text(const char* str) {
+    if (!str) return 0;
+    int width = 0;
+    int line_width = 0;
+    const char* p = str;
+    while (*p) {
+        if (*p == '\n') {
+            if (line_width > width) width = line_width;
+            line_width = 0;
+            ++p;
+            continue;
+        }
+        const uint8_t len = utf8_char_length((uint8_t)*p);
+        if (len == 0) {
+            ++p;
+            continue;
+        }
+        line_width += get_glyph_adv_width(decode_utf8_to_codepoint(p, len));
+        p += len;
+    }
+    return line_width > width ? line_width : width;
+}
+
 void utf8font_trim_glyph_cache() {
     glyph_cache_clear();
 }

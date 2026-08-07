@@ -15,11 +15,68 @@ static AppMode g_mode = APP_MODE_MENU;
 static uint8_t g_btn_prev = 0x0F;
 static bool g_shift = false;
 
+enum ImageType : uint8_t {
+    IMAGE_TYPE_NONE,
+    IMAGE_TYPE_JPG,
+    IMAGE_TYPE_PNG,
+};
+
+static ImageType g_image_type = IMAGE_TYPE_NONE;
+static char g_image_path[544] = {};
+
+static void clear_current_image() {
+    g_image_type = IMAGE_TYPE_NONE;
+    g_image_path[0] = 0;
+}
+
+static bool render_current_image() {
+    if (!g_disp || g_image_type == IMAGE_TYPE_NONE || !g_image_path[0]) {
+        return false;
+    }
+
+    g_disp->clearWhite(false);
+    g_disp->setMode(BB_MODE_4BPP);
+    g_disp->fillScreen(0x0F);
+    const bool ok = g_image_type == IMAGE_TYPE_JPG
+        ? img_show_jpg_cached(*g_disp, g_image_path)
+        : img_show_png_cached(*g_disp, g_image_path);
+    if (ok) {
+        g_disp->fullUpdate(CLEAR_NONE, false);
+        g_disp->backupPlane();
+    }
+    return ok;
+}
+
+static bool open_image(const char* path, ImageType type) {
+    if (!path || !path[0]) return false;
+    strncpy(g_image_path, path, sizeof(g_image_path) - 1);
+    g_image_path[sizeof(g_image_path) - 1] = 0;
+    g_image_type = type;
+
+    img_set_rotation(0);
+    img_restore_cached_rotation(*g_disp, g_image_path);
+    app_set_mode(APP_MODE_IMAGE);
+    return render_current_image();
+}
+
+static void rotate_current_image(int delta) {
+    img_set_rotation(img_get_rotation() + delta);
+    Serial.printf("IMG: rotate %s -> %d deg\n",
+                  delta > 0 ? "left" : "right", img_get_rotation());
+    if (!render_current_image()) {
+        Serial.printf("IMG: rotate/render failed %s\n", g_image_path);
+        clear_current_image();
+        app_set_mode(APP_MODE_MENU);
+        menu_reader_refresh();
+    }
+}
+
 void app_reader_init(FASTEPD& disp) {
     g_disp = &disp;
     g_mode = APP_MODE_MENU;
     g_btn_prev = 0x0F;
     g_shift = false;
+    clear_current_image();
 
     disp.setMode(BB_MODE_1BPP);
 
@@ -60,6 +117,7 @@ void app_handle_btn(uint8_t btn_state) {
     if (btn_pressed(BTN_BACK, cur, prev)) {
         if (g_mode == APP_MODE_IMAGE || g_mode == APP_MODE_READER) {
             if (g_mode == APP_MODE_READER) reader_txt_save_page();
+            if (g_mode == APP_MODE_IMAGE) clear_current_image();
             app_set_mode(APP_MODE_MENU);
             menu_reader_refresh();
             return;
@@ -81,6 +139,9 @@ void app_handle_btn(uint8_t btn_state) {
     if (btn_pressed(BTN_UP, cur, prev)) {
         Serial.printf("BTN UP  mode=%d shift=%d\n", g_mode, g_shift);
         switch (g_mode) {
+            case APP_MODE_IMAGE:
+                rotate_current_image(90);
+                break;
             case APP_MODE_READER:
                 reader_txt_prev_page();
                 break;
@@ -98,6 +159,9 @@ void app_handle_btn(uint8_t btn_state) {
     if (btn_pressed(BTN_DOWN, cur, prev)) {
         Serial.printf("BTN DOWN mode=%d shift=%d\n", g_mode, g_shift);
         switch (g_mode) {
+            case APP_MODE_IMAGE:
+                rotate_current_image(-90);
+                break;
             case APP_MODE_READER:
                 reader_txt_next_page();
                 break;
@@ -116,6 +180,7 @@ void app_handle_btn(uint8_t btn_state) {
         Serial.printf("BTN OK  mode=%d shift=%d\n", g_mode, g_shift);
         switch (g_mode) {
             case APP_MODE_IMAGE:
+                clear_current_image();
                 app_set_mode(APP_MODE_MENU);
                 menu_reader_refresh();
                 break;
@@ -168,17 +233,9 @@ void app_handle_btn(uint8_t btn_state) {
                             char full[544];
                             snprintf(full, sizeof(full), "/sdcard%s", path);
                             Serial.printf("IMG: opening %s\n", full);
-                            g_disp->clearWhite(false);
-                            app_set_mode(APP_MODE_IMAGE);
-                            g_disp->setMode(BB_MODE_4BPP);
-                            g_disp->fillScreen(0x0F);
                             // ── 图片旋转入口：0=原始朝向(默认), 90/180/270 ──
-                            img_set_rotation(0);
-                            if (img_show_jpg_cached(*g_disp, full)) {
-                                
-                                g_disp->fullUpdate(false, false);
-                                g_disp->backupPlane();
-                            } else {
+                            if (!open_image(full, IMAGE_TYPE_JPG)) {
+                                clear_current_image();
                                 Serial.printf("IMG: 打开失败 %s\n", full);
                                 app_set_mode(APP_MODE_MENU);
                                 menu_reader_refresh();
@@ -189,16 +246,9 @@ void app_handle_btn(uint8_t btn_state) {
                             char full[544];
                             snprintf(full, sizeof(full), "/sdcard%s", path);
                             Serial.printf("IMG: opening %s\n", full);
-                            g_disp->clearWhite(false);
-                            app_set_mode(APP_MODE_IMAGE);
-                            g_disp->setMode(BB_MODE_4BPP);
-                            g_disp->fillScreen(0x0F);
                             // ── 图片旋转入口：0=原始朝向(默认), 90/180/270 ──
-                            img_set_rotation(0);
-                            if (img_show_png_cached(*g_disp, full)) {
-                                g_disp->fullUpdate(false, false);
-                                g_disp->backupPlane();
-                            } else {
+                            if (!open_image(full, IMAGE_TYPE_PNG)) {
+                                clear_current_image();
                                 Serial.printf("IMG: 打开失败 %s\n", full);
                                 app_set_mode(APP_MODE_MENU);
                                 menu_reader_refresh();

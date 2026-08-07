@@ -424,14 +424,18 @@ static void turn_page(int new_page) {
     g_disp->setMode(BB_MODE_4BPP);
     t2_btn_capture_begin();
 
-    if (g_pre_rendered_page == new_page) {
+    const bool pre_render_hit = (g_pre_rendered_page == new_page);
+    if (pre_render_hit) {
         // 命中！直接刷
     } else {
         g_disp->clearWhite(false);
         reader_txt_render();
     }
 
-    g_disp->fullUpdate(CLEAR_FAST, false);
+    // A cache miss has already performed the complete black/white clear in
+    // clearWhite(). Do not repeat CLEAR_FAST before sending the final page.
+    // A cache hit has not cleared the physical panel, so it still needs it.
+    g_disp->fullUpdate(pre_render_hit ? CLEAR_FAST : CLEAR_NONE, false);
     g_disp->backupPlane();
     t2_btn_capture_end();
 
@@ -604,11 +608,9 @@ void reader_txt_render() {
     // ── 右下角阅读时间 ──
     uint32_t sec = g_reading_total_sec;
     char ts[16];
-    if (sec < 3600)
-        snprintf(ts, sizeof(ts), "%um", (unsigned)(sec / 60));
-    else
-        snprintf(ts, sizeof(ts), "%uh%um", (unsigned)(sec / 3600),
-                 (unsigned)((sec % 3600) / 60));
-    int tw = (int)(strlen(ts) * g_line_h * 0.6f);
-    utf8font_drawSentance_buf(ts, scr_w - tw - 5, foot_y, 500, g_line_h, buf, scr_w, scr_h);
+    snprintf(ts, sizeof(ts), "%uh%um", (unsigned)(sec / 3600),
+             (unsigned)((sec % 3600) / 60));
+    int tw = utf8font_measure_text(ts);
+    utf8font_drawSentance_buf(ts, scr_w - tw - 5, foot_y, scr_w - 5,
+                              g_line_h, buf, scr_w, scr_h);
 }

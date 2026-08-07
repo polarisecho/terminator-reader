@@ -14,10 +14,12 @@ static int g_select = 0;
 static int g_page = 0;
 static int g_per_page = 20;
 static bool g_use_1bpp = true;
+static constexpr int FOOTER_BOTTOM_MARGIN = 20;
 
 // 左侧光标黑方块（0.8 * 行高）
 static int bar_x() { return g_x-50; }
 static int bar_w() { int w = g_line_h * 8 / 10;  return w; }
+static int list_text_x() { return bar_x() + bar_w() + 20; }
 static int bar_y(int sel, int page) { return g_y + g_line_h + (sel - page * g_per_page) * g_line_h; }
 static void draw_bar(int idx, int page, uint8_t c) { g_disp->fillRect(bar_x(), bar_y(idx, page), bar_w(), bar_w(), c);g_disp->fillRect(bar_x()+3, bar_y(idx, page)+3, bar_w()-6, bar_w()-6, BBEP_WHITE); }
 
@@ -33,6 +35,39 @@ static void format_size(char* out, size_t out_sz, size_t bytes) {
     }
 }
 
+static void fit_text_ellipsis(const char* src, char* out, size_t out_sz,
+                              int max_px) {
+    if (!out || out_sz == 0) return;
+    out[0] = 0;
+    if (!src || max_px <= 0) return;
+    if (utf8font_measure_text(src) <= max_px) {
+        strncpy(out, src, out_sz - 1);
+        out[out_sz - 1] = 0;
+        return;
+    }
+
+    static const char dots[] = "...";
+    const int dots_w = utf8font_measure_text(dots);
+    const char* p = src;
+    size_t used = 0;
+    int width = 0;
+    while (*p) {
+        uint8_t len = utf8_char_length((uint8_t)*p);
+        if (len == 0) {
+            ++p;
+            continue;
+        }
+        const int adv = get_glyph_adv_width(decode_utf8_to_codepoint(p, len));
+        if (width + adv + dots_w > max_px || used + len >= out_sz) break;
+        memcpy(out + used, p, len);
+        used += len;
+        width += adv;
+        p += len;
+    }
+    out[used] = 0;
+    if (used + sizeof(dots) <= out_sz) memcpy(out + used, dots, sizeof(dots));
+}
+
 static inline int scr_w() { return g_disp->width(); }
 static inline int scr_h() { return g_disp->height(); }
 static inline uint8_t* scr_buf() { return g_disp->currentBuffer(); }
@@ -41,16 +76,18 @@ static void render_list() {
     int n = sd_dir_count();
     uint8_t* buf = scr_buf();
     int w = scr_w(), h = scr_h();
+    const int text_x = list_text_x();
 
     char title[512];
-    snprintf(title, sizeof(title), " %s  (%d项)", sd_dir_path(), n);
-    utf8font_drawSentance_buf(title, g_x, g_y, g_max_w, g_line_h, buf, w, h);
+    snprintf(title, sizeof(title), "%s  (%d项)", sd_dir_path(), n);
+    utf8font_drawSentance_buf(title, text_x, g_y, g_max_w, g_line_h, buf, w, h);
     t2_btn_capture_poll();
 
     int cur_y = g_y + g_line_h;
 
     // "返回" 虚拟条目（始终在第一行）
-    utf8font_drawSentance_buf(" \xE2\x86\x90 返回", g_x, cur_y, g_max_w, g_line_h, buf, w, h);
+    utf8font_drawSentance_buf("\xE2\x86\x90 返回", text_x, cur_y,
+                              g_max_w, g_line_h, buf, w, h);
     t2_btn_capture_poll();
     cur_y += g_line_h;
 
@@ -61,25 +98,62 @@ static void render_list() {
         for (int i = start; i < end; i++) {
             const DirEntry* e = sd_dir_get(i);
             if (!e) continue;
-            char line[300], sz[32];
+            char line[300], clipped[280], sz[32];
             format_size(sz, sizeof(sz), e->size);
-            const char* m = " ";
-            if (e->is_dir) snprintf(line, sizeof(line), "%s[%s]", m, e->name);
-            else snprintf(line, sizeof(line), "%s%s  %s", m, e->name, sz);
-            utf8font_drawSentance_buf(line, g_x, cur_y, g_max_w, g_line_h, buf, w, h);
+            int list_right = g_max_w;
+            if (list_right > w - 5) list_right = w - 5;
+            if (e->is_dir) {
+                const int brackets_w = utf8font_measure_text("[]");
+                fit_text_ellipsis(e->name, clipped, sizeof(clipped),
+                                  list_right - text_x - brackets_w);
+                snprintf(line, sizeof(line), "[%s]", clipped);
+                utf8font_drawSentance_buf(line, text_x, cur_y, list_right,
+                                          g_line_h, buf, w, h);
+            } else {
+                const int size_w = utf8font_measure_text(sz);
+                const int size_x = list_right - size_w;
+                const int name_right = size_x - g_line_h;
+                fit_text_ellipsis(e->name, clipped, sizeof(clipped),
+                                  name_right - text_x);
+                utf8font_drawSentance_buf(clipped, text_x, cur_y, name_right,
+                                          g_line_h, buf, w, h);
+                utf8font_drawSentance_buf(sz, size_x, cur_y, list_right,
+                                          g_line_h, buf, w, h);
+            }
             t2_btn_capture_poll();
             cur_y += g_line_h;
             if (cur_y + g_line_h > h) break;
         }
     }
 
-    int total = menu_reader_total_pages();
-    const char* mn[] = {"菜单","文件","阅读设置","系统设置"};
-    char st[128];
-    snprintf(st, sizeof(st), " %s%s %d/%d页  OK进入  BACK切换",
-             app_is_shift() ? "[S] " : "",
-             mn[app_get_mode()], g_page+1, total>0?total:0);
-    utf8font_drawSentance_buf(st, g_x, h-g_line_h, g_max_w, g_line_h, buf, w, h);
+    const FontIndexHeader* font = utf8font_header();
+    const int font_h = font ? font->glyph_height : g_line_h;
+    const int foot_y = h - font_h - FOOTER_BOTTOM_MARGIN;
+    const int total = menu_reader_total_pages();
+
+    int mv = sysmode_read_battery_mv();
+    char voltage[16];
+    snprintf(voltage, sizeof(voltage), "%.2fV", mv / 1000.0f);
+    utf8font_drawSentance_buf(voltage, 5, foot_y, w - 5, g_line_h,
+                              buf, w, h);
+
+    char page[32];
+    snprintf(page, sizeof(page), "%d/%d页", total > 0 ? g_page + 1 : 0,
+             total);
+    const int page_w = utf8font_measure_text(page);
+    utf8font_drawSentance_buf(page, (w - page_w) / 2, foot_y, w - 5,
+                              g_line_h, buf, w, h);
+
+    const char* mode = "文件";
+    const int mode_w = utf8font_measure_text(mode);
+    if (app_is_shift()) {
+        const int shift_w = utf8font_measure_text("SHIFT");
+        const int shift_x = w * 3 / 4 - shift_w / 2;
+        utf8font_drawSentance_buf("SHIFT", shift_x, foot_y, w - 5,
+                                  g_line_h, buf, w, h);
+    }
+    utf8font_drawSentance_buf(mode, w - mode_w - 5, foot_y, w - 5,
+                              g_line_h, buf, w, h);
     t2_btn_capture_poll();
 }
 
@@ -98,7 +172,6 @@ static void refresh_full() {
     unsigned long t3 = millis();
     draw_bar(g_select, g_page, BBEP_BLACK);
     g_select_prev = g_select;
-    sysmode_draw_statusbar(*g_disp);
     g_disp->fullUpdate(false, false);
     g_disp->backupPlane();  // 同步 pPrevious，保证后续局部刷新正确
     t2_btn_capture_end();
@@ -134,6 +207,9 @@ static void refresh_partial() {
 
 void menu_reader_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
     g_disp = &disp; g_x=x; g_y=y; g_max_w=max_w; g_line_h=line_h;
+    // Reserve one row each for the title, virtual back item and footer.
+    g_per_page = (disp.height() - g_y - 3 * g_line_h) / g_line_h;
+    if (g_per_page < 1) g_per_page = 1;
     g_select=0; g_page=0;
 }
 
@@ -218,21 +294,23 @@ void menu_reader_toggle_mode() {
 bool menu_reader_is_1bpp() { return g_use_1bpp; }
 
 void menu_reader_page_up() {
-    if (g_page>0) { g_page--; g_select=g_page*g_per_page; }
-    refresh_full();
+    menu_reader_goto_page(g_page - 1);
 }
 
 void menu_reader_page_down() {
-    int t = menu_reader_total_pages();
-    if (g_page < t-1) { g_page++; int n=sd_dir_count(); g_select=g_page*g_per_page; if(g_select>=n) g_select=n-1; }
-    refresh_full();
+    menu_reader_goto_page(g_page + 1);
 }
 
 void menu_reader_goto_page(int page) {
-    int t = menu_reader_total_pages(); if (t<=0) return;
-    if (page<0) page=0; if (page>=t) page=t-1;
-    g_page=page; g_select=g_page*g_per_page;
-    int n=sd_dir_count(); if(g_select>=n) g_select=n-1;
+    const int t = menu_reader_total_pages();
+    if (t <= 1) return;
+    page %= t;
+    if (page < 0) page += t;
+    g_page = page;
+
+    const int n = sd_dir_count();
+    g_select = g_page * g_per_page + 1;
+    if (g_select > n) g_select = n;
     refresh_full();
 }
 

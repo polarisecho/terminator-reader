@@ -234,38 +234,30 @@ void sysmode_refresh_shift_indicator(FASTEPD& disp) {
     const FontIndexHeader* hdr = utf8font_header();
     int font_h = hdr ? hdr->glyph_height : 100;
     int scr_w = disp.width();
+    int scr_h = disp.height();
 
     // ── 计算电压位置（与 draw_statusbar 一致） ──
-    int mv = sysmode_read_battery_mv();
-    char vol[16];
-    if (mv >= 1000)
-        snprintf(vol, sizeof(vol), "%.2fV", mv / 1000.0f);
-    else
-        snprintf(vol, sizeof(vol), "%dmV", mv);
-
-    int text_px = (int)(strlen(vol) * font_h * 0.6f);
-    int vol_x = scr_w - text_px - 20;
-
-    int s_w = font_h * 6 / 10 + 1;
+    const int s_w = utf8font_measure_text("SHIFT");
+    const int s_x = scr_w * 3 / 4 - s_w / 2;
     int s_h = font_h;
-    int s_x = vol_x - s_w - 12;
-    int s_y = 2;
+    int s_y = scr_h - font_h - 20; // match the file-browser footer margin
 
     // ── 画/擦 shift 块 ──
     disp.setMode(BB_MODE_1BPP);
-    if (app_is_shift())
-        disp.fillRect(s_x, s_y, s_w, s_h, BBEP_BLACK);
-    else
-        disp.fillRect(s_x, s_y, s_w, s_h, BBEP_WHITE);
+    disp.fillRect(s_x, s_y, s_w + 1, s_h, BBEP_WHITE);
+    if (app_is_shift()) {
+        utf8font_drawSentance_buf("SHIFT", s_x, s_y, scr_w - 5, font_h,
+                                  disp.currentBuffer(), scr_w, scr_h);
+    }
 
     // ── Native 行范围（rotation 90） ──
     int s, e, rot = disp.getRotation();
     if (rot == 90 || rot == 270) {
         s = scr_w - s_x - s_w;
-        e = scr_w - s_x;             // +1 覆盖边界
+        e = scr_w - s_x;             // inclusive: refresh width + 1
     } else {
         s = s_y;
-        e = s_y + s_h - 1;
+        e = s_y + s_h;               // inclusive: refresh height + 1
     }
 
     disp.partialUpdate(false, s, e);

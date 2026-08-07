@@ -52,6 +52,7 @@ static NativeRect g_last_render_rect = {0, 0, 0, 0, false};
 
 struct JpegDrawContext {
   uint8_t* buffer;
+  const uint8_t* gray_lut;
   int scr_w;        // 逻辑屏宽 = disp.width()
   int scr_h;        // 逻辑屏高 = disp.height()
   int rotation;     // 面板旋转�?/90/180/270�?
@@ -65,23 +66,24 @@ struct JpegDrawContext {
   int  native_pitch;// native 缓冲�?pitch（预计算�?
 };
 
-// 8-bit gray to 4bpp mapping thresholds (0-255). Adjust for contrast.
+// Aggressive white-biased nonlinear curve. These boundaries are deliberately
+// below the linear 15,31,...,239 boundaries, lifting shadows and midtones while
+// retaining black=0 and white=15.
 static const uint8_t kGrayTo4bppThresholds[16] = {
-  24, 52, 80, 108, 132, 152, 172, 190,
-  206, 220, 232, 242, 248, 251, 253, 254
+   2,  4,  9, 16, 25, 36, 49, 64,
+  81, 100, 121, 144, 169, 196, 225, 254
 };
 
 // ── 灰度映射模式�?──
 // 定义 IMG_GRAY_LINEAR  �?线性均匀映射（gray >> 4�?-255 均分 16 级）
 // 不定义（默认�?       �?阈值映射（kGrayTo4bppThresholds，视觉对比更好）
-#ifdef IMG_GRAY_LINEAR
-#define GRAY_TO_4BPP(g) ((uint8_t)((g) >> 4))
-#else
-#define GRAY_TO_4BPP(g) (kGrayLUT[(g)])
+#ifndef IMG_GRAY_NONLINEAR
+#define IMG_GRAY_NONLINEAR 1 // 1=nonlinear threshold LUT, 0=linear gray >> 4
 #endif
 
 // 256-entry LUT：避免每像素 16 次比�?
 static uint8_t kGrayLUT[256];
+static uint8_t kLinearGrayLUT[256];
 static uint8_t kR5Lum[32], kG6Lum[64], kB5Lum[32];
 static bool     kGrayLUT_done = false;
 static void init_gray_lut() {
@@ -93,6 +95,7 @@ static void init_gray_lut() {
             if (g <= kGrayTo4bppThresholds[t]) { v = t; break; }
         }
         kGrayLUT[i] = v;
+        kLinearGrayLUT[i] = (uint8_t)(i >> 4);
     }
     // 77/150/28 sum to 255. Splitting RGB565 luminance into three tiny LUTs
     // avoids six integer divisions for every PNG pixel.
@@ -106,9 +109,27 @@ static void init_gray_lut() {
     kGrayLUT_done = true;
 }
 
+static bool img_path_uses_linear_gray(const char* path) {
+#if IMG_GRAY_NONLINEAR
+    static const char raw_root[] = "/sdcard/img_raw";
+    if (!path) return false;
+    const size_t n = sizeof(raw_root) - 1;
+    return strncasecmp(path, raw_root, n) == 0 &&
+           (path[n] == '/' || path[n] == 0);
+#else
+    (void)path;
+    return true;
+#endif
+}
+
+static const uint8_t* gray_lut_for_path(const char* path) {
+    return img_path_uses_linear_gray(path) ? kLinearGrayLUT : kGrayLUT;
+}
+
 struct PngDrawContext {
   PNG* png;          // 用于 getLineAsRGB565
   uint8_t* buffer;
+  const uint8_t* gray_lut;
   int scr_w;        // 逻辑屏宽
   int scr_h;        // 逻辑屏高
   int rotation;     // 面板旋转
@@ -282,7 +303,7 @@ static int jpeg_draw(JPEGDRAW* pDraw) {
           if (sx < 0 || sx >= ctx->iw) continue;
           int ny = scr_w - 1 - (dx + sx);
           int idx = ny * pitch + nx2;
-          uint8_t pix = GRAY_TO_4BPP(s[col]);
+          uint8_t pix = ctx->gray_lut[s[col]];
           uint8_t cur = buf[idx];
           if (nib_sh) cur = (cur & 0x0F) | (pix << 4);
           else        cur = (cur & 0xF0) | pix;
@@ -295,7 +316,7 @@ static int jpeg_draw(JPEGDRAW* pDraw) {
           int lx = dx + sx;
           int nx = lx, ny = ly;
           int idx = ny * pitch + (nx >> 1);
-          uint8_t pix = GRAY_TO_4BPP(s[col]);
+          uint8_t pix = ctx->gray_lut[s[col]];
           uint8_t cur = buf[idx];
           if (nx & 1) cur = (cur & 0xF0) | pix;
           else        cur = (cur & 0x0F) | (pix << 4);
@@ -308,7 +329,7 @@ static int jpeg_draw(JPEGDRAW* pDraw) {
           int nx = scr_w - 1 - (dx + sx);
           int ny = scr_h - 1 - ly;
           int idx = ny * pitch + (nx >> 1);
-          uint8_t pix = GRAY_TO_4BPP(s[col]);
+          uint8_t pix = ctx->gray_lut[s[col]];
           uint8_t cur = buf[idx];
           if (nx & 1) cur = (cur & 0xF0) | pix;
           else        cur = (cur & 0x0F) | (pix << 4);
@@ -321,7 +342,7 @@ static int jpeg_draw(JPEGDRAW* pDraw) {
           int nx = scr_h - 1 - ly;
           int ny = dx + sx;
           int idx = ny * pitch + (nx >> 1);
-          uint8_t pix = GRAY_TO_4BPP(s[col]);
+          uint8_t pix = ctx->gray_lut[s[col]];
           uint8_t cur = buf[idx];
           if (nx & 1) cur = (cur & 0xF0) | pix;
           else        cur = (cur & 0x0F) | (pix << 4);
@@ -375,7 +396,7 @@ static int jpeg_draw(JPEGDRAW* pDraw) {
       if (dx < 0 || dy < 0) continue;
       put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h, ctx->rotation,
                        ctx->dst_x + dx, ctx->dst_y + dy,
-                       GRAY_TO_4BPP(s[col]));
+                       ctx->gray_lut[s[col]]);
     }
   }
   return 1;
@@ -456,7 +477,7 @@ static int png_draw(PNGDRAW* pDraw) {
     for (int dy = 0; dy < ctx->dst_h; ++dy) {
       int ry = ctx->src_ry[dy];
       int sx = (ctx->img_rot == 90) ? (ctx->iw - 1 - ry) : ry;
-      uint8_t pix = GRAY_TO_4BPP(rgb565_to_gray(ctx->line[sx]));
+      uint8_t pix = ctx->gray_lut[rgb565_to_gray(ctx->line[sx])];
       put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h, ctx->rotation,
                        ctx->dst_x + dx, ctx->dst_y + dy, pix);
     }
@@ -465,7 +486,7 @@ static int png_draw(PNGDRAW* pDraw) {
     for (int dx = 0; dx < ctx->dst_w; ++dx) {
       int rx = ctx->src_rx[dx];
       int sx = (ctx->img_rot == 180) ? (ctx->iw - 1 - rx) : rx;
-      uint8_t pix = GRAY_TO_4BPP(rgb565_to_gray(ctx->line[sx]));
+      uint8_t pix = ctx->gray_lut[rgb565_to_gray(ctx->line[sx])];
       put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h, ctx->rotation,
                        ctx->dst_x + dx, ctx->dst_y + dy, pix);
     }
@@ -579,6 +600,7 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
   init_gray_lut();
   JpegDrawContext ctx = {};
   ctx.buffer  = disp.currentBuffer();
+  ctx.gray_lut = gray_lut_for_path(path);
   ctx.scr_w   = g.scr_w;
   ctx.scr_h   = g.scr_h;
   ctx.rotation = g.rotation;
@@ -708,6 +730,7 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   PngDrawContext ctx = {};
   ctx.png = png;
   ctx.buffer = disp.currentBuffer();
+  ctx.gray_lut = gray_lut_for_path(path);
   ctx.scr_w = g.scr_w;
   ctx.scr_h = g.scr_h;
   ctx.rotation = g.rotation;
@@ -775,8 +798,12 @@ struct TmpHdr {
 #pragma pack(pop)
 
 static const uint32_t TMP_MAGIC = 0x32433449U; // "I4C2" little-endian
-static const uint16_t TMP_VERSION = 3;
+// Keep caches from different gray mappings separate. Version 3 predates the
+// explicit mapping selector, so it is intentionally rebuilt once.
+static const uint16_t TMP_VERSION = IMG_GRAY_NONLINEAR ? 8 : 5;
 static const uint32_t TMP_FLAG_NATIVE_RECT = 1U;
+static const uint32_t TMP_FLAG_LINEAR_GRAY = 2U;
+static const uint32_t TMP_FLAG_KNOWN = TMP_FLAG_NATIVE_RECT | TMP_FLAG_LINEAR_GRAY;
 static const uint32_t TMP_DATA_OFFSET = 512U;
 static_assert(sizeof(TmpHdr) <= TMP_DATA_OFFSET, "cache header exceeds aligned block");
 
@@ -964,6 +991,44 @@ static bool make_cache_path(const char* src, char* out, size_t out_sz) {
     return n > 0 && (size_t)n < out_sz;
 }
 
+bool img_restore_cached_rotation(FASTEPD& disp, const char* img_path) {
+    if (!img_path || !img_path[0]) return false;
+
+    char cpath[512];
+    if (!make_cache_path(img_path, cpath, sizeof(cpath))) return false;
+
+    FILE* f = fopen(cpath, "rb");
+    if (!f) return false;
+    TmpHdr hdr = {};
+    const bool read_ok = fread(&hdr, 1, sizeof(hdr), f) == sizeof(hdr);
+    fclose(f);
+
+    const int panel_rot = disp.getRotation();
+    const int canvas_w = (panel_rot == 90 || panel_rot == 270)
+        ? disp.height() : disp.width();
+    const int canvas_h = (panel_rot == 90 || panel_rot == 270)
+        ? disp.width() : disp.height();
+    const bool valid_rot = hdr.img_rot == 0 || hdr.img_rot == 90 ||
+                           hdr.img_rot == 180 || hdr.img_rot == 270;
+
+    // Versions 3..5 use this exact header. An old payload may miss validation,
+    // but its orientation can still be retained while the payload is rebuilt.
+    const bool valid = read_ok && hdr.magic == TMP_MAGIC &&
+                       hdr.version >= 3 && hdr.version <= 8 &&
+                       hdr.header_size == sizeof(TmpHdr) &&
+                       hdr.data_offset == TMP_DATA_OFFSET &&
+                       (hdr.flags & TMP_FLAG_NATIVE_RECT) != 0 &&
+                       (hdr.flags & ~TMP_FLAG_KNOWN) == 0 && hdr.bpp == 4 &&
+                       hdr.canvas_w == (uint16_t)canvas_w &&
+                       hdr.canvas_h == (uint16_t)canvas_h &&
+                       hdr.panel_rot == (uint16_t)panel_rot && valid_rot;
+    if (!valid) return false;
+
+    img_set_rotation((int)hdr.img_rot);
+    Serial.printf("img: restore cached rot=%d\n", img_get_rotation());
+    return true;
+}
+
 // 递归创建目录 (跳过 /sdcard 前缀)，用 POSIX mkdir 更可�?
 static bool mkdir_p(const char* path) {
     char tmp[512];
@@ -1004,6 +1069,9 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
 
     int native_w = (rotation == 90 || rotation == 270) ? scr_h : scr_w;
     int native_h = (rotation == 90 || rotation == 270) ? scr_w : scr_h;
+    const bool linear_gray = img_path_uses_linear_gray(img_path);
+    const uint32_t expected_flags = TMP_FLAG_NATIVE_RECT |
+        (linear_gray ? TMP_FLAG_LINEAR_GRAY : 0U);
     // ── 1. 读缓�?──
     uint32_t t0 = millis();
     FILE* fc = fopen(cpath, "rb");
@@ -1020,7 +1088,7 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
         if (hdr.magic == TMP_MAGIC && hdr.version == TMP_VERSION &&
             hdr.header_size == sizeof(TmpHdr) &&
             hdr.data_offset == TMP_DATA_OFFSET &&
-            hdr.flags == TMP_FLAG_NATIVE_RECT && hdr.bpp == 4 &&
+            hdr.flags == expected_flags && hdr.bpp == 4 &&
             hdr.canvas_w == (uint16_t)native_w &&
             hdr.canvas_h == (uint16_t)native_h &&
             hdr.img_rot == (uint16_t)g_img_rotation &&
@@ -1038,8 +1106,9 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
         }
         fclose(fc);
         if (ok) {
-            Serial.printf("img: cache HIT rect=%dx%d rot=%d %ums\n",
+            Serial.printf("img: cache HIT rect=%dx%d rot=%d gray=%s %ums\n",
                           hdr.w, hdr.h, g_img_rotation,
+                          linear_gray ? "linear" : "nonlinear",
                           (unsigned)(millis() - t0));
             return true;
         }
@@ -1088,7 +1157,7 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
         hdr.source_mtime = (int64_t)source_st.st_mtime;
         hdr.payload_size = (uint32_t)hdr.row_bytes * hdr.h;
         hdr.data_offset = TMP_DATA_OFFSET;
-        hdr.flags = TMP_FLAG_NATIVE_RECT;
+        hdr.flags = expected_flags;
         alignas(4) uint8_t header_block[TMP_DATA_OFFSET] = {};
         memcpy(header_block, &hdr, sizeof(hdr));
         bool write_ok = fwrite(header_block, 1, sizeof(header_block), fc) ==
@@ -1099,10 +1168,11 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
     }
     uint32_t t_write = millis() - t2;
 
-    Serial.printf("img: render=%ums write=%ums total=%ums cache=%dx%d rot=%d\n",
+    Serial.printf("img: render=%ums write=%ums total=%ums cache=%dx%d rot=%d gray=%s\n",
                   (unsigned)t_render, (unsigned)t_write,
                   (unsigned)(millis() - t0),
-                  rect_ok ? rect.w : 0, rect_ok ? rect.h : 0, g_img_rotation);
+                  rect_ok ? rect.w : 0, rect_ok ? rect.h : 0, g_img_rotation,
+                  linear_gray ? "linear" : "nonlinear");
     return true;
 }
 

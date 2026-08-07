@@ -9,6 +9,10 @@ class FASTEPD;
 void img_set_rotation(int rot);
 int  img_get_rotation();
 
+// Restore the last cached orientation for this image. The payload itself is
+// still validated by img_show_*_cached() before display.
+bool img_restore_cached_rotation(FASTEPD& disp, const char* img_path);
+
 // 从 SD 解码 JPEG 并绘制到当前 4bpp 缓冲区。
 // 按 img_get_rotation() 旋转；小图原尺寸、大图等比缩放到屏内并居中。
 // 显示需处于 BB_MODE_4BPP 且有有效 framebuffer。
