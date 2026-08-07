@@ -14,6 +14,7 @@ void t2_btn_init()
     bbepPCA9535PinMode(11, INPUT); // BTN3
     bbepPCA9535PinMode(12, INPUT); // BTN2
     bbepPCA9535PinMode(13, INPUT); // BTN1      按照电路图B号，顺序待定
+    bbepPCA9535PinMode(SD_CD_PCA_PIN, INPUT); // SD-CD, PCA9535 P1.7
     bbepPCA9535PinMode(9, OUTPUT); //指示灯，低有效
     LED_ON;
 }
@@ -34,6 +35,19 @@ uint8_t t2_btnReadAll()
         state |= (btnRead(i) << (4 - i)); // BTN1->bit3, BTN2->bit2, BTN3->bit1, BTN4->bit0
     }
     return state;
+}
+
+bool t2_sd_card_present()
+{
+    // Debounce the mechanical card-detect contact. Boot only pays about 8 ms.
+    uint8_t inserted_samples = 0;
+    for (uint8_t i = 0; i < 5; ++i) {
+        if (bbepPCA9535DigitalRead(SD_CD_PCA_PIN) == SD_CD_INSERTED_LEVEL) {
+            ++inserted_samples;
+        }
+        if (i != 4) delay(2);
+    }
+    return inserted_samples >= 3;
 }
 
 

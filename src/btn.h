@@ -6,6 +6,11 @@
 #define LED_ON bbepPCA9535DigitalWrite(9, 0) // 指示灯低有效
 #define LED_OFF bbepPCA9535DigitalWrite(9, 1) // 指示灯高电平关闭
 
+// PCA9535 P1.7 (linear pin 15) is connected to the SD card-detect switch.
+// The socket pulls SD-CD low while a card is inserted.
+#define SD_CD_PCA_PIN        15
+#define SD_CD_INSERTED_LEVEL 0
+
 
 int bbepI2CInit(uint8_t sda, uint8_t scl, int bb);
 void bbepPCA9535PinMode(uint8_t pin, uint8_t mode);
@@ -15,5 +20,6 @@ uint8_t bbepPCA9535DigitalRead(uint8_t pin);
 
 void t2_btn_init();
 uint8_t t2_btnReadAll();
+bool t2_sd_card_present();
 float readBatteryVoltage();
 #endif

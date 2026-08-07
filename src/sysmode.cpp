@@ -4,6 +4,7 @@
 #include "FastEPD.h"
 #include "utf8font.h"
 #include "sd.h"
+#include "Roboto_Black_40.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <Wire.h>
@@ -12,6 +13,9 @@
 #include "esp_heap_caps.h"
 
 static FASTEPD* g_sys_epd = nullptr;
+static bool g_sd_ready = false;
+static bool g_sd_mount_attempted = false;
+static bool g_init_button_down = false;
 
 static int sys_get_mode() { return g_sys_epd ? g_sys_epd->getMode() : BB_MODE_1BPP; }
 
@@ -30,25 +34,66 @@ static int sys_get_mode() { return g_sys_epd ? g_sys_epd->getMode() : BB_MODE_1B
 
 static SysMode g_sys_mode = SYSMODE_INIT;
 
+static bool sys_try_init_sd() {
+    const bool card_present = t2_sd_card_present();
+    Serial.printf("SD-CD: P1.7=%s\n", card_present ? "inserted" : "empty");
+    if (!card_present) {
+        g_sd_ready = false;
+        Serial.println("SD: no card");
+        return false;
+    }
+
+    // A failed begin may leave the SD_MMC driver initialized internally.
+    // End it before a later button-triggered retry.
+    if (g_sd_mount_attempted) {
+        sd_deinit();
+        delay(5);
+    }
+    g_sd_mount_attempted = true;
+
+    if (!sd_init(SD_CLK, SD_CMD, SD_D0, SD_FREQ)) {
+        g_sd_ready = false;
+        Serial.println("SD: mount failed");
+        return false;
+    }
+
+    g_sd_ready = true;
+    if (!utf8font_init("/sdcard/font/default_font_80.fdx",
+                       "/sdcard/font/default_font_80.fnt")) {
+        Serial.println("SD: mounted, font init failed");
+    }
+    Serial.println("SD: ready");
+    return true;
+}
+
 SysMode sysmode_get() { return g_sys_mode; }
 void sysmode_set(SysMode mode) { g_sys_mode = mode; }
 
 void sysmode_handle_btn() {
     uint8_t btn = t2_btnReadAll();
     switch (g_sys_mode) {
-        case SYSMODE_INIT:
-            // 四按钮 → 四个 APP 入口（目前全部进阅读器）
-            switch (btn) {
-                case 0x0B:  // BTN_UP
-                case 0x0E:  // BTN_DOWN
-                case 0x0D:  // BTN_OK
-                case 0x07:  // BTN_BACK
-                    app_reader_init(*g_sys_epd);
-                    sysmode_set(SYSMODE_APP_READER);
-                    break;
-                default: break;
+        case SYSMODE_INIT: {
+            // Trigger once per physical press. Any combination of the four
+            // buttons retries SD detection while the no-card page is shown.
+            const bool button_down = (btn & 0x0f) != 0x0f;
+            if (!button_down) {
+                g_init_button_down = false;
+                break;
             }
+            if (g_init_button_down) break;
+            g_init_button_down = true;
+
+            if (!g_sd_ready) {
+                LED_ON;
+                const bool ready = sys_try_init_sd();
+                LED_OFF;
+                if (!ready) break;
+            }
+
+            app_reader_init(*g_sys_epd);
+            sysmode_set(SYSMODE_APP_READER);
             break;
+        }
         case SYSMODE_APP_READER: app_handle_btn(btn); break;
         case SYSMODE_SET:        break;
     }
@@ -67,10 +112,7 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
     Serial.printf("Boot: %lums\n", millis());
     t2_btn_init();
     LED_ON;
-    if (sd_init(SD_CLK, SD_CMD, SD_D0, SD_FREQ)) {
-        utf8font_init("/sdcard/font/default_font_80.fdx",
-                      "/sdcard/font/default_font_80.fnt");
-    }
+    sys_try_init_sd();
     
     epaper.initPanel(BB_PANEL_EPDIY_V7_16);
     epaper.setPanelSize(BBEP_DISPLAY_ED1150C1);
@@ -102,6 +144,12 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
 
     utf8font_drawSentance_buf("晨昏线", LOGO_MIDDLE_X+300, LOGO_MIDDLE_Y+350, 10000, 200,
                               epaper.currentBuffer(), epaper.width(), epaper.height());
+
+    if (!g_sd_ready) {
+        epaper.setFont(Roboto_Black_40);
+        epaper.setTextColor(BBEP_BLACK);
+        epaper.drawString("NO SD CARD", CENTER_X, epaper.height() - 120);
+    }
 
     epaper.fullUpdate(false, false);
     LED_OFF;
