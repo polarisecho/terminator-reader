@@ -4,21 +4,26 @@
 #include <Pcf8563.h>
 #include "app_reader.h"
 #include "sysmode.h"
-
-#define PCA9535_INT_GPIO 1
+#include "power.h"
 
 FASTEPD epaper;
 PCF8563_Class rtc;
 
 void setup() {
     t2_sys_init(epaper, rtc);
+    power_manager_init();
 }
 
 void loop() {
-    
-    //sysmode_handle_btn();
     while (1) {
         sysmode_handle_btn();
+        app_process_captured_buttons();
+        if (power_manager_poll()) {
+            // Consume the wake button immediately while PCA9535 INT is still
+            // asserted and the mechanical button is likely still held.
+            sysmode_handle_btn();
+            app_process_captured_buttons();
+        }
         delay(10);
     }
 }

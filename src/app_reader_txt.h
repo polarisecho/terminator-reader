@@ -26,6 +26,7 @@ void reader_txt_close();
 // 翻页
 void reader_txt_next_page();
 void reader_txt_prev_page();
+void reader_txt_move_pages(int delta);
 
 // 渲染当前页（需主字体已初始化）
 void reader_txt_render();

@@ -21,5 +21,12 @@ uint8_t bbepPCA9535DigitalRead(uint8_t pin);
 void t2_btn_init();
 uint8_t t2_btnReadAll();
 bool t2_sd_card_present();
+void t2_btn_capture_begin();
+void t2_btn_capture_poll();
+void t2_btn_capture_record_current();
+void t2_btn_capture_end();
+bool t2_btn_capture_pending();
+void t2_btn_capture_take(uint16_t* up, uint16_t* down);
+void t2_btn_capture_update(void* user);
 float readBatteryVoltage();
 #endif

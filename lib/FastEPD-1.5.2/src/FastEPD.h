@@ -179,6 +179,7 @@ typedef int (BB_IO_INIT)(void *pBBEP);
 typedef void (BB_IO_DEINIT)(void *pBBEP);
 // Callback function for controlling the row start/step
 typedef void (BB_ROW_CONTROL)(void *pBBEP, int iMode);
+typedef void (BB_UPDATE_CALLBACK)(void *pUser);
 // Callback function to access external IO expanders
 typedef uint8_t (BB_EXT_IO)(uint8_t iOP, uint8_t iPin, uint8_t iValue);
 
@@ -217,6 +218,9 @@ typedef struct tag_fastepdstate
     BB_IO_INIT *pfnIOInit;
     BB_IO_DEINIT *pfnIODeInit;
     BB_ROW_CONTROL *pfnRowControl;
+    BB_UPDATE_CALLBACK *pfnUpdateCallback;
+    void *pUpdateCallbackUser;
+    uint16_t updateCallbackDivider;
 } FASTEPDSTATE;
 
 #ifdef __cplusplus
@@ -255,6 +259,7 @@ class FASTEPD
     int partialUpdate(bool bKeepOn, int iStartRow = 0, int iEndRow = 4095);
     int smoothUpdate(bool bKeepOn, uint8_t u8Color);
     void setPasses(uint8_t iPartialPasses, uint8_t iFullPasses = 5);
+    void setUpdateCallback(BB_UPDATE_CALLBACK *pfn, void *pUser = NULL);
     int setRotation(int iAngle);
     int getRotation(void) { return _state.rotation;}
     void backupPlane(void);

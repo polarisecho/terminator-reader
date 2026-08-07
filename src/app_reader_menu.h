@@ -25,6 +25,7 @@ bool menu_reader_up();
 // 选择（内置局部刷新）
 void menu_reader_select_prev();
 void menu_reader_select_next();
+void menu_reader_move_selection(int delta);
 
 // 翻页（内置全刷）
 void menu_reader_page_up();

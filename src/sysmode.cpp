@@ -5,12 +5,14 @@
 #include "utf8font.h"
 #include "sd.h"
 #include "Roboto_Black_40.h"
+#include "power.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <Wire.h>
 #include <Pcf8563.h>
 #include <Arduino.h>
 #include "esp_heap_caps.h"
+#include "esp_system.h"
 
 static FASTEPD* g_sys_epd = nullptr;
 static bool g_sd_ready = false;
@@ -71,6 +73,7 @@ void sysmode_set(SysMode mode) { g_sys_mode = mode; }
 
 void sysmode_handle_btn() {
     uint8_t btn = t2_btnReadAll();
+    if ((btn & 0x0f) != 0x0f) power_note_activity();
     switch (g_sys_mode) {
         case SYSMODE_INIT: {
             // Trigger once per physical press. Any combination of the four
@@ -109,13 +112,15 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
     delay(100);
     Wire.begin(SDA_PIN, SCL_PIN);
     rtc.begin();
-    Serial.printf("Boot: %lums\n", millis());
+    Serial.printf("Boot: %lums reset_reason=%d\n",
+                  millis(), (int)esp_reset_reason());
     t2_btn_init();
     LED_ON;
     sys_try_init_sd();
     
     epaper.initPanel(BB_PANEL_EPDIY_V7_16);
     epaper.setPanelSize(BBEP_DISPLAY_ED1150C1);
+    epaper.setUpdateCallback(t2_btn_capture_update);
 
     epaper.setRotation(90);
     utf8font_set_display_rotation(90, 2760, 2070);

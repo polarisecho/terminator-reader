@@ -83,6 +83,13 @@ void FASTEPD::setPasses(uint8_t iPartialPasses, uint8_t iFullPasses)
     }
 } /* setPasses() */
 
+void FASTEPD::setUpdateCallback(BB_UPDATE_CALLBACK *pfn, void *pUser)
+{
+    _state.pfnUpdateCallback = pfn;
+    _state.pUpdateCallbackUser = pUser;
+    _state.updateCallbackDivider = 0;
+}
+
 int FASTEPD::setRotation(int iAngle)
 {
     return bbepSetRotation(&_state, iAngle);

@@ -2,6 +2,8 @@
 #include "utf8font.h"
 #include "FastEPD.h"
 #include "sysmode.h"
+#include "power.h"
+#include "btn.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -367,9 +369,14 @@ static int g_pre_rendered_page = -1;  // pCurrent 里是第几页
 
 static void pre_render_next_page() {
     int next = g_cur_page + 1;
-    if (next >= (int)g_total_pages) { g_pre_rendered_page = -1; return; }
+    if (next >= (int)g_total_pages) {
+        g_pre_rendered_page = -1;
+        power_request_light_sleep();
+        return;
+    }
     g_pre_abort = false;
     g_in_pre_render = true;
+    t2_btn_capture_begin();
     unsigned long t0 = millis();
 
     int save = g_cur_page;
@@ -380,6 +387,17 @@ static void pre_render_next_page() {
     g_cur_page = save;
 
     g_in_pre_render = false;
+    // Coalesce a quick sequence (for example DOWN, DOWN) after the first
+    // interrupt aborts pre-rendering, so the next main render can jump
+    // directly to the final requested page.
+    if (g_pre_abort && t2_btn_capture_pending()) {
+        const uint32_t burst_start = millis();
+        while ((uint32_t)(millis() - burst_start) < 280) {
+            t2_btn_capture_poll();
+            delay(5);
+        }
+    }
+    t2_btn_capture_end();
 
     if (g_pre_abort) {
         g_pre_rendered_page = -1;
@@ -387,6 +405,7 @@ static void pre_render_next_page() {
     } else {
         g_pre_rendered_page = next;
         Serial.printf("pre: page %d ready %lums\n", next, millis() - t0);
+        power_request_light_sleep();
     }
 }
 
@@ -403,6 +422,7 @@ static void turn_page(int new_page) {
 
     g_cur_page = new_page;
     g_disp->setMode(BB_MODE_4BPP);
+    t2_btn_capture_begin();
 
     if (g_pre_rendered_page == new_page) {
         // 命中！直接刷
@@ -413,8 +433,9 @@ static void turn_page(int new_page) {
 
     g_disp->fullUpdate(CLEAR_FAST, false);
     g_disp->backupPlane();
+    t2_btn_capture_end();
 
-    pre_render_next_page();
+    if (!t2_btn_capture_pending()) pre_render_next_page();
 }
 
 void reader_txt_next_page() {
@@ -425,8 +446,16 @@ void reader_txt_prev_page() {
     if (g_cur_page > 0) turn_page(g_cur_page - 1);
 }
 
+void reader_txt_move_pages(int delta) {
+    if (delta == 0 || g_total_pages == 0) return;
+    int target = g_cur_page + delta;
+    if (target < 0) target = 0;
+    if (target >= (int)g_total_pages) target = (int)g_total_pages - 1;
+    if (target != g_cur_page) turn_page(target);
+}
+
 void reader_txt_pre_render() {
-    pre_render_next_page();
+    if (!t2_btn_capture_pending()) pre_render_next_page();
 }
 
 void reader_txt_save_page() {
@@ -458,13 +487,15 @@ uint32_t reader_txt_reading_time_sec() { return g_reading_total_sec; }
 // 重新显示当前页（从设置菜单等界面返回时调用）
 void reader_txt_show_current() {
     if (!g_disp || !g_txt_file || !g_page_offsets) return;
+    t2_btn_capture_begin();
     g_disp->setMode(BB_MODE_4BPP);
     g_disp->clearWhite(false);
     reader_txt_render();
     g_disp->fullUpdate(false, false);
     g_disp->backupPlane();
+    t2_btn_capture_end();
     // 恢复后重新预渲染下一页
-    pre_render_next_page();
+    if (!t2_btn_capture_pending()) pre_render_next_page();
 }
 
 // ═══════════════════════════════════
@@ -492,9 +523,13 @@ void reader_txt_render() {
     bool page_full = false;
     static char rbuf[4096];
     size_t remain = 0;
+    uint16_t capture_divider = 0;
 
     while (!page_full && cur_y + step <= bottom) {
-        if (g_in_pre_render && g_pre_abort) return;
+        if (g_in_pre_render && g_pre_abort) {
+            t2_btn_capture_record_current();
+            return;
+        }
         size_t n = fread(rbuf + remain, 1, sizeof(rbuf) - remain, g_txt_file);
         if (n == 0) break;
         n += remain;
@@ -502,7 +537,11 @@ void reader_txt_render() {
 
         size_t i = 0;
         while (i < n && !page_full && cur_y + step <= bottom) {
-            if (g_in_pre_render && g_pre_abort) return;
+            if ((++capture_divider & 63U) == 0) t2_btn_capture_poll();
+            if (g_in_pre_render && g_pre_abort) {
+                t2_btn_capture_record_current();
+                return;
+            }
             uint8_t len = utf8_char_length((uint8_t)rbuf[i]);
             if (len == 0) { i++; continue; }
             if (i + len > n) {

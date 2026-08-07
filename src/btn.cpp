@@ -6,6 +6,23 @@
 static const int SDA_PIN = 40;
 static const int SCL_PIN = 39;
 
+extern int bbepI2CReadRegister(unsigned char addr, unsigned char reg,
+                               unsigned char* data, int len);
+
+static bool g_capture_active = false;
+static uint8_t g_capture_stable = 0x0F;
+static uint8_t g_capture_candidate = 0x0F;
+static uint8_t g_capture_same = 0;
+static uint16_t g_capture_up = 0;
+static uint16_t g_capture_down = 0;
+
+static void capture_pressed_edges(uint8_t old_state, uint8_t new_state)
+{
+    const uint8_t pressed = old_state & (uint8_t)~new_state & 0x0F;
+    if ((pressed & 0x04) && g_capture_up != UINT16_MAX) ++g_capture_up;
+    if ((pressed & 0x01) && g_capture_down != UINT16_MAX) ++g_capture_down;
+}
+
 
 void t2_btn_init()
 {
@@ -30,11 +47,71 @@ uint8_t btnRead(uint8_t btn)
 
 uint8_t t2_btnReadAll()
 {
-    uint8_t state = 0;
-    for (uint8_t i = 1; i <= 4; i++) {
-        state |= (btnRead(i) << (4 - i)); // BTN1->bit3, BTN2->bit2, BTN3->bit1, BTN4->bit0
+    // All four buttons are PCA9535 P1.2..P1.5. Read the input register once;
+    // this is much cheaper than four separate I2C transactions.
+    uint8_t port1 = 0xFF;
+    bbepI2CReadRegister(0x20, 1, &port1, 1);
+    return (port1 >> 2) & 0x0F;
+}
+
+void t2_btn_capture_begin()
+{
+    const uint8_t raw = t2_btnReadAll();
+    g_capture_stable = raw;
+    g_capture_candidate = raw;
+    g_capture_same = 0;
+    g_capture_active = true;
+}
+
+void t2_btn_capture_poll()
+{
+    if (!g_capture_active) return;
+    const uint8_t raw = t2_btnReadAll();
+    if (raw != g_capture_candidate) {
+        g_capture_candidate = raw;
+        g_capture_same = 1;
+        return;
     }
-    return state;
+    if (g_capture_same < 2) ++g_capture_same;
+    if (g_capture_same >= 2 && raw != g_capture_stable) {
+        capture_pressed_edges(g_capture_stable, raw);
+        g_capture_stable = raw;
+    }
+}
+
+void t2_btn_capture_record_current()
+{
+    if (!g_capture_active) return;
+    const uint8_t raw = t2_btnReadAll();
+    capture_pressed_edges(g_capture_stable, raw);
+    g_capture_stable = raw;
+    g_capture_candidate = raw;
+    g_capture_same = 0;
+}
+
+void t2_btn_capture_end()
+{
+    if (g_capture_active) t2_btn_capture_poll();
+    g_capture_active = false;
+}
+
+bool t2_btn_capture_pending()
+{
+    return g_capture_up != 0 || g_capture_down != 0;
+}
+
+void t2_btn_capture_take(uint16_t* up, uint16_t* down)
+{
+    if (up) *up = g_capture_up;
+    if (down) *down = g_capture_down;
+    g_capture_up = 0;
+    g_capture_down = 0;
+}
+
+void t2_btn_capture_update(void* user)
+{
+    (void)user;
+    t2_btn_capture_poll();
 }
 
 bool t2_sd_card_present()

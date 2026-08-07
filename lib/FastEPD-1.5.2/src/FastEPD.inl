@@ -1285,6 +1285,10 @@ void bbepWriteRow(FASTEPDSTATE *pState, uint8_t *pData, int iLen, int bRowStep)
     while (!dma_is_done) {
         delayMicroseconds(1);
     }
+    if (pState->pfnUpdateCallback &&
+        ((++pState->updateCallbackDivider & 31U) == 0)) {
+        (*pState->pfnUpdateCallback)(pState->pUpdateCallbackUser);
+    }
     if (bRowStep) {
         bbepRowControl(pState, ROW_STEP);
     }

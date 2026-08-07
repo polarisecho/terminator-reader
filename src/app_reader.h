@@ -35,6 +35,7 @@ void app_set_mode(AppMode mode);
 // 统一按钮入口
 // btn_state: t2_btnReadAll() 的返回值（4位，0=按下）
 void app_handle_btn(uint8_t btn_state);
+void app_process_captured_buttons();
 
 // ── Shift 状态（BACK 键切换，影响所有按钮行为） ──
 bool app_is_shift();

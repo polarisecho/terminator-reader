@@ -4,6 +4,7 @@
 #include "utf8font.h"
 #include "FastEPD.h"
 #include "sysmode.h"
+#include "btn.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -44,11 +45,13 @@ static void render_list() {
     char title[512];
     snprintf(title, sizeof(title), " %s  (%d项)", sd_dir_path(), n);
     utf8font_drawSentance_buf(title, g_x, g_y, g_max_w, g_line_h, buf, w, h);
+    t2_btn_capture_poll();
 
     int cur_y = g_y + g_line_h;
 
     // "返回" 虚拟条目（始终在第一行）
     utf8font_drawSentance_buf(" \xE2\x86\x90 返回", g_x, cur_y, g_max_w, g_line_h, buf, w, h);
+    t2_btn_capture_poll();
     cur_y += g_line_h;
 
     if (n > 0) {
@@ -64,6 +67,7 @@ static void render_list() {
             if (e->is_dir) snprintf(line, sizeof(line), "%s[%s]", m, e->name);
             else snprintf(line, sizeof(line), "%s%s  %s", m, e->name, sz);
             utf8font_drawSentance_buf(line, g_x, cur_y, g_max_w, g_line_h, buf, w, h);
+            t2_btn_capture_poll();
             cur_y += g_line_h;
             if (cur_y + g_line_h > h) break;
         }
@@ -76,12 +80,14 @@ static void render_list() {
              app_is_shift() ? "[S] " : "",
              mn[app_get_mode()], g_page+1, total>0?total:0);
     utf8font_drawSentance_buf(st, g_x, h-g_line_h, g_max_w, g_line_h, buf, w, h);
+    t2_btn_capture_poll();
 }
 
 static int g_select_prev = 0;
 
 static void refresh_full() {
     if (!g_disp) return;
+    t2_btn_capture_begin();
     unsigned long t0 = millis();
     g_disp->clearWhite(false);
     unsigned long t1 = millis();
@@ -95,6 +101,7 @@ static void refresh_full() {
     sysmode_draw_statusbar(*g_disp);
     g_disp->fullUpdate(false, false);
     g_disp->backupPlane();  // 同步 pPrevious，保证后续局部刷新正确
+    t2_btn_capture_end();
     unsigned long t4 = millis();
     Serial.printf(">> full: clear=%lums render=%lums update=%lums total=%lums\n",
                   t1-t0, t3-t2, t4-t3, t4-t0);
@@ -102,6 +109,7 @@ static void refresh_full() {
 
 static void refresh_partial() {
     if (!g_disp) return;
+    t2_btn_capture_begin();
     Serial.printf("partial: prev=%d cur=%d page=%d x=%d w=%d\n",
                   g_select_prev, g_select, g_page, bar_x(), bar_w());
     g_disp->setMode(BB_MODE_1BPP);
@@ -120,6 +128,7 @@ static void refresh_partial() {
         e = lw - bar_x();
     }
     g_disp->partialUpdate(false, s, e);
+    t2_btn_capture_end();
     g_select_prev = g_select;
 }
 
@@ -184,6 +193,21 @@ void menu_reader_select_next() {
     else g_select = 0;  // 绕回"返回"
     g_page = (g_select == 0) ? 0 : ((g_select - 1) / g_per_page);
     (g_page != op) ? refresh_full() : refresh_partial();
+}
+
+void menu_reader_move_selection(int delta) {
+    const int n = sd_dir_count();
+    const int slots = n + 1; // includes the virtual "back" row
+    if (slots <= 1 || delta == 0) return;
+
+    const int old_page = g_page;
+    g_select_prev = g_select;
+    g_select = (g_select + delta) % slots;
+    if (g_select < 0) g_select += slots;
+    g_page = (g_select == 0) ? 0 : ((g_select - 1) / g_per_page);
+
+    if (g_page != old_page) refresh_full();
+    else refresh_partial();
 }
 
 // 切换 1bpp / 4bpp 渲染模式，强制全刷

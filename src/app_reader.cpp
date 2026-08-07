@@ -6,6 +6,7 @@
 #include "img.h"
 #include "btn.h"
 #include "FastEPD.h"
+#include "power.h"
 #include <Arduino.h>
 #include <string.h>
 
@@ -210,18 +211,23 @@ void app_handle_btn(uint8_t btn_state) {
                             Serial.printf("TXT: opening %s\n", full);
                             app_set_mode(APP_MODE_READER);
                             g_disp->setMode(BB_MODE_4BPP);
-                            g_disp->clearWhite(false);
                             reader_txt_init(*g_disp,
                                             READER_MARGIN_LEFT,
                                             READER_MARGIN_TOP,
                                             g_disp->width() - READER_MARGIN_LEFT - READER_MARGIN_RIGHT,
                                             100);
+                            t2_btn_capture_begin();
+                            g_disp->clearWhite(false);
                             if (reader_txt_open(full)) {
                                 reader_txt_render();
                                 g_disp->fullUpdate(false, false);
                                 g_disp->backupPlane();
-                                reader_txt_pre_render();  // 后台预渲染第1页
+                                t2_btn_capture_end();
+                                if (!t2_btn_capture_pending()) {
+                                    reader_txt_pre_render();  // 后台预渲染第1页
+                                }
                             } else {
+                                t2_btn_capture_end();
                                 Serial.printf("TXT: 打开失败 %s\n", full);
                                 app_set_mode(APP_MODE_MENU);
                                 menu_reader_refresh();
@@ -236,6 +242,31 @@ void app_handle_btn(uint8_t btn_state) {
 
             case APP_MODE_SET:
                 break;
+        }
+    }
+}
+
+void app_process_captured_buttons() {
+    if (!g_disp) return;
+
+    // A refresh started by one batch can collect another batch. Limit the
+    // chain so continuously pressing buttons cannot monopolize the loop.
+    for (int batch = 0; batch < 4; ++batch) {
+        uint16_t up = 0, down = 0;
+        t2_btn_capture_take(&up, &down);
+        const int delta = (int)down - (int)up;
+        if (delta == 0) break;
+
+        power_note_activity();
+        g_btn_prev = t2_btnReadAll() & 0x0F; // do not replay a still-held key
+        Serial.printf("BTN queued: up=%u down=%u delta=%d mode=%d\n",
+                      (unsigned)up, (unsigned)down, delta, (int)g_mode);
+
+        if (g_mode == APP_MODE_MENU) {
+            if (g_shift) menu_reader_goto_page(menu_reader_current_page() + delta);
+            else menu_reader_move_selection(delta);
+        } else if (g_mode == APP_MODE_READER) {
+            reader_txt_move_pages(delta);
         }
     }
 }
