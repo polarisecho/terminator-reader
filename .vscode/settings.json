@@ -1,1 +1,3 @@
-{}
+{
+    "cmake.sourceDirectory": "${workspaceFolder}/lib/FastEPD-1.5.2"
+}

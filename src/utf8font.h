@@ -32,6 +32,11 @@ struct __attribute__((packed)) GlyphInfo {
 bool utf8font_init(const char* idx_path, const char* fnt_path);
 void utf8font_deinit();
 
+// Release decoded glyph bitmaps while keeping the in-memory .fdx index and the
+// font data handle.  Image view uses this to make room for decoders without
+// paying the cost of reloading the font index when returning to the file list.
+void utf8font_trim_glyph_cache();
+
 uint8_t utf8_char_length(uint8_t first_byte);
 uint16_t decode_utf8_to_codepoint(const char* s, uint8_t len);
 

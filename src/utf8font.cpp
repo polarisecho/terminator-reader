@@ -317,6 +317,10 @@ static void glyph_cache_clear() {
     g_cache_bytes = 0;
 }
 
+void utf8font_trim_glyph_cache() {
+    glyph_cache_clear();
+}
+
 // 设置像素回调，用于简化绘制入口
 void utf8font_set_pixel_callback(void (*set_pixel)(int px, int py, uint8_t color)) {
     g_set_pixel = set_pixel;
