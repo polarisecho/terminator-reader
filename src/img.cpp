@@ -8,7 +8,9 @@
 #include <JPEGDEC.h>
 #include <PNGdec.h>
 #include <Arduino.h>
+#include "esp_heap_caps.h"
 #include "FastEPD.h"
+#include "utf8font.h"
 
 
 // ── 图片渲染旋转接口（见 img.h�?──
@@ -21,6 +23,17 @@ void img_set_rotation(int rot) {
 int img_get_rotation() { return g_img_rotation; }
 
 namespace {
+// Keep glyphs hot for the common cache-hit path. Only return their PSRAM when
+// an image allocation actually fails, then retry once.
+static void* image_ps_malloc(size_t bytes, const char* tag) {
+  void* p = ps_malloc(bytes);
+  if (p) return p;
+  Serial.printf("img: %s needs %u bytes; trimming glyph cache and retrying\n",
+                tag, (unsigned)bytes);
+  utf8font_trim_glyph_cache();
+  return ps_malloc(bytes);
+}
+
 struct RenderGeometry {
   int scr_w, scr_h;
   int rotation, img_rot;
@@ -183,7 +196,8 @@ static NativeRect logical_to_native_rect(const RenderGeometry& g) {
 static int16_t* build_axis_map(int src_len, int dst_len) {
   if (src_len <= 0 || dst_len <= 0 || dst_len > src_len || dst_len > INT16_MAX)
     return nullptr;
-  int16_t* map = (int16_t*)ps_malloc((size_t)src_len * sizeof(int16_t));
+  int16_t* map = (int16_t*)image_ps_malloc((size_t)src_len * sizeof(int16_t),
+                                           "axis map");
   if (!map) return nullptr;
   memset(map, 0xFF, (size_t)src_len * sizeof(int16_t));
   for (int d = 0; d < dst_len; ++d) {
@@ -196,7 +210,8 @@ static int16_t* build_axis_map(int src_len, int dst_len) {
 
 static int32_t* build_dest_map(int src_len, int dst_len) {
   if (src_len <= 0 || dst_len <= 0 || dst_len > src_len) return nullptr;
-  int32_t* map = (int32_t*)ps_malloc((size_t)dst_len * sizeof(int32_t));
+  int32_t* map = (int32_t*)image_ps_malloc((size_t)dst_len * sizeof(int32_t),
+                                           "destination map");
   if (!map) return nullptr;
   for (int d = 0; d < dst_len; ++d) {
     int s = (int)(((int64_t)(2 * d + 1) * src_len) / (2 * dst_len));
@@ -482,9 +497,13 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
 
   JPEGDEC* jpg = new JPEGDEC();
   if (!jpg) {
-    Serial.println("img: jpeg alloc failed");
-    fclose(f);
-    return false;
+    utf8font_trim_glyph_cache();
+    jpg = new JPEGDEC();
+    if (!jpg) {
+      Serial.println("img: jpeg alloc failed");
+      fclose(f);
+      return false;
+    }
   }
   if (!jpg->open(f, (int)size, jpeg_close, jpeg_read, jpeg_seek, jpeg_draw)) {
     Serial.printf("img: jpeg open failed err=%d\n", jpg->getLastError());
@@ -606,11 +625,12 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   init_gray_lut();
 
   // PNGIMAGE 结构体很大（�?24KB ucPixels + 33KB ucZLIB），�?PSRAM 分配
-  PNG* png = new (ps_malloc(sizeof(PNG))) PNG();
-  if (!png) {
+  void* png_mem = image_ps_malloc(sizeof(PNG), "PNG decoder");
+  if (!png_mem) {
     Serial.println("img: png alloc failed");
     return false;
   }
+  PNG* png = new (png_mem) PNG();
 
   int open_rc = png->open(path, png_open, png_close, png_read, png_seek, png_draw);
   if (open_rc != PNG_SUCCESS) {
@@ -671,7 +691,8 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   png->setBuffer(nullptr);
 
   // RGB565 行缓�?
-  uint16_t* line = (uint16_t*)ps_malloc((size_t)iw * sizeof(uint16_t));
+  uint16_t* line = (uint16_t*)image_ps_malloc((size_t)iw * sizeof(uint16_t),
+                                              "PNG scanline");
   if (!line) {
     Serial.println("img: png line alloc failed");
     free(map_rx);
@@ -748,41 +769,127 @@ struct TmpHdr {
     uint64_t source_size;
     int64_t  source_mtime;
     uint32_t payload_size;
+    uint32_t data_offset;
     uint32_t flags;
 };
 #pragma pack(pop)
 
 static const uint32_t TMP_MAGIC = 0x32433449U; // "I4C2" little-endian
-static const uint16_t TMP_VERSION = 2;
+static const uint16_t TMP_VERSION = 3;
 static const uint32_t TMP_FLAG_NATIVE_RECT = 1U;
+static const uint32_t TMP_DATA_OFFSET = 512U;
+static_assert(sizeof(TmpHdr) <= TMP_DATA_OFFSET, "cache header exceeds aligned block");
 
 static inline uint8_t packed4_get(const uint8_t* row, int x) {
     uint8_t v = row[x >> 1];
     return (x & 1) ? (v & 0x0F) : (v >> 4);
 }
 
+static uint8_t* alloc_cache_io_buffer(size_t minimum, size_t* actual_size) {
+    static const size_t sizes[] = {64U * 1024U, 32U * 1024U, 16U * 1024U,
+                                   8U * 1024U, 4U * 1024U};
+    const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_DMA | MALLOC_CAP_8BIT;
+    for (size_t candidate : sizes) {
+        if (candidate < minimum) continue;
+        uint8_t* p = (uint8_t*)heap_caps_malloc(candidate, caps);
+        if (p) {
+            *actual_size = candidate;
+            return p;
+        }
+    }
+    // Glyph bitmaps live in PSRAM, but their LRU nodes occupy a little internal
+    // heap. Releasing them can still recover a fragmented allocation edge case.
+    Serial.println("img: internal DMA buffer unavailable; trimming glyph cache");
+    utf8font_trim_glyph_cache();
+    for (size_t candidate : sizes) {
+        if (candidate < minimum) continue;
+        uint8_t* p = (uint8_t*)heap_caps_malloc(candidate, caps);
+        if (p) {
+            *actual_size = candidate;
+            return p;
+        }
+    }
+    uint8_t* fallback = (uint8_t*)malloc(minimum);
+    if (fallback) *actual_size = minimum;
+    return fallback;
+}
+
+static void pack_native_row(uint8_t* out, const uint8_t* src,
+                            int rect_x, int rect_w) {
+    const int row_bytes = (rect_w + 1) / 2;
+    if ((rect_x & 1) == 0) {
+        memcpy(out, src + (rect_x >> 1), (size_t)row_bytes);
+        if (rect_w & 1) out[row_bytes - 1] &= 0xF0;
+        return;
+    }
+    for (int x = 0; x < rect_w; x += 2) {
+        uint8_t a = packed4_get(src, rect_x + x);
+        uint8_t b = (x + 1 < rect_w) ? packed4_get(src, rect_x + x + 1) : 0;
+        out[x >> 1] = (uint8_t)((a << 4) | b);
+    }
+}
+
+static void unpack_native_row(uint8_t* dst, const uint8_t* row,
+                              int rect_x, int rect_w) {
+    if ((rect_x & 1) == 0) {
+        int full_bytes = rect_w >> 1;
+        if (full_bytes) memcpy(dst + (rect_x >> 1), row, (size_t)full_bytes);
+        if (rect_w & 1) {
+            uint8_t* d = dst + (rect_x >> 1) + full_bytes;
+            *d = (uint8_t)((*d & 0x0F) | (row[full_bytes] & 0xF0));
+        }
+        return;
+    }
+    uint8_t* first = dst + (rect_x >> 1);
+    *first = (uint8_t)((*first & 0xF0) | packed4_get(row, 0));
+    int x = 1;
+    for (; x + 1 < rect_w; x += 2) {
+        dst[(rect_x + x) >> 1] =
+            (uint8_t)((packed4_get(row, x) << 4) | packed4_get(row, x + 1));
+    }
+    if (x < rect_w) {
+        uint8_t* d = dst + ((rect_x + x) >> 1);
+        *d = (uint8_t)((*d & 0x0F) | (packed4_get(row, x) << 4));
+    }
+}
+
 static bool write_native_rect(FILE* f, const uint8_t* screen, int native_w,
                               const NativeRect& rect) {
     const int screen_pitch = (native_w + 1) / 2;
     const int row_bytes = (rect.w + 1) / 2;
-    uint8_t* row = (uint8_t*)malloc((size_t)row_bytes);
-    if (!row) return false;
+    size_t io_size = 0;
+    uint8_t* io = alloc_cache_io_buffer((size_t)row_bytes, &io_size);
+    if (!io) return false;
+    const bool contiguous = rect.x == 0 && rect.w == native_w;
     bool ok = true;
-    for (int y = 0; y < rect.h && ok; ++y) {
-        const uint8_t* src = screen + (rect.y + y) * screen_pitch;
-        if ((rect.x & 1) == 0) {
-            memcpy(row, src + (rect.x >> 1), (size_t)row_bytes);
-            if (rect.w & 1) row[row_bytes - 1] &= 0xF0;
-        } else {
-            for (int x = 0; x < rect.w; x += 2) {
-                uint8_t a = packed4_get(src, rect.x + x);
-                uint8_t b = (x + 1 < rect.w) ? packed4_get(src, rect.x + x + 1) : 0;
-                row[x >> 1] = (uint8_t)((a << 4) | b);
-            }
+    if (contiguous) {
+        const uint8_t* src = screen + rect.y * screen_pitch;
+        size_t remaining = (size_t)row_bytes * rect.h;
+        while (remaining && ok) {
+            size_t chunk = remaining < io_size ? remaining : io_size;
+            memcpy(io, src, chunk);
+            ok = fwrite(io, 1, chunk, f) == chunk;
+            src += chunk;
+            remaining -= chunk;
         }
-        ok = fwrite(row, 1, (size_t)row_bytes, f) == (size_t)row_bytes;
+    } else {
+        size_t rows_per_chunk = io_size / (size_t)row_bytes;
+        int y = 0;
+        while (y < rect.h && ok) {
+            int rows = rect.h - y;
+            if ((size_t)rows > rows_per_chunk) rows = (int)rows_per_chunk;
+            for (int r = 0; r < rows; ++r) {
+                const uint8_t* src = screen + (rect.y + y + r) * screen_pitch;
+                pack_native_row(io + (size_t)r * row_bytes, src, rect.x, rect.w);
+            }
+            size_t bytes = (size_t)rows * row_bytes;
+            ok = fwrite(io, 1, bytes, f) == bytes;
+            y += rows;
+        }
     }
-    free(row);
+    Serial.printf("img: cache write path=%s io=%uKB\n",
+                  contiguous ? "contiguous" : "rect", (unsigned)(io_size / 1024));
+    free(io);
     return ok;
 }
 
@@ -790,39 +897,61 @@ static bool read_native_rect(FILE* f, uint8_t* screen, int native_w,
                              const NativeRect& rect) {
     const int screen_pitch = (native_w + 1) / 2;
     const int row_bytes = (rect.w + 1) / 2;
-    uint8_t* row = (uint8_t*)malloc((size_t)row_bytes);
-    if (!row) return false;
+    size_t io_size = 0;
+    uint8_t* io = alloc_cache_io_buffer((size_t)row_bytes, &io_size);
+    if (!io) return false;
+    const bool contiguous = rect.x == 0 && rect.w == native_w;
     bool ok = true;
-    for (int y = 0; y < rect.h && ok; ++y) {
-        if (fread(row, 1, (size_t)row_bytes, f) != (size_t)row_bytes) {
-            ok = false;
-            break;
+    uint64_t read_us = 0;
+    uint64_t copy_us = 0;
+    const size_t payload_bytes = (size_t)row_bytes * rect.h;
+    if (contiguous) {
+        uint8_t* dst = screen + rect.y * screen_pitch;
+        size_t remaining = payload_bytes;
+        while (remaining && ok) {
+            size_t chunk = remaining < io_size ? remaining : io_size;
+            uint32_t t = micros();
+            ok = fread(io, 1, chunk, f) == chunk;
+            read_us += (uint32_t)(micros() - t);
+            if (ok) {
+                t = micros();
+                memcpy(dst, io, chunk);
+                copy_us += (uint32_t)(micros() - t);
+            }
+            dst += chunk;
+            remaining -= chunk;
         }
-        uint8_t* dst = screen + (rect.y + y) * screen_pitch;
-        if ((rect.x & 1) == 0) {
-            int full_bytes = rect.w >> 1;
-            if (full_bytes) memcpy(dst + (rect.x >> 1), row, (size_t)full_bytes);
-            if (rect.w & 1) {
-                uint8_t* d = dst + (rect.x >> 1) + full_bytes;
-                *d = (uint8_t)((*d & 0x0F) | (row[full_bytes] & 0xF0));
+    } else {
+        size_t rows_per_chunk = io_size / (size_t)row_bytes;
+        int y = 0;
+        while (y < rect.h && ok) {
+            int rows = rect.h - y;
+            if ((size_t)rows > rows_per_chunk) rows = (int)rows_per_chunk;
+            size_t bytes = (size_t)rows * row_bytes;
+            uint32_t t = micros();
+            if (fread(io, 1, bytes, f) != bytes) {
+                read_us += (uint32_t)(micros() - t);
+                ok = false;
+                break;
             }
-        } else {
-            // First cached pixel lands in the low nibble. Interior destination
-            // bytes are complete and can be assigned two pixels at a time.
-            uint8_t* first = dst + (rect.x >> 1);
-            *first = (uint8_t)((*first & 0xF0) | packed4_get(row, 0));
-            int x = 1;
-            for (; x + 1 < rect.w; x += 2) {
-                dst[(rect.x + x) >> 1] =
-                    (uint8_t)((packed4_get(row, x) << 4) | packed4_get(row, x + 1));
+            read_us += (uint32_t)(micros() - t);
+            t = micros();
+            for (int r = 0; r < rows; ++r) {
+                uint8_t* dst = screen + (rect.y + y + r) * screen_pitch;
+                unpack_native_row(dst, io + (size_t)r * row_bytes, rect.x, rect.w);
             }
-            if (x < rect.w) {
-                uint8_t* d = dst + ((rect.x + x) >> 1);
-                *d = (uint8_t)((*d & 0x0F) | (packed4_get(row, x) << 4));
-            }
+            copy_us += (uint32_t)(micros() - t);
+            y += rows;
         }
     }
-    free(row);
+    uint32_t read_ms = (uint32_t)(read_us / 1000U);
+    uint32_t copy_ms = (uint32_t)(copy_us / 1000U);
+    uint32_t rate_kbps = read_ms ?
+        (uint32_t)(((uint64_t)payload_bytes * 1000U) / read_ms / 1024U) : 0;
+    Serial.printf("img: cache read path=%s io=%uKB sd=%ums copy=%ums rate=%uKB/s\n",
+                  contiguous ? "contiguous" : "rect", (unsigned)(io_size / 1024),
+                  (unsigned)read_ms, (unsigned)copy_ms, (unsigned)rate_kbps);
+    free(io);
     return ok;
 }
 
@@ -879,11 +1008,18 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
     uint32_t t0 = millis();
     FILE* fc = fopen(cpath, "rb");
     if (fc) {
-        TmpHdr hdr;
+        // Keep newlib/FatFS read buffering enabled. On this ESP32 framework,
+        // _IONBF makes fread refill in tiny pieces and can turn a ~1 MB cache
+        // hit into a 50-second operation even with a 64 KB destination buffer.
+        alignas(4) uint8_t header_block[TMP_DATA_OFFSET];
+        TmpHdr hdr = {};
         bool ok = false;
-        if (fread(&hdr, sizeof(hdr), 1, fc) == 1 &&
-            hdr.magic == TMP_MAGIC && hdr.version == TMP_VERSION &&
+        if (fread(header_block, 1, sizeof(header_block), fc) == sizeof(header_block)) {
+            memcpy(&hdr, header_block, sizeof(hdr));
+        }
+        if (hdr.magic == TMP_MAGIC && hdr.version == TMP_VERSION &&
             hdr.header_size == sizeof(TmpHdr) &&
+            hdr.data_offset == TMP_DATA_OFFSET &&
             hdr.flags == TMP_FLAG_NATIVE_RECT && hdr.bpp == 4 &&
             hdr.canvas_w == (uint16_t)native_w &&
             hdr.canvas_h == (uint16_t)native_h &&
@@ -933,6 +1069,7 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
                    rect.x + rect.w <= native_w && rect.y + rect.h <= native_h;
     fc = (rect_ok && have_source_stat) ? fopen(cpath, "wb") : nullptr;
     if (fc) {
+        setvbuf(fc, nullptr, _IONBF, 0);
         TmpHdr hdr = {};
         hdr.magic = TMP_MAGIC;
         hdr.version = TMP_VERSION;
@@ -950,8 +1087,12 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
         hdr.source_size = (uint64_t)source_st.st_size;
         hdr.source_mtime = (int64_t)source_st.st_mtime;
         hdr.payload_size = (uint32_t)hdr.row_bytes * hdr.h;
+        hdr.data_offset = TMP_DATA_OFFSET;
         hdr.flags = TMP_FLAG_NATIVE_RECT;
-        bool write_ok = fwrite(&hdr, sizeof(hdr), 1, fc) == 1 &&
+        alignas(4) uint8_t header_block[TMP_DATA_OFFSET] = {};
+        memcpy(header_block, &hdr, sizeof(hdr));
+        bool write_ok = fwrite(header_block, 1, sizeof(header_block), fc) ==
+                            sizeof(header_block) &&
                         write_native_rect(fc, scr, native_w, rect);
         fclose(fc);
         if (!write_ok) Serial.printf("img: cache write failed %s\n", cpath);

@@ -4,7 +4,6 @@
 #include "app_reader_txt_set.h"
 #include "sysmode.h"
 #include "img.h"
-#include "utf8font.h"
 #include "btn.h"
 #include "FastEPD.h"
 #include <Arduino.h>
@@ -168,9 +167,6 @@ void app_handle_btn(uint8_t btn_state) {
                             char full[544];
                             snprintf(full, sizeof(full), "/sdcard%s", path);
                             Serial.printf("IMG: opening %s\n", full);
-                            // Image view does not render text. Keep the font index hot,
-                            // but return decoded glyph PSRAM to the JPEG/PNG decoder.
-                            utf8font_trim_glyph_cache();
                             g_disp->clearWhite(false);
                             app_set_mode(APP_MODE_IMAGE);
                             g_disp->setMode(BB_MODE_4BPP);
@@ -192,7 +188,6 @@ void app_handle_btn(uint8_t btn_state) {
                             char full[544];
                             snprintf(full, sizeof(full), "/sdcard%s", path);
                             Serial.printf("IMG: opening %s\n", full);
-                            utf8font_trim_glyph_cache();
                             g_disp->clearWhite(false);
                             app_set_mode(APP_MODE_IMAGE);
                             g_disp->setMode(BB_MODE_4BPP);
