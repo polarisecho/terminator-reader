@@ -106,6 +106,24 @@ static inline bool btn_pressed(uint8_t mask, uint8_t cur, uint8_t prev) {
     return ((prev & mask) != 0) && ((cur & mask) == 0);
 }
 
+static void handle_txt_set_action(TxtSetAction act) {
+    switch (act) {
+        case TXT_SET_RETURN:
+        case TXT_SET_BOOKMARK_READ:
+            reader_txt_set_close();
+            app_set_mode(APP_MODE_READER);
+            reader_txt_show_current();
+            break;
+        case TXT_SET_EXIT:
+            reader_txt_set_close();
+            app_set_mode(APP_MODE_MENU);
+            menu_reader_refresh();
+            break;
+        default:
+            break;
+    }
+}
+
 // ── 统一按钮入口 ──
 void app_handle_btn(uint8_t btn_state) {
     uint8_t cur = btn_state & 0x0F;
@@ -124,8 +142,7 @@ void app_handle_btn(uint8_t btn_state) {
         }
         if (g_mode == APP_MODE_BOOK_SET) {
             // 从设置菜单返回阅读器
-            app_set_mode(APP_MODE_READER);
-            reader_txt_show_current();
+            handle_txt_set_action(TXT_SET_RETURN);
             return;
         }
         app_toggle_shift();
@@ -150,7 +167,7 @@ void app_handle_btn(uint8_t btn_state) {
                 else         menu_reader_select_prev();
                 break;
             case APP_MODE_BOOK_SET:
-                reader_txt_set_select_prev();
+                handle_txt_set_action(reader_txt_set_select_prev());
                 break;
             case APP_MODE_SET:      break;
         }
@@ -170,7 +187,7 @@ void app_handle_btn(uint8_t btn_state) {
                 else         menu_reader_select_next();
                 break;
             case APP_MODE_BOOK_SET:
-                reader_txt_set_select_next();
+                handle_txt_set_action(reader_txt_set_select_next());
                 break;
             case APP_MODE_SET:      break;
         }
@@ -191,24 +208,7 @@ void app_handle_btn(uint8_t btn_state) {
                 break;
 
             case APP_MODE_BOOK_SET: {
-                TxtSetAction act = reader_txt_set_enter();
-                switch (act) {
-                    case TXT_SET_RETURN:
-                        // 返回阅读器，恢复当前页
-                        app_set_mode(APP_MODE_READER);
-                        reader_txt_show_current();
-                        break;
-                    case TXT_SET_EXIT:
-                        // 退出到主菜单
-                        reader_txt_set_close();
-                        app_set_mode(APP_MODE_MENU);
-                        menu_reader_refresh();
-                        break;
-                    default:
-                        // 其余动作（关机/书签/跳转/重建索引）留出入口
-                        // 当前未实现，保持在设置菜单
-                        break;
-                }
+                handle_txt_set_action(reader_txt_set_enter());
                 break;
             }
 
@@ -317,6 +317,8 @@ void app_process_captured_buttons() {
             else menu_reader_move_selection(delta);
         } else if (g_mode == APP_MODE_READER) {
             reader_txt_move_pages(delta);
+        } else if (g_mode == APP_MODE_BOOK_SET) {
+            handle_txt_set_action(reader_txt_set_move_selection(delta));
         }
     }
 }

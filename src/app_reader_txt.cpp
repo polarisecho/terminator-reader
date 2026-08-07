@@ -34,8 +34,12 @@ enum {
     IDX_BM2         = 8,
     IDX_BM3         = 9,
     IDX_BM4         = 10,
-    // 11-15 留空
+    IDX_BM_MAGIC    = 11,
+    // 12-15 留空
 };
+
+static const uint32_t BOOKMARK_MAGIC = 0x314D4B42U; // "BKM1"
+static const uint32_t BOOKMARK_EMPTY = 0xFFFFFFFFU;
 
 // ═══════════════════════════════════
 //  全局状态
@@ -54,6 +58,16 @@ static FILE*     g_txt_file = nullptr;
 // 阅读计时
 static uint32_t g_reading_total_sec = 0;
 static uint32_t g_last_turn_ms = 0;
+static uint32_t g_bookmarks[READER_BOOKMARK_COUNT] = {
+    BOOKMARK_EMPTY, BOOKMARK_EMPTY, BOOKMARK_EMPTY,
+    BOOKMARK_EMPTY, BOOKMARK_EMPTY
+};
+
+static void reset_bookmarks() {
+    for (int i = 0; i < READER_BOOKMARK_COUNT; ++i) {
+        g_bookmarks[i] = BOOKMARK_EMPTY;
+    }
+}
 
 // 预渲染中断标志
 static volatile bool g_pre_abort = false;
@@ -109,6 +123,13 @@ static bool load_index() {
     g_cur_page   = hdr[IDX_CUR_PAGE];
     g_total_pages = hdr[IDX_TOTAL_PAGES];
     g_reading_total_sec = hdr[IDX_READ_TIME];  // 累加：从上次保存的阅读时间恢复
+    reset_bookmarks();
+    if (hdr[IDX_BM_MAGIC] == BOOKMARK_MAGIC) {
+        for (int i = 0; i < READER_BOOKMARK_COUNT; ++i) {
+            uint32_t page = hdr[IDX_BM0 + i];
+            if (page < g_total_pages) g_bookmarks[i] = page;
+        }
+    }
     if (g_total_pages == 0) { fclose(f); return false; }
 
     g_page_offsets = (uint32_t*)ps_malloc(g_total_pages * sizeof(uint32_t));
@@ -143,7 +164,11 @@ static bool save_index() {
     hdr[IDX_VERSION]     = IDX_FILE_VER;
     hdr[IDX_CUR_PAGE]    = (uint32_t)g_cur_page;
     hdr[IDX_TOTAL_PAGES] = g_total_pages;
-    // bookmarks 全 0；reading_time 留 0；11-15 全 0
+    hdr[IDX_BM_MAGIC]    = BOOKMARK_MAGIC;
+    for (int i = 0; i < READER_BOOKMARK_COUNT; ++i) {
+        hdr[IDX_BM0 + i] = g_bookmarks[i];
+    }
+    // reading_time 留 0；12-15 保留为 0
 
     fwrite(hdr, sizeof(hdr), 1, f);
     fwrite(g_page_offsets, sizeof(uint32_t), g_total_pages, f);
@@ -359,6 +384,7 @@ void reader_txt_close() {
     g_cur_page = 0;
     g_txt_path[0] = 0;
     g_idx_path[0] = 0;
+    reset_bookmarks();
 }
 
 // ═══════════════════════════════════
@@ -487,6 +513,49 @@ void reader_txt_save_page() {
 int reader_txt_current_page() { return g_cur_page; }
 int reader_txt_total_pages()  { return (int)g_total_pages; }
 uint32_t reader_txt_reading_time_sec() { return g_reading_total_sec; }
+
+int reader_txt_bookmark_page(int slot) {
+    if (slot < 0 || slot >= READER_BOOKMARK_COUNT) return -1;
+    uint32_t page = g_bookmarks[slot];
+    return page < g_total_pages ? (int)page : -1;
+}
+
+bool reader_txt_bookmark_set_current(int slot) {
+    if (slot < 0 || slot >= READER_BOOKMARK_COUNT || !g_idx_path[0] ||
+        g_cur_page < 0 || g_cur_page >= (int)g_total_pages) return false;
+
+    uint32_t updated[READER_BOOKMARK_COUNT];
+    memcpy(updated, g_bookmarks, sizeof(updated));
+    updated[slot] = (uint32_t)g_cur_page;
+
+    FILE* f = fopen(g_idx_path, "r+b");
+    if (!f) return false;
+    uint32_t magic = BOOKMARK_MAGIC;
+    // Write data first and the validity marker last. If power is lost during
+    // the write, an old index cannot expose partially written slots as valid.
+    bool ok = fseek(f, IDX_BM0 * sizeof(uint32_t), SEEK_SET) == 0 &&
+              fwrite(updated, sizeof(uint32_t), READER_BOOKMARK_COUNT, f) ==
+                  READER_BOOKMARK_COUNT &&
+              fseek(f, IDX_BM_MAGIC * sizeof(uint32_t), SEEK_SET) == 0 &&
+              fwrite(&magic, sizeof(magic), 1, f) == 1;
+    fclose(f);
+    if (!ok) return false;
+
+    memcpy(g_bookmarks, updated, sizeof(g_bookmarks));
+    Serial.printf("reader: bookmark %d = page %d\n", slot + 1,
+                  g_cur_page + 1);
+    return true;
+}
+
+bool reader_txt_bookmark_jump(int slot) {
+    int page = reader_txt_bookmark_page(slot);
+    if (page < 0) return false;
+    g_cur_page = page;
+    g_pre_rendered_page = -1;
+    g_last_turn_ms = millis();
+    reader_txt_save_page();
+    return true;
+}
 
 // 重新显示当前页（从设置菜单等界面返回时调用）
 void reader_txt_show_current() {

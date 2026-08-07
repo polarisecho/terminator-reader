@@ -13,6 +13,7 @@ class FASTEPD;
 #define READER_PARA_SPACING   60   // 段落间距（遇空行时额外增加的像素）
 #define READER_INDENT         100   // 段落首行缩进（像素）
 // 定义此项则每次打开 txt 都重建索引（调试用，正式发布注释掉）
+#define READER_BOOKMARK_COUNT 5
 // #define READER_FORCE_REBUILD
 // ── 文本阅读器（UTF-8 TXT） ──
 
@@ -41,6 +42,12 @@ int reader_txt_total_pages();
 
 // 当前累计阅读时间（秒）
 uint32_t reader_txt_reading_time_sec();
+
+// Five persistent bookmark slots stored in the existing .idx header.
+// Pages are zero-based internally; an unset slot returns -1.
+int  reader_txt_bookmark_page(int slot);
+bool reader_txt_bookmark_set_current(int slot);
+bool reader_txt_bookmark_jump(int slot);
 
 // 触发下一页预渲染（初始显示后调用）
 void reader_txt_pre_render();

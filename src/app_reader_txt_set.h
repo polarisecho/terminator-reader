@@ -15,6 +15,7 @@ typedef enum {
     TXT_SET_JUMP      = 4,  // 跳转
     TXT_SET_REBUILD   = 5,  // 重建索引
     TXT_SET_COUNT     = 6,
+    TXT_SET_BOOKMARK_READ = 100,
     TXT_SET_NONE      = -1, // 未实现/无动作
 } TxtSetAction;
 
@@ -32,8 +33,9 @@ void reader_txt_set_close();
 void reader_txt_set_refresh();
 
 // 选择（内置局部刷新）
-void reader_txt_set_select_prev();
-void reader_txt_set_select_next();
+TxtSetAction reader_txt_set_select_prev();
+TxtSetAction reader_txt_set_select_next();
+TxtSetAction reader_txt_set_move_selection(int delta);
 
 // 确认当前条目，返回对应动作（返回/退出立即由调用方处理，
 // 其余动作在此仅留出入口，返回 TXT_SET_NONE 表示暂未实现）
