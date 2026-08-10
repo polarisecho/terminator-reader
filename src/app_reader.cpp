@@ -1,5 +1,6 @@
 #include "app_reader.h"
 #include "app_reader_menu.h"
+#include "app_reader_txt.h"
 #include "app_reader_txt_set.h"
 #include "reader_document.h"
 #include "sysmode.h"
@@ -14,6 +15,20 @@ static FASTEPD* g_disp = nullptr;
 static AppMode g_mode = APP_MODE_MENU;
 static uint8_t g_btn_prev = 0x0F;
 static bool g_shift = false;
+static uint32_t g_last_shift_press_ms = 0;
+
+static void move_reader_chapters_and_leave_shift(int delta) {
+    // The chapter page is rendered synchronously. Clear SHIFT first so the
+    // new 4BPP framebuffer never contains the transient indicator.
+    g_shift = false;
+    if (reader_document_move_chapters(delta)) {
+        Serial.println("BTN SHIFT auto-off after chapter jump");
+    } else {
+        // At the first/last chapter no page was changed, so keep the current
+        // on-screen SHIFT state usable.
+        g_shift = true;
+    }
+}
 
 enum ImageType : uint8_t {
     IMAGE_TYPE_NONE,
@@ -143,8 +158,15 @@ void app_handle_btn(uint8_t btn_state) {
             return;
         }
         if (g_mode == APP_MODE_READER) {
-            app_set_mode(APP_MODE_BOOK_SET);
-            reader_txt_set_open();
+            const uint32_t now = millis();
+            if (g_last_shift_press_ms != 0 &&
+                (uint32_t)(now - g_last_shift_press_ms) < 250) return;
+            g_last_shift_press_ms = now;
+            app_toggle_shift();
+            Serial.printf("BTN SHIFT shift=%s cur=0x%02x prev=0x%02x\n",
+                          g_shift ? "ON" : "OFF", cur, prev);
+            sysmode_refresh_shift_indicator(*g_disp);
+            reader_txt_invalidate_pre_render();
             // Preserve the held/released state after the slow full refresh so
             // one SHIFT press cannot immediately trigger “return reading”.
             g_btn_prev = t2_btnReadAll() & 0x0F;
@@ -170,7 +192,10 @@ void app_handle_btn(uint8_t btn_state) {
                 rotate_current_image(90);
                 break;
             case APP_MODE_READER:
-                reader_document_prev_page();
+                if (g_shift && reader_document_chapter_count() > 0)
+                    move_reader_chapters_and_leave_shift(-1);
+                else
+                    reader_document_prev_page();
                 break;
             case APP_MODE_MENU:
                 if (g_shift) menu_reader_page_up();
@@ -190,7 +215,10 @@ void app_handle_btn(uint8_t btn_state) {
                 rotate_current_image(-90);
                 break;
             case APP_MODE_READER:
-                reader_document_next_page();
+                if (g_shift && reader_document_chapter_count() > 0)
+                    move_reader_chapters_and_leave_shift(1);
+                else
+                    reader_document_next_page();
                 break;
             case APP_MODE_MENU:
                 if (g_shift) menu_reader_page_down();
@@ -212,6 +240,10 @@ void app_handle_btn(uint8_t btn_state) {
                 menu_reader_refresh();
                 break;
             case APP_MODE_READER:
+                app_set_mode(APP_MODE_BOOK_SET);
+                reader_txt_set_open();
+                g_btn_prev = t2_btnReadAll() & 0x0F;
+                return;
                 // 阅读模式中键暂时留空；圆形 SHIFT 键进入阅读设置。
                 break;
 
@@ -289,10 +321,23 @@ void app_handle_btn(uint8_t btn_state) {
                             };
                             t2_btn_capture_begin();
                             g_disp->clearWhite(false);
+                            const uint32_t doc_start = millis();
                             if (reader_document_open(*g_disp, full, doc_type, viewport)) {
+                                const uint32_t open_ms = millis() - doc_start;
+                                const uint32_t render_start = millis();
                                 reader_document_render();
+                                const uint32_t render_ms = millis() - render_start;
+                                const uint32_t update_start = millis();
                                 g_disp->fullUpdate(false, false);
+                                const uint32_t update_ms = millis() - update_start;
                                 g_disp->backupPlane();
+                                Serial.printf(
+                                    "DOC: timing open=%lums render=%lums "
+                                    "display-update=%lums visible-total=%lums\n",
+                                    (unsigned long)open_ms,
+                                    (unsigned long)render_ms,
+                                    (unsigned long)update_ms,
+                                    (unsigned long)(millis() - doc_start));
                                 t2_btn_capture_end();
                                 if (!t2_btn_capture_pending()) {
                                     reader_document_pre_render();
@@ -336,7 +381,10 @@ void app_process_captured_buttons() {
             if (g_shift) menu_reader_goto_page(menu_reader_current_page() + delta);
             else menu_reader_move_selection(delta);
         } else if (g_mode == APP_MODE_READER) {
-            reader_document_move_pages(delta);
+            if (g_shift && reader_document_chapter_count() > 0)
+                move_reader_chapters_and_leave_shift(delta);
+            else
+                reader_document_move_pages(delta);
         } else if (g_mode == APP_MODE_BOOK_SET) {
             handle_txt_set_action(reader_txt_set_move_selection(delta));
         }

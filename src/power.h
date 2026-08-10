@@ -1,5 +1,11 @@
 #pragma once
 
+// Set to 0 in platformio.ini while developing over USB. This is a compile-
+// time switch because the current board has no dedicated VBUS sense input.
+#ifndef READER_ENABLE_LIGHT_SLEEP
+#define READER_ENABLE_LIGHT_SLEEP 1
+#endif
+
 // Initialize GPIO1/PCA9535-INT as the light-sleep wake source.
 void power_manager_init();
 

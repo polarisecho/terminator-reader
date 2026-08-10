@@ -25,7 +25,14 @@ struct ReaderBackend {
     int (*bookmark_page)(int);
     bool (*bookmark_set_current)(int);
     bool (*bookmark_jump)(int);
+    int (*chapter_count)();
+    int (*current_chapter)();
+    bool (*move_chapters)(int);
 };
+
+int no_chapters() { return 0; }
+int no_current_chapter() { return -1; }
+bool cannot_move_chapters(int) { return false; }
 
 const ReaderBackend kTxtBackend = {
     reader_txt_init,
@@ -44,6 +51,9 @@ const ReaderBackend kTxtBackend = {
     reader_txt_bookmark_page,
     reader_txt_bookmark_set_current,
     reader_txt_bookmark_jump,
+    no_chapters,
+    no_current_chapter,
+    cannot_move_chapters,
 };
 
 const ReaderBackend kEpubBackend = {
@@ -63,6 +73,9 @@ const ReaderBackend kEpubBackend = {
     reader_epub_bookmark_page,
     reader_epub_bookmark_set_current,
     reader_epub_bookmark_jump,
+    reader_epub_chapter_count,
+    reader_epub_current_chapter,
+    reader_epub_move_chapters,
 };
 
 const ReaderBackend* g_backend = nullptr;
@@ -133,6 +146,18 @@ void reader_document_prev_page() {
 
 void reader_document_move_pages(int delta) {
     if (g_backend) g_backend->move_pages(delta);
+}
+
+int reader_document_chapter_count() {
+    return g_backend ? g_backend->chapter_count() : 0;
+}
+
+int reader_document_current_chapter() {
+    return g_backend ? g_backend->current_chapter() : -1;
+}
+
+bool reader_document_move_chapters(int delta) {
+    return g_backend && g_backend->move_chapters(delta);
 }
 
 void reader_document_render() {

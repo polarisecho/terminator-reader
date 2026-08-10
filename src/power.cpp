@@ -16,6 +16,13 @@ uint32_t g_last_activity_ms = 0;
 } // namespace
 
 void power_manager_init() {
+#if !READER_ENABLE_LIGHT_SLEEP
+    g_initialized = false;
+    g_immediate_sleep = false;
+    g_last_activity_ms = millis();
+    Serial.println("sleep: disabled by READER_ENABLE_LIGHT_SLEEP=0");
+    return;
+#endif
     pinMode((uint8_t)PCA9535_INT_GPIO, INPUT_PULLUP);
 
     // EXT1 has its own wake detector and does not change the normal GPIO
@@ -45,10 +52,16 @@ void power_note_activity() {
 }
 
 void power_request_light_sleep() {
+#if !READER_ENABLE_LIGHT_SLEEP
+    return;
+#endif
     if (g_initialized) g_immediate_sleep = true;
 }
 
 bool power_manager_poll() {
+#if !READER_ENABLE_LIGHT_SLEEP
+    return false;
+#endif
     if (!g_initialized) return false;
 
     const uint32_t now = millis();

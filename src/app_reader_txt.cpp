@@ -1,4 +1,5 @@
 #include "app_reader_txt.h"
+#include "app_reader.h"
 #include "utf8font.h"
 #include "FastEPD.h"
 #include "sysmode.h"
@@ -16,7 +17,7 @@
 //  索引文件结构（0.1 版，全 u32）
 // ═══════════════════════════════════
 
-#define IDX_FILE_VER    1        // 0.1
+#define IDX_FILE_VER    2
 #define IDX_HEADER_SLOTS 16      // 0-15 为头部保留
 #define IDX_MAGIC        0x32584449  // "IDX2"
 #define PAGE_FLAG_INDENT 0x80000000  // 页偏移高位=1 表示该页首行缩进
@@ -48,6 +49,7 @@ static const uint32_t BOOKMARK_EMPTY = 0xFFFFFFFFU;
 static FASTEPD* g_disp = nullptr;
 static int g_x = 0, g_y = 0, g_max_w = 0, g_line_h = 0;
 static int g_cur_page = 0;
+static int g_page_number_offset = 0;
 
 static uint32_t* g_page_offsets = nullptr;  // PSRAM
 static uint32_t  g_total_pages  = 0;
@@ -212,6 +214,61 @@ static bool is_line_start_forbidden(uint16_t cp) {
 // ═══════════════════════════════════
 
 static inline int line_step() { return g_line_h + READER_LINE_SPACING; }
+static inline int paragraph_spacing() { return g_line_h * 2 / 3; }
+
+static constexpr int NOTE_TEXT_INSET_X = 20;
+static constexpr int NOTE_PADDING_TOP = 14;
+static constexpr int NOTE_PADDING_BOTTOM = 18;
+static constexpr int NOTE_BOX_GAP = 24;
+
+static inline int note_text_left() { return g_x + NOTE_TEXT_INSET_X; }
+static inline int note_text_width() {
+    const int width = g_max_w - NOTE_TEXT_INSET_X * 2;
+    return width > g_line_h ? width : g_max_w;
+}
+
+static int note_line_count(const char* text, size_t size) {
+    int lines = 1;
+    const int left = note_text_left();
+    const int right = left + note_text_width();
+    int x = left;
+    size_t i = 0;
+    while (i < size) {
+        const uint8_t len = utf8_char_length((uint8_t)text[i]);
+        if (len == 0 || i + len > size) { ++i; continue; }
+        const uint16_t cp = decode_utf8_to_codepoint(text + i, len);
+        i += len;
+        if (cp == '\n') { ++lines; x = left; continue; }
+        uint8_t adv = get_glyph_adv_width(cp);
+        if (adv == 0) adv = (uint8_t)(g_line_h / 2);
+        if (x + adv > right && x > left) { ++lines; x = left; }
+        x += adv;
+    }
+    return lines;
+}
+
+static void draw_note_text(const char* text, size_t size, int y,
+                           uint8_t* screen, int screen_w, int screen_h) {
+    const int left = note_text_left();
+    const int right = left + note_text_width();
+    int x = left;
+    size_t i = 0;
+    while (i < size) {
+        const uint8_t len = utf8_char_length((uint8_t)text[i]);
+        if (len == 0 || i + len > size) { ++i; continue; }
+        const uint16_t cp = decode_utf8_to_codepoint(text + i, len);
+        i += len;
+        if (cp == '\n') { x = left; y += line_step(); continue; }
+        uint8_t adv = get_glyph_adv_width(cp);
+        if (adv == 0) adv = (uint8_t)(g_line_h / 2);
+        if (x + adv > right && x > left) {
+            x = left;
+            y += line_step();
+        }
+        utf8font_draw_glyph_buf(cp, x, y, screen, screen_w, screen_h);
+        x += adv;
+    }
+}
 
 static bool build_page_index() {
     FILE* f = fopen(g_txt_path, "rb");
@@ -227,6 +284,10 @@ static bool build_page_index() {
     int cur_y = g_y;
     int step = line_step();
     int bottom = g_disp->height() - READER_MARGIN_BOTTOM;
+    int content_bottom = bottom;
+    bool page_has_content = false;
+    uint32_t note_records = 0;
+    uint32_t note_next_page = 0;
     bool indent_next = false;
     static char buf[4096];  // static 避免栈溢出
     size_t remain = 0;
@@ -239,6 +300,51 @@ static bool build_page_index() {
 
         size_t i = 0;
         while (i < n) {
+            if ((uint8_t)buf[i] == 0x1d) {
+                if (i + 3 > n) {
+                    memmove(buf, buf + i, n - i);
+                    remain = n - i;
+                    break;
+                }
+                const size_t note_size = (uint8_t)buf[i + 1] |
+                    ((size_t)(uint8_t)buf[i + 2] << 8);
+                const size_t record_size = 3 + note_size;
+                if (i + record_size > n) {
+                    memmove(buf, buf + i, n - i);
+                    remain = n - i;
+                    break;
+                }
+                ++note_records;
+                const uint32_t record_offset = fpos;
+                const int note_height = note_line_count(buf + i + 3,
+                                                        note_size) * step +
+                    NOTE_PADDING_TOP + NOTE_PADDING_BOTTOM;
+                const int note_reserve = note_height + NOTE_BOX_GAP;
+                if (page_has_content &&
+                    cur_y + step > content_bottom - note_reserve) {
+                    ++note_next_page;
+                    if (cnt >= cap) {
+                        cap *= 2;
+                        uint32_t* grown = (uint32_t*)ps_realloc(
+                            offs, cap * sizeof(uint32_t));
+                        if (!grown) { free(offs); fclose(f); return false; }
+                        offs = grown;
+                    }
+                    offs[cnt++] = record_offset;
+                    cur_x = g_x;
+                    cur_y = g_y + note_height + NOTE_BOX_GAP;
+                    content_bottom = bottom;
+                    page_has_content = true;
+                } else if (!page_has_content) {
+                    cur_y += note_height + NOTE_BOX_GAP;
+                    page_has_content = true;
+                } else {
+                    content_bottom -= note_reserve;
+                }
+                i += record_size;
+                fpos += record_size;
+                continue;
+            }
             uint8_t len = utf8_char_length((uint8_t)buf[i]);
             if (len == 0) { i++; fpos++; continue; }
             if (i + len > n) {
@@ -251,13 +357,33 @@ static bool build_page_index() {
             i += len;
             // fpos 暂不推进，保持指向当前字开头
 
+            if (cp == '\f') {
+                fpos += len;
+                if (cnt >= cap) {
+                    cap *= 2;
+                    uint32_t* grown = (uint32_t*)ps_realloc(
+                        offs, cap * sizeof(uint32_t));
+                    if (!grown) { free(offs); fclose(f); return false; }
+                    offs = grown;
+                }
+                const uint32_t next = fpos | PAGE_FLAG_INDENT;
+                if ((offs[cnt - 1] & ~PAGE_FLAG_INDENT) != fpos)
+                    offs[cnt++] = next;
+                cur_x = g_x + READER_INDENT;
+                cur_y = g_y;
+                content_bottom = bottom;
+                page_has_content = false;
+                indent_next = false;
+                continue;
+            }
+
             if (cp == '\n') {
-                cur_y += READER_PARA_SPACING;
+                cur_y += paragraph_spacing();
                 indent_next = true;
                 cur_x = g_x;
                 cur_y += step;
                 fpos += len;  // \n 之后才推进，页断点指向下一字
-                if (cur_y + step > bottom) {
+                if (cur_y + step > content_bottom) {
                     new_page_indent:
                     if (cnt >= cap) {
                         cap *= 2;
@@ -266,6 +392,8 @@ static bool build_page_index() {
                     }
                     offs[cnt++] = fpos | PAGE_FLAG_INDENT;  // 段间断页，缩进
                     cur_y = g_y;
+                    content_bottom = bottom;
+                    page_has_content = false;
                     indent_next = true;
                 }
                 continue;
@@ -284,7 +412,7 @@ static bool build_page_index() {
                 if (!is_line_start_forbidden(cp)) {
                     cur_x = g_x;
                     cur_y += step;
-                    if (cur_y + step > bottom) {
+                    if (cur_y + step > content_bottom) {
                         // fpos 指向当前字开头，正是下页第一字（换行断页，不缩进）
                         if (cnt >= cap) {
                             cap *= 2;
@@ -293,10 +421,13 @@ static bool build_page_index() {
                         }
                         offs[cnt++] = fpos;  // 无 PAGE_FLAG_INDENT
                         cur_y = g_y;
+                        content_bottom = bottom;
+                        page_has_content = false;
                         indent_next = true;
                     }
                 }
             }
+            page_has_content = true;
             cur_x += adv;
             fpos += len;  // 字处理完，推进文件位置
         }
@@ -305,6 +436,12 @@ static bool build_page_index() {
 
     g_page_offsets = offs;
     g_total_pages = cnt;
+    if (note_records > 0) {
+        Serial.printf("reader: notes indexed=%u page-bottom=%u next-page-top=%u\n",
+                      (unsigned)note_records,
+                      (unsigned)(note_records - note_next_page),
+                      (unsigned)note_next_page);
+    }
     Serial.printf("reader: 建索引完成 %u 页\n", cnt);
     return true;
 }
@@ -319,6 +456,7 @@ void reader_txt_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
     g_y = y;
     g_max_w = max_w;
     g_line_h = line_h;
+    g_page_number_offset = 0;
     g_reading_total_sec = 0;
     g_last_turn_ms = millis();
     g_pre_abort = false;
@@ -327,6 +465,7 @@ void reader_txt_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
 }
 
 bool reader_txt_open(const char* txt_path) {
+    const uint32_t open_start = millis();
     reader_txt_close();
 
     strncpy(g_txt_path, txt_path, sizeof(g_txt_path) - 1);
@@ -337,7 +476,10 @@ bool reader_txt_open(const char* txt_path) {
 #ifdef READER_FORCE_REBUILD
     Serial.println("reader: 强制重建索引");
 #else
+    const uint32_t load_start = millis();
     if (load_index()) {
+        Serial.printf("reader: timing index-load=%lums\n",
+                      (unsigned long)(millis() - load_start));
         // 加载成功，打开文本文件用于渲染
         g_txt_file = fopen(g_txt_path, "rb");
         if (!g_txt_file) {
@@ -347,8 +489,12 @@ bool reader_txt_open(const char* txt_path) {
             return false;
         }
         if (g_cur_page >= g_total_pages) g_cur_page = 0;
+        Serial.printf("reader: timing open-total=%lums source=index-cache\n",
+                      (unsigned long)(millis() - open_start));
         return true;
     }
+    Serial.printf("reader: timing index-load-miss=%lums\n",
+                  (unsigned long)(millis() - load_start));
 #endif
     // 建索引
     g_txt_file = fopen(g_txt_path, "rb");
@@ -356,12 +502,20 @@ bool reader_txt_open(const char* txt_path) {
         Serial.printf("reader: 无法打开 %s\n", g_txt_path);
         return false;
     }
+    const uint32_t build_start = millis();
     if (!build_page_index()) {
         fclose(g_txt_file);
         g_txt_file = nullptr;
         return false;
     }
-    if (!save_index()) {
+    Serial.printf("reader: timing index-build=%lums pages=%u\n",
+                  (unsigned long)(millis() - build_start),
+                  (unsigned)g_total_pages);
+    const uint32_t save_start = millis();
+    const bool index_saved = save_index();
+    Serial.printf("reader: timing index-save=%lums\n",
+                  (unsigned long)(millis() - save_start));
+    if (!index_saved) {
         Serial.println("reader: 索引保存失败");
     }
     // 重新打开（build 已 close）
@@ -374,6 +528,8 @@ bool reader_txt_open(const char* txt_path) {
     }
 
     if (g_cur_page >= g_total_pages) g_cur_page = 0;
+    Serial.printf("reader: timing open-total=%lums source=rebuild\n",
+                  (unsigned long)(millis() - open_start));
     return true;
 }
 
@@ -385,6 +541,10 @@ void reader_txt_close() {
     g_txt_path[0] = 0;
     g_idx_path[0] = 0;
     reset_bookmarks();
+}
+
+void reader_txt_set_page_number_offset(int offset) {
+    g_page_number_offset = offset < 0 ? 0 : offset;
 }
 
 // ═══════════════════════════════════
@@ -484,8 +644,36 @@ void reader_txt_move_pages(int delta) {
     if (target != g_cur_page) turn_page(target);
 }
 
+bool reader_txt_jump_page(int page) {
+    if (page < 0 || page >= (int)g_total_pages) return false;
+    if (page != g_cur_page) turn_page(page);
+    return true;
+}
+
+uint32_t reader_txt_page_offset(int page) {
+    if (!g_page_offsets || page < 0 || page >= (int)g_total_pages) return 0;
+    return g_page_offsets[page] & ~PAGE_FLAG_INDENT;
+}
+
+int reader_txt_page_for_offset(uint32_t offset) {
+    if (!g_page_offsets || g_total_pages == 0) return -1;
+    int lo = 0;
+    int hi = (int)g_total_pages - 1;
+    while (lo <= hi) {
+        const int mid = lo + (hi - lo) / 2;
+        const uint32_t value = g_page_offsets[mid] & ~PAGE_FLAG_INDENT;
+        if (value <= offset) lo = mid + 1;
+        else hi = mid - 1;
+    }
+    return hi < 0 ? 0 : hi;
+}
+
 void reader_txt_pre_render() {
     if (!t2_btn_capture_pending()) pre_render_next_page();
+}
+
+void reader_txt_invalidate_pre_render() {
+    g_pre_rendered_page = -1;
 }
 
 void reader_txt_save_page() {
@@ -579,11 +767,14 @@ void reader_txt_render() {
     if (!g_disp || !g_txt_file || !g_page_offsets) return;
     if (g_cur_page >= (int)g_total_pages) return;
 
+    g_disp->setMode(BB_MODE_4BPP);
     uint8_t* buf = g_disp->currentBuffer();
     int scr_w = g_disp->width();
     int scr_h = g_disp->height();
     int step  = line_step();
     int bottom = scr_h - READER_MARGIN_BOTTOM;
+    int content_bottom = bottom;
+    bool page_has_content = false;
 
     uint32_t raw = g_page_offsets[g_cur_page];
     bool page_indent = (raw & PAGE_FLAG_INDENT) != 0;
@@ -598,7 +789,7 @@ void reader_txt_render() {
     size_t remain = 0;
     uint16_t capture_divider = 0;
 
-    while (!page_full && cur_y + step <= bottom) {
+    while (!page_full && cur_y + step <= content_bottom) {
         if (g_in_pre_render && g_pre_abort) {
             t2_btn_capture_record_current();
             return;
@@ -609,11 +800,59 @@ void reader_txt_render() {
         remain = 0;
 
         size_t i = 0;
-        while (i < n && !page_full && cur_y + step <= bottom) {
+        while (i < n && !page_full && cur_y + step <= content_bottom) {
             if ((++capture_divider & 63U) == 0) t2_btn_capture_poll();
             if (g_in_pre_render && g_pre_abort) {
                 t2_btn_capture_record_current();
                 return;
+            }
+            if ((uint8_t)rbuf[i] == 0x1d) {
+                if (i + 3 > n) {
+                    memmove(rbuf, rbuf + i, n - i);
+                    remain = n - i;
+                    break;
+                }
+                const size_t note_size = (uint8_t)rbuf[i + 1] |
+                    ((size_t)(uint8_t)rbuf[i + 2] << 8);
+                const size_t record_size = 3 + note_size;
+                if (i + record_size > n) {
+                    memmove(rbuf, rbuf + i, n - i);
+                    remain = n - i;
+                    break;
+                }
+                const int note_height = note_line_count(rbuf + i + 3,
+                                                        note_size) * step +
+                    NOTE_PADDING_TOP + NOTE_PADDING_BOTTOM;
+                const int note_reserve = note_height + NOTE_BOX_GAP;
+                if (page_has_content &&
+                    cur_y + step > content_bottom - note_reserve) {
+                    page_full = true;
+                    continue;
+                }
+                if (!page_has_content) {
+                    g_disp->drawRect(g_x, cur_y, g_max_w,
+                                     note_height, 0);
+                    draw_note_text(rbuf + i + 3, note_size,
+                                   cur_y + NOTE_PADDING_TOP,
+                                   buf, scr_w, scr_h);
+                    if (!g_in_pre_render)
+                        Serial.printf("reader: note page=%d placement=next-page-top bytes=%u\n",
+                                      g_cur_page + 1, (unsigned)note_size);
+                    cur_y += note_height + NOTE_BOX_GAP;
+                    page_has_content = true;
+                } else {
+                    content_bottom -= note_reserve;
+                    g_disp->drawRect(g_x, content_bottom, g_max_w,
+                                     note_height, 0);
+                    draw_note_text(rbuf + i + 3, note_size,
+                                   content_bottom + NOTE_PADDING_TOP,
+                                   buf, scr_w, scr_h);
+                    if (!g_in_pre_render)
+                        Serial.printf("reader: note page=%d placement=page-bottom bytes=%u\n",
+                                      g_cur_page + 1, (unsigned)note_size);
+                }
+                i += record_size;
+                continue;
             }
             uint8_t len = utf8_char_length((uint8_t)rbuf[i]);
             if (len == 0) { i++; continue; }
@@ -626,12 +865,17 @@ void reader_txt_render() {
             uint16_t cp = decode_utf8_to_codepoint(&rbuf[i], len);
             i += len;
 
+            if (cp == '\f') {
+                page_full = true;
+                continue;
+            }
+
             if (cp == '\n') {
-                cur_y += READER_PARA_SPACING;
+                cur_y += paragraph_spacing();
                 indent_next = true;
                 cur_x = g_x;
                 cur_y += step;
-                if (cur_y + step > bottom) page_full = true;
+                if (cur_y + step > content_bottom) page_full = true;
                 continue;
             }
             if (cp == '\r') continue;
@@ -648,19 +892,21 @@ void reader_txt_render() {
                 if (!is_line_start_forbidden(cp)) {
                     cur_x = g_x;              // 新行从左边界开始
                     cur_y += step;
-                    if (cur_y + step > bottom) { page_full = true; continue; }
+                    if (cur_y + step > content_bottom) { page_full = true; continue; }
                     // 继续画这个字
                 }
             }
 
             utf8font_draw_glyph_buf(cp, cur_x, cur_y, buf, scr_w, scr_h);
             cur_x += adv;
+            page_has_content = true;
         }
     }
 
     // ── 底部居中页码 ──
     char pn[32];
-    snprintf(pn, sizeof(pn), "%d / %d", g_cur_page + 1, (int)g_total_pages);
+    snprintf(pn, sizeof(pn), "%d / %d", g_cur_page + 1 + g_page_number_offset,
+             (int)g_total_pages + g_page_number_offset);
     int pn_w = (int)(strlen(pn) * g_line_h * 0.6f);
     int pn_x = (scr_w - pn_w) / 2;
     if (pn_x < 0) pn_x = 0;
@@ -682,4 +928,5 @@ void reader_txt_render() {
     int tw = utf8font_measure_text(ts);
     utf8font_drawSentance_buf(ts, scr_w - tw - 5, foot_y, scr_w - 5,
                               g_line_h, buf, scr_w, scr_h);
+
 }

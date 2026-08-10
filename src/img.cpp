@@ -15,12 +15,16 @@
 
 // ── 图片渲染旋转接口（见 img.h�?──
 static int g_img_rotation = 0;
+static bool g_force_linear_gray = false;
 
 void img_set_rotation(int rot) {
     rot = ((rot % 360) + 360) % 360;
     g_img_rotation = rot;
 }
 int img_get_rotation() { return g_img_rotation; }
+void img_set_force_linear_gray(bool enabled) {
+    g_force_linear_gray = enabled;
+}
 
 namespace {
 // Keep glyphs hot for the common cache-hit path. Only return their PSRAM when
@@ -110,6 +114,7 @@ static void init_gray_lut() {
 }
 
 static bool img_path_uses_linear_gray(const char* path) {
+    if (g_force_linear_gray) return true;
 #if IMG_GRAY_NONLINEAR
     static const char raw_root[] = "/sdcard/img_raw";
     if (!path) return false;

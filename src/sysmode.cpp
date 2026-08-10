@@ -231,6 +231,7 @@ void sysmode_draw_statusbar(FASTEPD& disp) {
 // ═══════════════════════════════════════════
 
 void sysmode_refresh_shift_indicator(FASTEPD& disp) {
+    const int previous_mode = disp.getMode();
     const FontIndexHeader* hdr = utf8font_header();
     int font_h = hdr ? hdr->glyph_height : 100;
     int scr_w = disp.width();
@@ -243,12 +244,7 @@ void sysmode_refresh_shift_indicator(FASTEPD& disp) {
     int s_y = scr_h - font_h - 20; // match the file-browser footer margin
 
     // ── 画/擦 shift 块 ──
-    disp.setMode(BB_MODE_1BPP);
-    disp.fillRect(s_x, s_y, s_w + 1, s_h, BBEP_WHITE);
-    if (app_is_shift()) {
-        utf8font_drawSentance_buf("SHIFT", s_x, s_y, scr_w - 5, font_h,
-                                  disp.currentBuffer(), scr_w, scr_h);
-    }
+    // The normal fast black/white waveform is used for this small overlay.
 
     // ── Native 行范围（rotation 90） ──
     int s, e, rot = disp.getRotation();
@@ -260,7 +256,15 @@ void sysmode_refresh_shift_indicator(FASTEPD& disp) {
         e = s_y + s_h;               // inclusive: refresh height + 1
     }
 
+    disp.setMode(BB_MODE_1BPP);
+    disp.fillRect(s_x, s_y, s_w + 1, s_h, BBEP_WHITE);
+    if (app_is_shift()) {
+        utf8font_drawSentance_buf("SHIFT", s_x, s_y, scr_w - 5, font_h,
+                                  disp.currentBuffer(), scr_w, scr_h);
+    }
+
     disp.partialUpdate(false, s, e);
+    disp.setMode(previous_mode);
 }
 
 // ═══════════════════════════════════════════

@@ -11,7 +11,6 @@ class FASTEPD;
 #define READER_MARGIN_RIGHT   120
 #define READER_MARGIN_BOTTOM  140
 #define READER_LINE_SPACING   50    // 额外行距（像素，叠加在 line_h 上）
-#define READER_PARA_SPACING   60   // 段落间距（遇空行时额外增加的像素）
 #define READER_INDENT         100   // 段落首行缩进（像素）
 // 定义此项则每次打开 txt 都重建索引（调试用，正式发布注释掉）
 // #define READER_FORCE_REBUILD
@@ -19,6 +18,7 @@ class FASTEPD;
 
 // 初始化布局参数
 void reader_txt_init(FASTEPD& disp, int x, int y, int max_w, int line_h);
+void reader_txt_set_page_number_offset(int offset);
 
 // 打开文本文件（首次自动建索引 /sdcard/t2/index/<路径>.idx）
 bool reader_txt_open(const char* txt_path);
@@ -28,6 +28,9 @@ void reader_txt_close();
 void reader_txt_next_page();
 void reader_txt_prev_page();
 void reader_txt_move_pages(int delta);
+bool reader_txt_jump_page(int page);
+int reader_txt_page_for_offset(uint32_t offset);
+uint32_t reader_txt_page_offset(int page);
 
 // 渲染当前页（需主字体已初始化）
 void reader_txt_render();
@@ -51,6 +54,7 @@ bool reader_txt_bookmark_jump(int slot);
 
 // 触发下一页预渲染（初始显示后调用）
 void reader_txt_pre_render();
+void reader_txt_invalidate_pre_render();
 
 // 保存当前页码到索引文件（退出阅读时调用）
 void reader_txt_save_page();

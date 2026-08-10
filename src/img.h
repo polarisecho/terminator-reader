@@ -9,6 +9,10 @@ class FASTEPD;
 void img_set_rotation(int rot);
 int  img_get_rotation();
 
+// Temporarily force the uniform gray>>4 mapping. Callers that enable this
+// should disable it after rendering so normal image-path policy is preserved.
+void img_set_force_linear_gray(bool enabled);
+
 // Restore the last cached orientation for this image. The payload itself is
 // still validated by img_show_*_cached() before display.
 bool img_restore_cached_rotation(FASTEPD& disp, const char* img_path);
