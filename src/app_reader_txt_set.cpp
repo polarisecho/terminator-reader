@@ -55,12 +55,14 @@ static int item_y(int idx) {
 
 // 左侧黑色方块：宽 = 0.8 * 行高，位于文字左侧
 static int bar_w() { return (int)(g_line_h * 6 / 10); }
+static int bar_h() { return bar_w() * 8 / 6; }
 static int bar_x() { return g_x - bar_w() - 10; }   // 文字左边留 4px 间距
 static int bar_y(int idx) { return item_y(idx); }
 
 static void draw_bar(int idx, uint8_t c) {
-    g_disp->fillRect(bar_x(), bar_y(idx), bar_w(), bar_w()*8/6, c);
-    g_disp->fillRect(bar_x()+4, bar_y(idx)+4, bar_w()-8, bar_w()*8/6-8, BBEP_WHITE); 
+    g_disp->fillRect(bar_x(), bar_y(idx), bar_w(), bar_h(), c);
+    g_disp->fillRect(bar_x()+4, bar_y(idx)+4,
+                     bar_w()-8, bar_h()-8, BBEP_WHITE);
 }
 
 static int bookmark_x() { return g_x + 520; }
@@ -71,8 +73,22 @@ static int bookmark_bar_x() { return bookmark_x() - bookmark_bar_w() - 10; }
 static int bookmark_line_x() {
     return g_x + utf8font_measure_text(kItems[TXT_SET_BOOKMARK]) + 20;
 }
-static int action_x() { return scr_w() - 330; }
-static int action_left() { return action_x() - 90; }
+static int action_x() { return bookmark_x() + 720; }
+// Keep the five-digit page column compact: digits are narrower than CJK
+// glyphs, so shifting it left by roughly 1/4 line height still leaves room.
+static int action_left() { return action_x() - 80; }
+static int bookmark_value_right() { return action_left() - 35; }
+static int bookmark_field_w() { return utf8font_measure_text("00000"); }
+static int bookmark_value_left() {
+    return bookmark_value_right() - bookmark_field_w();
+}
+static int action_right() {
+    int text_w = utf8font_measure_text("读取");
+    int overwrite_w = utf8font_measure_text("覆盖");
+    if (overwrite_w > text_w) text_w = overwrite_w;
+    int right = action_x() + 20 + text_w + 8;
+    return right < scr_w() ? right : scr_w();
+}
 
 static void finish_partial(int s, int e) {
     int limit = g_disp->width() - 1;
@@ -80,7 +96,6 @@ static void finish_partial(int s, int e) {
     if (e > limit) e = limit;
     if (e < s) return;
     g_disp->partialUpdate(false, s, e);
-    g_disp->backupPlane();
 }
 
 static void partial_logical_x(int x, int width) {
@@ -116,30 +131,52 @@ static void render_bookmark_panel() {
     uint8_t* buf = scr_buf();
     const int w = scr_w(), h = scr_h();
     const int line_x = bookmark_line_x();
-    const int line_w = bookmark_bar_x() - line_x - 20;
+    const int line_end_x = bookmark_bar_x() - 20;
+    const int line_w = line_end_x - line_x;
+    const int line_y = item_y(TXT_SET_BOOKMARK) + g_line_h / 2;
     if (line_w > 0) {
-        g_disp->fillRect(line_x, item_y(TXT_SET_BOOKMARK) + g_line_h / 2,
-                         line_w, 4, BBEP_BLACK);
+        g_disp->fillRect(line_x, line_y, line_w, 4, BBEP_BLACK);
+
+        // Turn upward at the right endpoint and reach the top of the detail
+        // list's “返回” row, forming the requested bent connector.
+        const int detail_top = bookmark_y(0);
+        if (detail_top < line_y) {
+            g_disp->fillRect(line_end_x - 4, detail_top,
+                             4, line_y - detail_top + 4, BBEP_BLACK);
+        }
     }
 
     utf8font_drawSentance_buf("返回", bookmark_x(), bookmark_y(0),
                               action_left() - 20, g_line_h, buf, w, h);
     for (int i = 0; i < READER_BOOKMARK_COUNT; ++i) {
-        char label[64];
+        char label[32];
+        char page_text[16];
         int page = reader_txt_bookmark_page(i);
-        if (page >= 0)
-            snprintf(label, sizeof(label), "书签%d：%d页", i + 1, page + 1);
-        else
-            snprintf(label, sizeof(label), "书签%d：--页", i + 1);
+        snprintf(label, sizeof(label), "书签%d：", i + 1);
         utf8font_drawSentance_buf(label, bookmark_x(), bookmark_y(i + 1),
-                                  action_left() - 20, g_line_h, buf, w, h);
+                                  bookmark_value_right(), g_line_h, buf, w, h);
+
+        if (page >= 0) snprintf(page_text, sizeof(page_text), "%d", page + 1);
+        else strncpy(page_text, "--", sizeof(page_text));
+        page_text[sizeof(page_text) - 1] = 0;
+
+        // Reserve the width of five digits and align the actual value to its
+        // right edge. No trailing “页” is drawn in the compact bookmark list.
+        const int field_w = bookmark_field_w();
+        const int value_w = utf8font_measure_text(page_text);
+        const int value_x = bookmark_value_right() - value_w;
+        g_disp->fillRect(bookmark_value_right() - field_w, bookmark_y(i + 1),
+                         field_w, g_line_h, BBEP_WHITE);
+        utf8font_drawSentance_buf(page_text, value_x, bookmark_y(i + 1),
+                                  bookmark_value_right(), g_line_h,
+                                  buf, w, h);
     }
     draw_bookmark_bar(g_bookmark_select, BBEP_BLACK);
 }
 
 static void clear_bookmark_panel(bool include_action) {
     int left = bookmark_line_x();
-    int right = include_action ? scr_w() : action_left();
+    int right = include_action ? action_right() : action_left();
     int top = bookmark_top() - 10;
     int bottom = bookmark_y(READER_BOOKMARK_COUNT) +
                  (include_action ? 2 * g_line_h : g_line_h);
@@ -154,20 +191,23 @@ static void render_bookmark_action() {
     const int top = center_y - g_line_h;
 
     g_disp->fillRect(ax, top, 4, 3 * g_line_h, BBEP_BLACK);
-    utf8font_drawSentance_buf("读取", ax + 20, top, w - 5,
+    utf8font_drawSentance_buf("读取", ax + 20, top, action_right(),
                               g_line_h, buf, w, h);
-    // Use primitives for the arrow so this UI does not depend on an arrow
-    // glyph being present in the selected Chinese font.
-    const int arrow_tip = ax - 55;
-    const int arrow_tail = ax - 10;
+    // Connect the selected bookmark row directly into the action bar.
     const int arrow_y = center_y + g_line_h / 2;
-    g_disp->drawLine(arrow_tip, arrow_y, arrow_tail, arrow_y, BBEP_BLACK);
-    g_disp->drawLine(arrow_tip, arrow_y, arrow_tip + 18,
-                     arrow_y - 18, BBEP_BLACK);
-    g_disp->drawLine(arrow_tip, arrow_y, arrow_tip + 18,
-                     arrow_y + 18, BBEP_BLACK);
+    g_disp->fillRect(action_left(), arrow_y - 2,
+                     ax - action_left() + 4, 4, BBEP_BLACK);
     utf8font_drawSentance_buf("覆盖", ax + 20, center_y + g_line_h,
-                              w - 5, g_line_h, buf, w, h);
+                              action_right(), g_line_h, buf, w, h);
+}
+
+static void clear_bookmark_action_area() {
+    const int center_y = bookmark_y(g_bookmark_select);
+    const int top = center_y - g_line_h - 4;
+    const int bottom = center_y + 2 * g_line_h + 4;
+    g_disp->fillRect(action_left(), top,
+                     action_right() - action_left(), bottom - top,
+                     BBEP_WHITE);
 }
 
 static void open_bookmark_panel() {
@@ -184,7 +224,15 @@ static void open_bookmark_panel() {
 static void close_bookmark_panel() {
     t2_btn_capture_begin();
     clear_bookmark_panel(true);
-    partial_logical_x(bookmark_line_x(), scr_w() - bookmark_line_x());
+    // The panel overlaps the right half of the lower main-menu labels. Restore
+    // those labels before exposing the cleared region on the display.
+    uint8_t* buf = scr_buf();
+    for (int i = 0; i < TXT_SET_COUNT; ++i) {
+        utf8font_drawSentance_buf(kItems[i], g_x, item_y(i), g_max_w,
+                                  g_line_h, buf, scr_w(), scr_h());
+    }
+    partial_logical_x(bookmark_line_x(),
+                      action_right() - bookmark_line_x());
     t2_btn_capture_end();
     g_view = TXT_SET_VIEW_MAIN;
     g_action_slot = -1;
@@ -204,15 +252,16 @@ static void open_bookmark_action() {
     g_action_slot = g_bookmark_select - 1;
     t2_btn_capture_begin();
     render_bookmark_action();
-    partial_logical_x(action_left(), scr_w() - action_left());
+    partial_logical_x(action_left(), action_right() - action_left());
     t2_btn_capture_end();
 }
 
-static void close_bookmark_action() {
+static void close_bookmark_action(bool bookmark_changed) {
     t2_btn_capture_begin();
-    clear_bookmark_panel(true);
-    render_bookmark_panel();
-    partial_logical_x(bookmark_line_x(), scr_w() - bookmark_line_x());
+    clear_bookmark_action_area();
+    if (bookmark_changed) render_bookmark_panel();
+    const int left = bookmark_changed ? bookmark_value_left() : action_left();
+    partial_logical_x(left, action_right() - left);
     t2_btn_capture_end();
     g_view = TXT_SET_VIEW_BOOKMARKS;
     g_action_slot = -1;
@@ -249,7 +298,15 @@ static void render_footer(uint8_t* buf, int w, int h) {
     utf8font_drawSentance_buf(ts, w - tw - 5, foot_y, w - 5,
                               g_line_h, buf, w, h);
 
-    g_disp->fillRect(0,scr_h()/2-3,bar_x()-10, 6, BBEP_BLACK);
+    // Align to the actual default “返回” selector center. Leave one complete
+    // line-thickness gap at the panel edge; touching x=0 appears to produce a
+    // long edge artifact on this panel during later partial updates.
+    const int decor_y = bar_y(TXT_SET_RETURN) + bar_h() / 2 - 3;
+    const int decor_thickness = 6;
+    const int decor_left = decor_thickness;
+    const int decor_right = bar_x() - 12;
+    g_disp->fillRect(decor_left, decor_y, decor_right - decor_left,
+                     decor_thickness, BBEP_BLACK);
 }
 
 static void render_list() {
@@ -263,6 +320,11 @@ static void render_list() {
     for (int i = 0; i < TXT_SET_COUNT; i++) {
         utf8font_drawSentance_buf(kItems[i], g_x, item_y(i), g_max_w, g_line_h, buf, w, h);
     }
+
+    // Keep this hint on the same top row as “阅读设置”. ASCII O is present
+    // in every configured font and resembles the round SHIFT key cap.
+    utf8font_drawSentance_buf("O返回阅读", w / 2 + 60, g_y, w - 5,
+                              g_line_h, buf, w, h);
 
     // 底部状态栏（书本布局：电压 / 页码 / 时间）
     render_footer(buf, w, h);
@@ -289,11 +351,12 @@ static void refresh_partial() {
     if (!g_disp) return;
     t2_btn_capture_begin();
     g_disp->setMode(BB_MODE_1BPP);
-    // 擦除旧黑方块，画新黑方块（方块在文字左侧，不覆盖文字）
+    // Match the proven main-directory selector path exactly: redraw only the
+    // old/new boxes and refresh the narrow native-row range occupied by their
+    // shared logical x coordinate.
     draw_bar(g_select_prev, BBEP_WHITE);
     draw_bar(g_select, BBEP_BLACK);
 
-    // 局部刷新范围与目录一致：只刷方块所在行，处理旋转
     int s, e, rot = g_disp->getRotation();
     if (rot == 0) {
         int y0 = bar_y(g_select_prev);
@@ -301,10 +364,14 @@ static void refresh_partial() {
         s = (y0 < y1 ? y0 : y1);
         e = (y0 < y1 ? y1 : y0) + g_line_h - 1;
     } else {
-        int lw = g_disp->width();
+        const int lw = g_disp->width();
+        // Rotation 90 maps logical x to native row (lw - 1 - x). Keep one
+        // guard pixel on both logical sides of the selector rectangle.
         s = lw - bar_x() - bar_w() - 1;
         e = lw - bar_x();
     }
+    Serial.printf("txt_set partial: box_x=%d..%d native=%d..%d\n",
+                  bar_x(), bar_x() + bar_w() - 1, s, e);
     finish_partial(s, e);
     t2_btn_capture_end();
     g_select_prev = g_select;
@@ -362,7 +429,7 @@ TxtSetAction reader_txt_set_move_selection(int delta) {
         } else if (g_action_slot >= 0 &&
                    reader_txt_bookmark_set_current(g_action_slot)) {
             // A burst of DOWN presses still performs only one overwrite.
-            close_bookmark_action();
+            close_bookmark_action(true);
         }
         return TXT_SET_NONE;
     }
@@ -392,7 +459,7 @@ TxtSetAction reader_txt_set_select_next() {
 
 TxtSetAction reader_txt_set_enter() {
     if (g_view == TXT_SET_VIEW_BOOKMARK_ACTION) {
-        close_bookmark_action();
+        close_bookmark_action(false);
         return TXT_SET_NONE;
     }
     if (g_view == TXT_SET_VIEW_BOOKMARKS) {

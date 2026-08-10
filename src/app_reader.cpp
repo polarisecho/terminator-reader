@@ -113,11 +113,13 @@ static void handle_txt_set_action(TxtSetAction act) {
             reader_txt_set_close();
             app_set_mode(APP_MODE_READER);
             reader_txt_show_current();
+            g_btn_prev = t2_btnReadAll() & 0x0F;
             break;
         case TXT_SET_EXIT:
             reader_txt_set_close();
             app_set_mode(APP_MODE_MENU);
             menu_reader_refresh();
+            g_btn_prev = t2_btnReadAll() & 0x0F;
             break;
         default:
             break;
@@ -131,17 +133,24 @@ void app_handle_btn(uint8_t btn_state) {
     g_btn_prev = cur;
     if (cur == 0x0F) return;
 
-    // ── BACK 键：纯 Shift 切换 / 图片/阅读模式退出 ──
+    // ── 圆形 SHIFT/BACK 键 ──
     if (btn_pressed(BTN_BACK, cur, prev)) {
-        if (g_mode == APP_MODE_IMAGE || g_mode == APP_MODE_READER) {
-            if (g_mode == APP_MODE_READER) reader_txt_save_page();
-            if (g_mode == APP_MODE_IMAGE) clear_current_image();
+        if (g_mode == APP_MODE_IMAGE) {
+            clear_current_image();
             app_set_mode(APP_MODE_MENU);
             menu_reader_refresh();
             return;
         }
+        if (g_mode == APP_MODE_READER) {
+            app_set_mode(APP_MODE_BOOK_SET);
+            reader_txt_set_open();
+            // Preserve the held/released state after the slow full refresh so
+            // one SHIFT press cannot immediately trigger “return reading”.
+            g_btn_prev = t2_btnReadAll() & 0x0F;
+            return;
+        }
         if (g_mode == APP_MODE_BOOK_SET) {
-            // 从设置菜单返回阅读器
+            // 设置里的圆形键始终返回阅读，不切换 SHIFT 状态。
             handle_txt_set_action(TXT_SET_RETURN);
             return;
         }
@@ -202,9 +211,7 @@ void app_handle_btn(uint8_t btn_state) {
                 menu_reader_refresh();
                 break;
             case APP_MODE_READER:
-                // OK 呼出阅读设置菜单（不再直接退出）
-                app_set_mode(APP_MODE_BOOK_SET);
-                reader_txt_set_open();
+                // 阅读模式中键暂时留空；圆形 SHIFT 键进入阅读设置。
                 break;
 
             case APP_MODE_BOOK_SET: {
