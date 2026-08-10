@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include <stdbool.h>
+#include "reader_document.h"
 
 class FASTEPD;
 
@@ -13,7 +14,6 @@ class FASTEPD;
 #define READER_PARA_SPACING   60   // 段落间距（遇空行时额外增加的像素）
 #define READER_INDENT         100   // 段落首行缩进（像素）
 // 定义此项则每次打开 txt 都重建索引（调试用，正式发布注释掉）
-#define READER_BOOKMARK_COUNT 5
 // #define READER_FORCE_REBUILD
 // ── 文本阅读器（UTF-8 TXT） ──
 

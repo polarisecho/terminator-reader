@@ -1,7 +1,7 @@
 #include "app_reader.h"
 #include "app_reader_menu.h"
-#include "app_reader_txt.h"
 #include "app_reader_txt_set.h"
+#include "reader_document.h"
 #include "sysmode.h"
 #include "img.h"
 #include "btn.h"
@@ -112,11 +112,12 @@ static void handle_txt_set_action(TxtSetAction act) {
         case TXT_SET_BOOKMARK_READ:
             reader_txt_set_close();
             app_set_mode(APP_MODE_READER);
-            reader_txt_show_current();
+            reader_document_show_current();
             g_btn_prev = t2_btnReadAll() & 0x0F;
             break;
         case TXT_SET_EXIT:
             reader_txt_set_close();
+            reader_document_close();
             app_set_mode(APP_MODE_MENU);
             menu_reader_refresh();
             g_btn_prev = t2_btnReadAll() & 0x0F;
@@ -169,7 +170,7 @@ void app_handle_btn(uint8_t btn_state) {
                 rotate_current_image(90);
                 break;
             case APP_MODE_READER:
-                reader_txt_prev_page();
+                reader_document_prev_page();
                 break;
             case APP_MODE_MENU:
                 if (g_shift) menu_reader_page_up();
@@ -189,7 +190,7 @@ void app_handle_btn(uint8_t btn_state) {
                 rotate_current_image(-90);
                 break;
             case APP_MODE_READER:
-                reader_txt_next_page();
+                reader_document_next_page();
                 break;
             case APP_MODE_MENU:
                 if (g_shift) menu_reader_page_down();
@@ -261,37 +262,49 @@ void app_handle_btn(uint8_t btn_state) {
                                 menu_reader_refresh();
                             }
                         }
-                        else if (strcasecmp(ext, ".txt") == 0)
+                        else
                         {
+                            const ReaderDocumentType doc_type =
+                                reader_document_detect_type(path);
+                            if (doc_type == READER_DOCUMENT_NONE) {
+                                Serial.printf("FILE: unsupported ext=%s path=%s\n", ext, path);
+                                break;
+                            }
+                            if (!reader_document_can_open(doc_type)) {
+                                Serial.printf("DOC: backend unavailable type=%d path=%s\n",
+                                              (int)doc_type, path);
+                                break;
+                            }
                             char full[544];
                             snprintf(full, sizeof(full), "/sdcard%s", path);
-                            Serial.printf("TXT: opening %s\n", full);
+                            Serial.printf("DOC: opening type=%d %s\n", (int)doc_type, full);
                             app_set_mode(APP_MODE_READER);
                             g_disp->setMode(BB_MODE_4BPP);
-                            reader_txt_init(*g_disp,
-                                            READER_MARGIN_LEFT,
-                                            READER_MARGIN_TOP,
-                                            g_disp->width() - READER_MARGIN_LEFT - READER_MARGIN_RIGHT,
-                                            100);
+                            const ReaderViewport viewport = {
+                                READER_DEFAULT_MARGIN_LEFT,
+                                READER_DEFAULT_MARGIN_TOP,
+                                g_disp->width() - READER_DEFAULT_MARGIN_LEFT -
+                                    READER_DEFAULT_MARGIN_RIGHT,
+                                READER_DEFAULT_LINE_HEIGHT,
+                            };
                             t2_btn_capture_begin();
                             g_disp->clearWhite(false);
-                            if (reader_txt_open(full)) {
-                                reader_txt_render();
+                            if (reader_document_open(*g_disp, full, doc_type, viewport)) {
+                                reader_document_render();
                                 g_disp->fullUpdate(false, false);
                                 g_disp->backupPlane();
                                 t2_btn_capture_end();
                                 if (!t2_btn_capture_pending()) {
-                                    reader_txt_pre_render();  // 后台预渲染第1页
+                                    reader_document_pre_render();
                                 }
                             } else {
                                 t2_btn_capture_end();
-                                Serial.printf("TXT: 打开失败 %s\n", full);
+                                Serial.printf("DOC: open failed type=%d %s\n",
+                                              (int)doc_type, full);
+                                reader_document_close();
                                 app_set_mode(APP_MODE_MENU);
                                 menu_reader_refresh();
                             }
-                        }
-                        else {
-                            Serial.printf("FILE: unsupported ext=%s path=%s\n", ext, path);
                         }
                     }
                 }
@@ -323,7 +336,7 @@ void app_process_captured_buttons() {
             if (g_shift) menu_reader_goto_page(menu_reader_current_page() + delta);
             else menu_reader_move_selection(delta);
         } else if (g_mode == APP_MODE_READER) {
-            reader_txt_move_pages(delta);
+            reader_document_move_pages(delta);
         } else if (g_mode == APP_MODE_BOOK_SET) {
             handle_txt_set_action(reader_txt_set_move_selection(delta));
         }

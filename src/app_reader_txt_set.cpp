@@ -1,5 +1,5 @@
 #include "app_reader_txt_set.h"
-#include "app_reader_txt.h"
+#include "reader_document.h"
 #include "utf8font.h"
 #include "FastEPD.h"
 #include "sysmode.h"
@@ -151,7 +151,7 @@ static void render_bookmark_panel() {
     for (int i = 0; i < READER_BOOKMARK_COUNT; ++i) {
         char label[32];
         char page_text[16];
-        int page = reader_txt_bookmark_page(i);
+        int page = reader_document_bookmark_page(i);
         snprintf(label, sizeof(label), "书签%d：", i + 1);
         utf8font_drawSentance_buf(label, bookmark_x(), bookmark_y(i + 1),
                                   bookmark_value_right(), g_line_h, buf, w, h);
@@ -277,7 +277,7 @@ static void render_footer(uint8_t* buf, int w, int h) {
     // 底部居中页码
     char pn[32];
     snprintf(pn, sizeof(pn), "%d / %d",
-             reader_txt_current_page() + 1, reader_txt_total_pages());
+             reader_document_current_page() + 1, reader_document_total_pages());
     int pn_w = (int)(strlen(pn) * g_line_h * 0.6f);
     int pn_x = (w - pn_w) / 2;
     if (pn_x < 0) pn_x = 0;
@@ -290,7 +290,7 @@ static void render_footer(uint8_t* buf, int w, int h) {
     utf8font_drawSentance_buf(vs, 5, foot_y, 500, g_line_h, buf, w, h);
 
     // 右下角阅读时间
-    uint32_t sec = reader_txt_reading_time_sec();
+    uint32_t sec = reader_document_reading_time_sec();
     char ts[16];
     snprintf(ts, sizeof(ts), "%uh%um", (unsigned)(sec / 3600),
              (unsigned)((sec % 3600) / 60));
@@ -403,7 +403,7 @@ void reader_txt_set_open() {
     g_select_prev = TXT_SET_RETURN;
     reset_view_state();
     // 进入设置界面时保存一次阅读页码索引
-    reader_txt_save_page();
+    reader_document_save_progress();
     refresh_full();
 }
 
@@ -422,12 +422,12 @@ TxtSetAction reader_txt_set_move_selection(int delta) {
 
     if (g_view == TXT_SET_VIEW_BOOKMARK_ACTION) {
         if (delta < 0) {
-            if (g_action_slot >= 0 && reader_txt_bookmark_jump(g_action_slot)) {
+            if (g_action_slot >= 0 && reader_document_bookmark_jump(g_action_slot)) {
                 reset_view_state();
                 return TXT_SET_BOOKMARK_READ;
             }
         } else if (g_action_slot >= 0 &&
-                   reader_txt_bookmark_set_current(g_action_slot)) {
+                   reader_document_bookmark_set_current(g_action_slot)) {
             // A burst of DOWN presses still performs only one overwrite.
             close_bookmark_action(true);
         }
