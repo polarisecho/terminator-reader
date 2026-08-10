@@ -1,5 +1,6 @@
 #include "reader_document.h"
 
+#include "app_reader_epub.h"
 #include "app_reader_txt.h"
 #include "FastEPD.h"
 
@@ -45,6 +46,25 @@ const ReaderBackend kTxtBackend = {
     reader_txt_bookmark_jump,
 };
 
+const ReaderBackend kEpubBackend = {
+    reader_epub_init,
+    reader_epub_open,
+    reader_epub_close,
+    reader_epub_next_page,
+    reader_epub_prev_page,
+    reader_epub_move_pages,
+    reader_epub_render,
+    reader_epub_show_current,
+    reader_epub_pre_render,
+    reader_epub_save_progress,
+    reader_epub_current_page,
+    reader_epub_total_pages,
+    reader_epub_reading_time_sec,
+    reader_epub_bookmark_page,
+    reader_epub_bookmark_set_current,
+    reader_epub_bookmark_jump,
+};
+
 const ReaderBackend* g_backend = nullptr;
 ReaderDocumentType g_type = READER_DOCUMENT_NONE;
 
@@ -52,9 +72,8 @@ const ReaderBackend* backend_for(ReaderDocumentType type) {
     switch (type) {
         case READER_DOCUMENT_TXT:
             return &kTxtBackend;
-        // EPUB intentionally has no backend yet. Adding it only requires a new
-        // table here; the application and settings UI already use this facade.
         case READER_DOCUMENT_EPUB:
+            return &kEpubBackend;
         case READER_DOCUMENT_NONE:
         default:
             return nullptr;

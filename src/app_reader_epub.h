@@ -1,0 +1,26 @@
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+class FASTEPD;
+
+void reader_epub_init(FASTEPD& disp, int x, int y, int max_w, int line_h);
+bool reader_epub_open(const char* epub_path);
+void reader_epub_close();
+
+void reader_epub_next_page();
+void reader_epub_prev_page();
+void reader_epub_move_pages(int delta);
+void reader_epub_render();
+void reader_epub_show_current();
+void reader_epub_pre_render();
+void reader_epub_save_progress();
+
+int reader_epub_current_page();
+int reader_epub_total_pages();
+uint32_t reader_epub_reading_time_sec();
+
+int reader_epub_bookmark_page(int slot);
+bool reader_epub_bookmark_set_current(int slot);
+bool reader_epub_bookmark_jump(int slot);
