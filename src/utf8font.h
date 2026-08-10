@@ -65,6 +65,12 @@ uint8_t utf8font_draw_glyph_buf(uint16_t cp, int x, int y,
 void utf8font_drawSentance_buf(const char* str, int x, int y, int max_width, int line_height,
                                uint8_t* buf, int buf_w, int buf_h);
 
+// Draw one physical line only. Characters that do not fit before right_x are
+// not painted; this function never advances y or wraps remaining text.
+void utf8font_drawSingleLine_buf(const char* str, int x, int y, int right_x,
+                                 int line_height, uint8_t* buf,
+                                 int buf_w, int buf_h);
+
 // Render a single glyph to a pixel callback. Returns advance width or 0 on failure.
 uint8_t utf8font_draw_glyph(uint16_t cp, int x, int y, void (*set_pixel)(int px, int py, uint8_t color));
 

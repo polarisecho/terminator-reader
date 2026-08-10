@@ -16,6 +16,8 @@
 // ── 图片渲染旋转接口（见 img.h�?──
 static int g_img_rotation = 0;
 static bool g_force_linear_gray = false;
+// Small images use the same aspect-fit policy as large images by default.
+static bool g_force_fullscreen = true;
 
 void img_set_rotation(int rot) {
     rot = ((rot % 360) + 360) % 360;
@@ -24,6 +26,9 @@ void img_set_rotation(int rot) {
 int img_get_rotation() { return g_img_rotation; }
 void img_set_force_linear_gray(bool enabled) {
     g_force_linear_gray = enabled;
+}
+void img_set_force_fullscreen(bool enabled) {
+    g_force_fullscreen = enabled;
 }
 
 namespace {
@@ -167,7 +172,7 @@ static bool compute_geometry(int iw, int ih, int scr_w, int scr_h,
     g.rh = ih;
   }
 
-  if (g.rw <= scr_w && g.rh <= scr_h) {
+  if (!g_force_fullscreen && g.rw <= scr_w && g.rh <= scr_h) {
     g.dst_w = g.rw;
     g.dst_h = g.rh;
   } else if ((int64_t)scr_w * g.rh <= (int64_t)scr_h * g.rw) {
@@ -176,6 +181,13 @@ static bool compute_geometry(int iw, int ih, int scr_w, int scr_h,
   } else {
     g.dst_h = scr_h;
     g.dst_w = (int)((int64_t)g.rw * scr_h / g.rh);
+  }
+  // The streaming decoders currently map one destination sample per source
+  // sample. Keep tiny images renderable until a dedicated upscale path is
+  // available; normal EPUB covers and plates are larger than the panel.
+  if (g.dst_w > g.rw || g.dst_h > g.rh) {
+    g.dst_w = g.rw;
+    g.dst_h = g.rh;
   }
   if (g.dst_w < 1) g.dst_w = 1;
   if (g.dst_h < 1) g.dst_h = 1;
@@ -808,13 +820,21 @@ static const uint32_t TMP_MAGIC = 0x32433449U; // "I4C2" little-endian
 static const uint16_t TMP_VERSION = IMG_GRAY_NONLINEAR ? 8 : 5;
 static const uint32_t TMP_FLAG_NATIVE_RECT = 1U;
 static const uint32_t TMP_FLAG_LINEAR_GRAY = 2U;
-static const uint32_t TMP_FLAG_KNOWN = TMP_FLAG_NATIVE_RECT | TMP_FLAG_LINEAR_GRAY;
+static const uint32_t TMP_FLAG_FULLSCREEN = 4U;
+static const uint32_t TMP_FLAG_KNOWN = TMP_FLAG_NATIVE_RECT | TMP_FLAG_LINEAR_GRAY |
+                                       TMP_FLAG_FULLSCREEN;
 static const uint32_t TMP_DATA_OFFSET = 512U;
 static_assert(sizeof(TmpHdr) <= TMP_DATA_OFFSET, "cache header exceeds aligned block");
 
 static inline uint8_t packed4_get(const uint8_t* row, int x) {
     uint8_t v = row[x >> 1];
     return (x & 1) ? (v & 0x0F) : (v >> 4);
+}
+
+static inline void packed4_set(uint8_t* row, int x, uint8_t value) {
+    uint8_t& cell = row[x >> 1];
+    if (x & 1) cell = (uint8_t)((cell & 0xF0) | (value & 0x0F));
+    else cell = (uint8_t)((cell & 0x0F) | ((value & 0x0F) << 4));
 }
 
 static uint8_t* alloc_cache_io_buffer(size_t minimum, size_t* actual_size) {
@@ -859,6 +879,64 @@ static void pack_native_row(uint8_t* out, const uint8_t* src,
         uint8_t b = (x + 1 < rect_w) ? packed4_get(src, rect_x + x + 1) : 0;
         out[x >> 1] = (uint8_t)((a << 4) | b);
     }
+}
+
+static bool upscale_native_rect(uint8_t* canvas, int canvas_w, int canvas_h,
+                                NativeRect* rect) {
+    if (!g_force_fullscreen || !canvas || !rect || !rect->valid ||
+        rect->w <= 0 || rect->h <= 0) return true;
+
+    int target_w, target_h;
+    if ((int64_t)canvas_w * rect->h <= (int64_t)canvas_h * rect->w) {
+        target_w = canvas_w;
+        target_h = (int)((int64_t)rect->h * canvas_w / rect->w);
+    } else {
+        target_h = canvas_h;
+        target_w = (int)((int64_t)rect->w * canvas_h / rect->h);
+    }
+    if (target_w <= rect->w && target_h <= rect->h) return true;
+
+    const int source_pitch = (rect->w + 1) / 2;
+    const size_t source_size = (size_t)source_pitch * rect->h;
+    uint8_t* source = (uint8_t*)image_ps_malloc(source_size,
+                                                 "fullscreen source");
+    uint16_t* xmap = (uint16_t*)image_ps_malloc(
+        (size_t)target_w * sizeof(uint16_t), "fullscreen x map");
+    if (!source || !xmap) {
+        free(source);
+        free(xmap);
+        Serial.println("img: fullscreen upscale alloc failed; keeping native size");
+        return false;
+    }
+
+    const int canvas_pitch = (canvas_w + 1) / 2;
+    for (int y = 0; y < rect->h; ++y)
+        pack_native_row(source + (size_t)y * source_pitch,
+                        canvas + (size_t)(rect->y + y) * canvas_pitch,
+                        rect->x, rect->w);
+    for (int x = 0; x < target_w; ++x)
+        xmap[x] = (uint16_t)((int64_t)x * rect->w / target_w);
+
+    memset(canvas, 0xFF, (size_t)canvas_pitch * canvas_h);
+    const int target_x = (canvas_w - target_w) / 2;
+    const int target_y = (canvas_h - target_h) / 2;
+    for (int y = 0; y < target_h; ++y) {
+        const int sy = (int)((int64_t)y * rect->h / target_h);
+        const uint8_t* source_row = source + (size_t)sy * source_pitch;
+        uint8_t* target_row = canvas + (size_t)(target_y + y) * canvas_pitch;
+        for (int x = 0; x < target_w; ++x)
+            packed4_set(target_row, target_x + x,
+                        packed4_get(source_row, xmap[x]));
+    }
+    free(source);
+    free(xmap);
+    Serial.printf("img: fullscreen upscale %dx%d -> %dx%d\n",
+                  rect->w, rect->h, target_w, target_h);
+    rect->x = target_x;
+    rect->y = target_y;
+    rect->w = target_w;
+    rect->h = target_h;
+    return true;
 }
 
 static void unpack_native_row(uint8_t* dst, const uint8_t* row,
@@ -1076,7 +1154,8 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
     int native_h = (rotation == 90 || rotation == 270) ? scr_w : scr_h;
     const bool linear_gray = img_path_uses_linear_gray(img_path);
     const uint32_t expected_flags = TMP_FLAG_NATIVE_RECT |
-        (linear_gray ? TMP_FLAG_LINEAR_GRAY : 0U);
+        (linear_gray ? TMP_FLAG_LINEAR_GRAY : 0U) |
+        (g_force_fullscreen ? TMP_FLAG_FULLSCREEN : 0U);
     // ── 1. 读缓�?──
     uint32_t t0 = millis();
     FILE* fc = fopen(cpath, "rb");
@@ -1123,6 +1202,7 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
     // ── 2. 渲染 ──
     uint32_t t1 = millis();
     if (!render_fn(disp, img_path)) return false;
+    upscale_native_rect(scr, native_w, native_h, &g_last_render_rect);
     uint32_t t_render = millis() - t1;
 
     // ── 3. 写缓�?──

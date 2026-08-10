@@ -20,6 +20,11 @@ class FASTEPD;
 void reader_txt_init(FASTEPD& disp, int x, int y, int max_w, int line_h);
 void reader_txt_set_page_number_offset(int offset);
 
+typedef bool (*ReaderTxtExternalPageFn)(int page);
+typedef bool (*ReaderTxtExternalRenderFn)(int page);
+void reader_txt_set_external_page_callbacks(ReaderTxtExternalPageFn is_external,
+                                            ReaderTxtExternalRenderFn render);
+
 // 打开文本文件（首次自动建索引 /sdcard/t2/index/<路径>.idx）
 bool reader_txt_open(const char* txt_path);
 void reader_txt_close();

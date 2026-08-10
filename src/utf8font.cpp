@@ -580,15 +580,20 @@ void utf8font_drawSentance_1bpp(const char* str, int x, int y, int max_width, in
             continue;
         }
         uint16_t cp = decode_utf8_to_codepoint(p, len);
-        int adv = utf8font_draw_glyph_1bpp(cp, cur_x, cur_y, buf, buf_w, buf_h);
-        if (adv > 0) {
-            if (cur_x + adv > max_width && cur_x > x) {
-                cur_x = x;
-                cur_y += line_height;
-                adv = utf8font_draw_glyph_1bpp(cp, cur_x, cur_y, buf, buf_w, buf_h);
-            }
-            cur_x += adv;
+        int expected = get_glyph_adv_width(cp);
+        if (cp == 0x20) expected = line_height / 2;
+        else if (cp == 0x09) {
+            const int tab_width = max(1, line_height * 2);
+            expected = tab_width - (cur_x % tab_width);
         }
+        // Choose the line before painting. Previously an overflowing glyph
+        // was drawn at the old position and then drawn again on the next line.
+        if (expected > 0 && cur_x + expected > max_width && cur_x > x) {
+            cur_x = x;
+            cur_y += line_height;
+        }
+        int adv = utf8font_draw_glyph_1bpp(cp, cur_x, cur_y, buf, buf_w, buf_h);
+        if (adv > 0) cur_x += adv;
         p += len;
     }
 }
@@ -626,6 +631,30 @@ void utf8font_drawSentance_buf(const char* str, int x, int y, int max_width, int
     }
 }
 
+void utf8font_drawSingleLine_buf(const char* str, int x, int y, int right_x,
+                                 int line_height, uint8_t* buf,
+                                 int buf_w, int buf_h) {
+    if (!str || !buf || right_x <= x) return;
+    const char* p = str;
+    int cur_x = x;
+    while (*p && *p != '\n') {
+        const uint8_t len = utf8_char_length((uint8_t)*p);
+        if (len == 0) { ++p; continue; }
+        const uint16_t cp = decode_utf8_to_codepoint(p, len);
+        int advance = get_glyph_adv_width(cp);
+        if (cp == 0x20) advance = line_height / 2;
+        else if (cp == 0x09) {
+            const int tab_width = max(1, line_height * 2);
+            advance = tab_width - (cur_x % tab_width);
+        }
+        if (advance > 0 && cur_x + advance > right_x) break;
+        const int drawn = utf8font_draw_glyph_buf(cp, cur_x, y,
+                                                  buf, buf_w, buf_h);
+        if (drawn > 0) cur_x += drawn;
+        p += len;
+    }
+}
+
 void utf8font_drawSentance_4bpp(const char* str, int x, int y, int max_width, int line_height,
                                 uint8_t* buf, int buf_w, int buf_h) {
     const char* p = str;
@@ -644,17 +673,18 @@ void utf8font_drawSentance_4bpp(const char* str, int x, int y, int max_width, in
             continue;
         }
         uint16_t cp = decode_utf8_to_codepoint(p, len);
-        int adv = utf8font_draw_glyph_4bpp(cp, cur_x, cur_y, buf, buf_w, buf_h);
-        if (adv > 0) {
-            // 自动换行
-            if (cur_x + adv > max_width && cur_x > x) {
-                cur_x = x;
-                cur_y += line_height;
-                // 重绘当前字符在新位置
-                adv = utf8font_draw_glyph_4bpp(cp, cur_x, cur_y, buf, buf_w, buf_h);
-            }
-            cur_x += adv;
+        int expected = get_glyph_adv_width(cp);
+        if (cp == 0x20) expected = line_height / 2;
+        else if (cp == 0x09) {
+            const int tab_width = max(1, line_height * 2);
+            expected = tab_width - (cur_x % tab_width);
         }
+        if (expected > 0 && cur_x + expected > max_width && cur_x > x) {
+            cur_x = x;
+            cur_y += line_height;
+        }
+        int adv = utf8font_draw_glyph_4bpp(cp, cur_x, cur_y, buf, buf_w, buf_h);
+        if (adv > 0) cur_x += adv;
         p += len;
     }
 }

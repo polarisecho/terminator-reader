@@ -80,7 +80,18 @@ static void render_list() {
 
     char title[512];
     snprintf(title, sizeof(title), "%s  (%d项)", sd_dir_path(), n);
-    utf8font_drawSentance_buf(title, text_x, g_y, g_max_w, g_line_h, buf, w, h);
+    // Rebuild the header with a measured trailing count. The path receives
+    // exactly the remaining pixels, regardless of the count's digit length.
+    char count_text[32], clipped_path[448];
+    snprintf(count_text, sizeof(count_text), "%d项", n);
+    const int header_right = min(g_max_w, w - 5);
+    const int count_width = utf8font_measure_text(count_text);
+    fit_text_ellipsis(sd_dir_path(), clipped_path, sizeof(clipped_path),
+                      header_right - text_x - count_width -
+                          max(1, g_line_h / 3));
+    snprintf(title, sizeof(title), "%s  %s", clipped_path, count_text);
+    utf8font_drawSingleLine_buf(title, text_x, g_y, header_right,
+                                g_line_h, buf, w, h);
     t2_btn_capture_poll();
 
     int cur_y = g_y + g_line_h;
@@ -107,16 +118,16 @@ static void render_list() {
                 fit_text_ellipsis(e->name, clipped, sizeof(clipped),
                                   list_right - text_x - brackets_w);
                 snprintf(line, sizeof(line), "[%s]", clipped);
-                utf8font_drawSentance_buf(line, text_x, cur_y, list_right,
-                                          g_line_h, buf, w, h);
+                utf8font_drawSingleLine_buf(line, text_x, cur_y, list_right,
+                                            g_line_h, buf, w, h);
             } else {
                 const int size_w = utf8font_measure_text(sz);
                 const int size_x = list_right - size_w;
-                const int name_right = size_x - g_line_h;
+                const int name_right = size_x - max(1, g_line_h / 3);
                 fit_text_ellipsis(e->name, clipped, sizeof(clipped),
                                   name_right - text_x);
-                utf8font_drawSentance_buf(clipped, text_x, cur_y, name_right,
-                                          g_line_h, buf, w, h);
+                utf8font_drawSingleLine_buf(clipped, text_x, cur_y, name_right,
+                                            g_line_h, buf, w, h);
                 utf8font_drawSentance_buf(sz, size_x, cur_y, list_right,
                                           g_line_h, buf, w, h);
             }

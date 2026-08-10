@@ -4,9 +4,11 @@
 #include "epub_zip.h"
 #include "img.h"
 #include "FastEPD.h"
+#include "utf8font.h"
 
 #include <Arduino.h>
 #include <ctype.h>
+#include <errno.h>
 #include <esp_heap_caps.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,8 +18,10 @@
 namespace {
 
 constexpr uint32_t EPUB_CACHE_MAGIC = 0x31435045U; // "EPC1"
-constexpr uint16_t EPUB_CACHE_VERSION = 9;
+constexpr uint16_t EPUB_CACHE_VERSION = 13;
 constexpr uint32_t EPUB_CHAPTER_MAGIC = 0x31504843U; // "CHP1"
+constexpr uint32_t EPUB_TOC_MAGIC = 0x31434f54U; // "TOC1"
+constexpr uint32_t EPUB_IMAGE_MAGIC = 0x31474d49U; // "IMG1"
 constexpr size_t EPUB_CONTAINER_LIMIT = 128U * 1024U;
 constexpr size_t EPUB_OPF_LIMIT = 2U * 1024U * 1024U;
 constexpr size_t EPUB_XHTML_LIMIT = 4U * 1024U * 1024U;
@@ -48,6 +52,33 @@ struct ChapterFileHeader {
     uint16_t version;
     uint16_t reserved;
     uint32_t count;
+};
+
+struct TocFileHeader {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t reserved;
+    uint32_t count;
+};
+
+struct TocEntry {
+    uint32_t text_offset;
+    uint16_t depth;
+    uint16_t reserved;
+    char title[192];
+};
+
+struct ImagePageEntry {
+    uint32_t text_offset;
+    char path[384];
+};
+
+struct TocBuildEntry {
+    TocEntry entry;
+    char* resource;
+    char* fragment;
+    uint32_t local_offset;
+    bool map_to_next_content;
 };
 
 struct TextWriter {
@@ -85,19 +116,31 @@ CrossNoteDef* g_cross_notes = nullptr;
 int g_cross_note_count = 0;
 int g_cross_note_capacity = 0;
 char g_current_xhtml_path[512] = {};
+TocBuildEntry* g_build_toc = nullptr;
+int g_build_toc_count = 0;
+int g_build_toc_capacity = 0;
 
 const NoteDef* find_cross_note(const char* href);
 const NoteDef* find_cross_note_id(const char* resource_path, const char* id);
 bool tag_is_note_target(const char* tag, const char* tag_end);
 const char* note_text_after_backlink(const char* begin, const char* end);
+bool value_has_token_ci(const char* value, const char* token);
 
 char g_cache_text_path[512] = {};
 char g_chapter_path[512] = {};
+char g_toc_path[512] = {};
+char g_image_path[512] = {};
 char g_cover_path[512] = {};
 char g_position_path[512] = {};
 uint32_t* g_chapter_offsets = nullptr;
 int* g_chapter_pages = nullptr;
 int g_chapter_count = 0;
+TocEntry* g_toc_entries = nullptr;
+int* g_toc_pages = nullptr;
+int g_toc_count = 0;
+ImagePageEntry* g_image_entries = nullptr;
+int* g_image_pages = nullptr;
+int g_image_count = 0;
 bool g_on_cover = false;
 FASTEPD* g_epub_disp = nullptr;
 
@@ -309,6 +352,247 @@ const ManifestItem* find_manifest_item(const ManifestItem* items, int count,
     return nullptr;
 }
 
+void clear_build_toc() {
+    for (int i = 0; i < g_build_toc_count; ++i) {
+        free(g_build_toc[i].resource);
+        free(g_build_toc[i].fragment);
+    }
+    free(g_build_toc);
+    g_build_toc = nullptr;
+    g_build_toc_count = 0;
+    g_build_toc_capacity = 0;
+}
+
+size_t append_utf8(char* out, size_t used, size_t capacity, uint32_t cp) {
+    if (cp <= 0x7f) {
+        if (used + 1 < capacity) out[used++] = (char)cp;
+    } else if (cp <= 0x7ff) {
+        if (used + 2 < capacity) {
+            out[used++] = (char)(0xc0 | (cp >> 6));
+            out[used++] = (char)(0x80 | (cp & 0x3f));
+        }
+    } else if (cp <= 0xffff) {
+        if (used + 3 < capacity) {
+            out[used++] = (char)(0xe0 | (cp >> 12));
+            out[used++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+            out[used++] = (char)(0x80 | (cp & 0x3f));
+        }
+    } else if (cp <= 0x10ffff && used + 4 < capacity) {
+        out[used++] = (char)(0xf0 | (cp >> 18));
+        out[used++] = (char)(0x80 | ((cp >> 12) & 0x3f));
+        out[used++] = (char)(0x80 | ((cp >> 6) & 0x3f));
+        out[used++] = (char)(0x80 | (cp & 0x3f));
+    }
+    return used;
+}
+
+bool decode_toc_title(const char* begin, const char* end,
+                      char* out, size_t out_size) {
+    if (!begin || !end || begin >= end || !out || out_size < 2) return false;
+    size_t used = 0;
+    bool in_tag = false;
+    bool pending_space = false;
+    for (const char* p = begin; p < end && used + 1 < out_size; ++p) {
+        if (*p == '<') { in_tag = true; continue; }
+        if (in_tag) { if (*p == '>') in_tag = false; continue; }
+        if (*p == '&') {
+            const char* semi = (const char*)memchr(p, ';', (size_t)(end - p));
+            if (semi && semi - p < 16) {
+                char entity[16] = {};
+                memcpy(entity, p + 1, (size_t)(semi - p - 1));
+                uint32_t cp = 0;
+                if (strcmp(entity, "amp") == 0) cp = '&';
+                else if (strcmp(entity, "lt") == 0) cp = '<';
+                else if (strcmp(entity, "gt") == 0) cp = '>';
+                else if (strcmp(entity, "quot") == 0) cp = '"';
+                else if (strcmp(entity, "apos") == 0) cp = '\'';
+                else if (strcmp(entity, "nbsp") == 0) cp = ' ';
+                else if (entity[0] == '#') {
+                    const int base = entity[1] == 'x' || entity[1] == 'X' ? 16 : 10;
+                    cp = (uint32_t)strtoul(entity + (base == 16 ? 2 : 1), nullptr, base);
+                }
+                if (cp == ' ') pending_space = used > 0;
+                else if (cp) {
+                    if (pending_space && used + 1 < out_size) out[used++] = ' ';
+                    pending_space = false;
+                    used = append_utf8(out, used, out_size, cp);
+                }
+                p = semi;
+                continue;
+            }
+        }
+        if (isspace((unsigned char)*p)) { pending_space = used > 0; continue; }
+        if (pending_space && used + 1 < out_size) out[used++] = ' ';
+        pending_space = false;
+        const uint8_t utf8_len = utf8_char_length((uint8_t)*p);
+        if (utf8_len > 1 && p + utf8_len <= end) {
+            if (used + utf8_len >= out_size) break;
+            memcpy(out + used, p, utf8_len);
+            used += utf8_len;
+            p += utf8_len - 1;
+        } else {
+            out[used++] = *p;
+        }
+    }
+    while (used > 0 && out[used - 1] == ' ') --used;
+    out[used] = 0;
+    return used > 0;
+}
+
+bool add_toc_entry(const char* base_path, const char* href,
+                   const char* title_begin, const char* title_end, int depth) {
+    if (!base_path || !href || !href[0] || g_build_toc_count >= 4096) return false;
+    char resource[512] = {};
+    if (!resolve_resource_path(base_path, href, resource, sizeof(resource)))
+        return false;
+    char fragment[96] = {};
+    const char* hash = strrchr(href, '#');
+    if (hash && hash[1]) decode_path_escapes(hash + 1, fragment, sizeof(fragment));
+    char title[192] = {};
+    if (!decode_toc_title(title_begin, title_end, title, sizeof(title))) return false;
+
+    if (g_build_toc_count == g_build_toc_capacity) {
+        const int next = g_build_toc_capacity ? g_build_toc_capacity * 2 : 64;
+        TocBuildEntry* grown = g_build_toc
+            ? (TocBuildEntry*)ps_realloc(g_build_toc, next * sizeof(TocBuildEntry))
+            : (TocBuildEntry*)epub_alloc(next * sizeof(TocBuildEntry));
+        if (!grown) return false;
+        g_build_toc = grown;
+        g_build_toc_capacity = next;
+    }
+    TocBuildEntry& item = g_build_toc[g_build_toc_count++];
+    memset(&item, 0, sizeof(item));
+    item.resource = epub_strdup(resource);
+    item.fragment = epub_strdup(fragment);
+    if (!item.resource || !item.fragment) {
+        free(item.resource);
+        free(item.fragment);
+        memset(&item, 0, sizeof(item));
+        --g_build_toc_count;
+        return false;
+    }
+    strncpy(item.entry.title, title, sizeof(item.entry.title) - 1);
+    item.entry.depth = (uint16_t)(depth < 0 ? 0 : (depth > 15 ? 15 : depth));
+    item.entry.text_offset = UINT32_MAX;
+    item.local_offset = UINT32_MAX;
+    return true;
+}
+
+bool parse_epub3_nav(EpubZipArchive& zip, const char* opf_path,
+                     const ManifestItem* manifest, int manifest_count) {
+    const ManifestItem* nav_item = nullptr;
+    for (int i = 0; i < manifest_count; ++i) {
+        if (value_has_token_ci(manifest[i].properties, "nav")) {
+            nav_item = &manifest[i]; break;
+        }
+    }
+    if (!nav_item) return false;
+    char nav_path[512] = {};
+    if (!resolve_resource_path(opf_path, nav_item->href, nav_path, sizeof(nav_path)))
+        return false;
+    char* html = nullptr;
+    size_t size = 0;
+    if (!zip.read_text(nav_path, &html, &size, EPUB_XHTML_LIMIT)) return false;
+    const char* nav = html;
+    const char* nav_end = nullptr;
+    while ((nav = strcasestr(nav, "<nav")) != nullptr) {
+        const char* tag_end = strchr(nav, '>');
+        if (!tag_end) break;
+        if (range_contains_ci(nav, tag_end, "toc")) {
+            nav_end = strcasestr(tag_end + 1, "</nav");
+            break;
+        }
+        nav = tag_end + 1;
+    }
+    if (!nav_end) { free(html); return false; }
+    int ol_depth = 0;
+    const char* p = strchr(nav, '>');
+    while (p && p < nav_end && (p = strchr(p, '<')) != nullptr && p < nav_end) {
+        const char* tag_end = strchr(p, '>');
+        if (!tag_end || tag_end > nav_end) break;
+        if (strncasecmp(p, "<ol", 3) == 0) ++ol_depth;
+        else if (strncasecmp(p, "</ol", 4) == 0 && ol_depth > 0) --ol_depth;
+        else if (strncasecmp(p, "<a", 2) == 0 &&
+                 (isspace((unsigned char)p[2]) || p[2] == '>')) {
+            char href[512] = {};
+            const char* close = strcasestr(tag_end + 1, "</a");
+            if (close && close < nav_end &&
+                extract_attribute(p, tag_end, "href", href, sizeof(href)))
+                add_toc_entry(nav_path, href, tag_end + 1, close,
+                              ol_depth > 0 ? ol_depth - 1 : 0);
+            if (close) { p = close + 4; continue; }
+        }
+        p = tag_end + 1;
+    }
+    free(html);
+    return g_build_toc_count > 0;
+}
+
+bool parse_epub2_ncx(EpubZipArchive& zip, const char* opf_path, const char* opf,
+                     const ManifestItem* manifest, int manifest_count) {
+    const ManifestItem* ncx_item = nullptr;
+    char toc_id[96] = {};
+    const char* spine = strcasestr(opf, "<spine");
+    if (spine) {
+        const char* end = strchr(spine, '>');
+        if (end) extract_attribute(spine, end, "toc", toc_id, sizeof(toc_id));
+    }
+    if (toc_id[0]) ncx_item = find_manifest_item(manifest, manifest_count, toc_id);
+    if (!ncx_item) {
+        for (int i = 0; i < manifest_count; ++i)
+            if (strcasestr(manifest[i].media_type, "ncx")) {
+                ncx_item = &manifest[i]; break;
+            }
+    }
+    if (!ncx_item) return false;
+    char ncx_path[512] = {};
+    if (!resolve_resource_path(opf_path, ncx_item->href, ncx_path, sizeof(ncx_path)))
+        return false;
+    char* xml = nullptr;
+    size_t size = 0;
+    if (!zip.read_text(ncx_path, &xml, &size, EPUB_XHTML_LIMIT)) return false;
+    int depth = 0;
+    const char* p = xml;
+    while ((p = strchr(p, '<')) != nullptr) {
+        const char* tag_end = strchr(p, '>');
+        if (!tag_end) break;
+        if (strncasecmp(p, "</navPoint", 10) == 0) {
+            if (depth > 0) --depth;
+        } else if (strncasecmp(p, "<navPoint", 9) == 0) {
+            const char* next_point = strcasestr(tag_end + 1, "<navPoint");
+            const char* close_point = strcasestr(tag_end + 1, "</navPoint");
+            const char* limit = close_point;
+            if (next_point && (!limit || next_point < limit)) limit = next_point;
+            const char* label = strcasestr(tag_end + 1, "<text");
+            const char* content = strcasestr(tag_end + 1, "<content");
+            if (label && content && limit && label < limit && content < limit) {
+                const char* label_end = strchr(label, '>');
+                const char* label_close = label_end ? strcasestr(label_end + 1, "</text") : nullptr;
+                const char* content_end = strchr(content, '>');
+                char src[512] = {};
+                if (label_end && label_close && label_close < limit && content_end &&
+                    content_end < limit &&
+                    extract_attribute(content, content_end, "src", src, sizeof(src)))
+                    add_toc_entry(ncx_path, src, label_end + 1, label_close, depth);
+            }
+            ++depth;
+        }
+        p = tag_end + 1;
+    }
+    free(xml);
+    return g_build_toc_count > 0;
+}
+
+void collect_toc(EpubZipArchive& zip, const char* opf_path, const char* opf,
+                 const ManifestItem* manifest, int manifest_count) {
+    clear_build_toc();
+    const bool nav = parse_epub3_nav(zip, opf_path, manifest, manifest_count);
+    if (!nav) parse_epub2_ncx(zip, opf_path, opf, manifest, manifest_count);
+    Serial.printf("EPUB: TOC source=%s entries=%d\n",
+                  nav ? "nav.xhtml" : (g_build_toc_count ? "toc.ncx" : "none"),
+                  g_build_toc_count);
+}
+
 bool writer_flush(TextWriter* writer) {
     if (!writer || writer->write_failed) return false;
     if (writer->buffer_used == 0) return true;
@@ -435,6 +719,23 @@ bool is_block_tag(const char* name) {
             name[2] == 0);
 }
 
+uint32_t writer_position(const TextWriter* writer) {
+    if (!writer || !writer->file) return 0;
+    const long base = ftell(writer->file);
+    return (uint32_t)(base < 0 ? 0 : base) + (uint32_t)writer->buffer_used;
+}
+
+void map_toc_anchor(const TextWriter* writer, const char* id) {
+    if (!id || !id[0] || !g_current_xhtml_path[0]) return;
+    for (int i = 0; i < g_build_toc_count; ++i) {
+        TocBuildEntry& item = g_build_toc[i];
+        if (item.local_offset == UINT32_MAX && item.fragment[0] &&
+            strcmp(item.resource, g_current_xhtml_path) == 0 &&
+            strcmp(item.fragment, id) == 0)
+            item.local_offset = writer_position(writer);
+    }
+}
+
 void handle_tag(TextWriter* writer, char* tag, int* skip_depth) {
     char* p = tag;
     while (isspace((unsigned char)*p)) ++p;
@@ -460,20 +761,24 @@ void handle_tag(TextWriter* writer, char* tag, int* skip_depth) {
     }
     bool known_note_target = false;
     char element_href[8] = {};
+    char toc_anchor[96] = {};
     const bool has_href = !closing && extract_attribute(
         tag, tag_end, "href", element_href, sizeof(element_href));
     if (!closing) {
-        char element_id[96] = {};
-        if (extract_attribute(tag, tag_end, "id", element_id,
-                              sizeof(element_id))) {
+        bool has_id = extract_attribute(tag, tag_end, "id", toc_anchor,
+                                        sizeof(toc_anchor));
+        if (!has_id && strcmp(name, "a") == 0)
+            has_id = extract_attribute(tag, tag_end, "name", toc_anchor,
+                                       sizeof(toc_anchor));
+        if (has_id) {
             for (int i = 0; i < g_note_count; ++i) {
-                if (strcmp(g_notes[i].id, element_id) == 0) {
+                if (strcmp(g_notes[i].id, toc_anchor) == 0) {
                     known_note_target = true;
                     break;
                 }
             }
             if (!known_note_target &&
-                find_cross_note_id(g_current_xhtml_path, element_id))
+                find_cross_note_id(g_current_xhtml_path, toc_anchor))
                 known_note_target = true;
         }
     }
@@ -516,6 +821,8 @@ void handle_tag(TextWriter* writer, char* tag, int* skip_depth) {
         return;
     }
     if (*skip_depth == 0 && is_block_tag(name)) writer_newline(writer);
+    if (!closing && *skip_depth == 0 && toc_anchor[0])
+        map_toc_anchor(writer, toc_anchor);
 }
 
 void free_note(NoteDef* note) {
@@ -864,7 +1171,17 @@ void collect_cross_notes_from_html(const char* resource_path,
         }
         const char* paragraph_end = strcasestr(tag_end + 1, "</p");
         if (!paragraph_end) { p = tag_end + 1; continue; }
-        add_cross_note(resource_path, id, tag_end + 1, paragraph_end, true);
+        char backlink_resource[512] = {};
+        const bool resolved_backlink = resolve_resource_path(
+            resource_path, href, backlink_resource, sizeof(backlink_resource));
+        const bool separate_note_page = resolved_backlink &&
+            strcasecmp(backlink_resource, resource_path) != 0;
+        // A same-document ffN -> ssN backlink is an inline note embedded at
+        // the end of a normal body chapter. Keep the definition, but do not
+        // fold the entire XHTML. Cross-document fN -> sN backlinks identify
+        // the dedicated note files used by this publisher.
+        add_cross_note(resource_path, id, tag_end + 1, paragraph_end,
+                       separate_note_page);
         p = paragraph_end + 3;
     }
 }
@@ -1194,6 +1511,39 @@ bool copy_file_to_stream(const char* path, FILE* output) {
     return ok;
 }
 
+bool first_chapter_image(const char* xhtml_path, const char* resource_path,
+                         char* image_resource, size_t resource_size) {
+    struct stat st = {};
+    if (stat(xhtml_path, &st) != 0 || st.st_size <= 0 ||
+        st.st_size > (off_t)EPUB_XHTML_LIMIT) return false;
+    FILE* file = fopen(xhtml_path, "rb");
+    if (!file) return false;
+    char* html = (char*)epub_alloc((size_t)st.st_size + 1);
+    if (!html) { fclose(file); return false; }
+    const size_t got = fread(html, 1, (size_t)st.st_size, file);
+    fclose(file);
+    html[got] = 0;
+
+    char href[512] = {};
+    const char* tag = strcasestr(html, "<img");
+    if (tag) {
+        const char* end = strchr(tag, '>');
+        if (end) extract_attribute(tag, end, "src", href, sizeof(href));
+    }
+    if (!href[0]) {
+        tag = strcasestr(html, "<image");
+        if (tag) {
+            const char* end = strchr(tag, '>');
+            if (end && !extract_attribute(tag, end, "xlink:href", href,
+                                           sizeof(href)))
+                extract_attribute(tag, end, "href", href, sizeof(href));
+        }
+    }
+    free(html);
+    return href[0] && resolve_resource_path(resource_path, href,
+                                             image_resource, resource_size);
+}
+
 bool write_chapters(const char* path, const uint32_t* offsets, int count) {
     FILE* file = fopen(path, "wb");
     if (!file) return false;
@@ -1227,6 +1577,79 @@ bool load_chapters(const char* path) {
     return true;
 }
 
+bool write_images(const char* path, const ImagePageEntry* entries, int count) {
+    FILE* file = fopen(path, "wb");
+    if (!file) return false;
+    const ChapterFileHeader header = {
+        EPUB_IMAGE_MAGIC, EPUB_CACHE_VERSION, 0, (uint32_t)count};
+    const bool ok = fwrite(&header, 1, sizeof(header), file) == sizeof(header) &&
+        (count == 0 || fwrite(entries, sizeof(ImagePageEntry), count, file) ==
+                           (size_t)count);
+    fclose(file);
+    return ok;
+}
+
+bool load_images(const char* path) {
+    FILE* file = fopen(path, "rb");
+    if (!file) return false;
+    ChapterFileHeader header = {};
+    bool ok = fread(&header, 1, sizeof(header), file) == sizeof(header) &&
+              header.magic == EPUB_IMAGE_MAGIC &&
+              header.version == EPUB_CACHE_VERSION && header.count <= 4096;
+    ImagePageEntry* entries = nullptr;
+    if (ok && header.count) {
+        entries = (ImagePageEntry*)epub_alloc(
+            header.count * sizeof(ImagePageEntry));
+        ok = entries && fread(entries, sizeof(ImagePageEntry), header.count,
+                              file) == header.count;
+    }
+    fclose(file);
+    if (!ok) { free(entries); return false; }
+    g_image_entries = entries;
+    g_image_count = (int)header.count;
+    return true;
+}
+
+bool write_toc(const char* path) {
+    FILE* file = fopen(path, "wb");
+    if (!file) return false;
+    uint32_t mapped = 0;
+    for (int i = 0; i < g_build_toc_count; ++i)
+        if (g_build_toc[i].entry.text_offset != UINT32_MAX) ++mapped;
+    const TocFileHeader header = {
+        EPUB_TOC_MAGIC, EPUB_CACHE_VERSION, 0, mapped};
+    bool ok = fwrite(&header, 1, sizeof(header), file) == sizeof(header);
+    for (int i = 0; ok && i < g_build_toc_count; ++i) {
+        if (g_build_toc[i].entry.text_offset == UINT32_MAX) continue;
+        ok = fwrite(&g_build_toc[i].entry, 1, sizeof(TocEntry), file) ==
+             sizeof(TocEntry);
+    }
+    fclose(file);
+    Serial.printf("EPUB: TOC mapped=%u/%d\n", (unsigned)mapped,
+                  g_build_toc_count);
+    return ok;
+}
+
+bool load_toc(const char* path) {
+    FILE* file = fopen(path, "rb");
+    if (!file) return false;
+    TocFileHeader header = {};
+    bool ok = fread(&header, 1, sizeof(header), file) == sizeof(header) &&
+              header.magic == EPUB_TOC_MAGIC &&
+              header.version == EPUB_CACHE_VERSION && header.count <= 4096;
+    TocEntry* entries = nullptr;
+    if (ok && header.count > 0) {
+        entries = (TocEntry*)epub_alloc(header.count * sizeof(TocEntry));
+        ok = entries && fread(entries, sizeof(TocEntry), header.count, file) ==
+                         header.count;
+    }
+    fclose(file);
+    if (!ok) { free(entries); return false; }
+    g_toc_entries = entries;
+    g_toc_count = (int)header.count;
+    return true;
+}
+
 const ManifestItem* find_cover_item(const char* opf,
                                     const ManifestItem* manifest, int count) {
     for (int i = 0; i < count; ++i) {
@@ -1248,7 +1671,8 @@ const ManifestItem* find_cover_item(const char* opf,
 
 void extract_cover(EpubZipArchive& zip, const char* opf_path, const char* opf,
                    const ManifestItem* manifest, int count,
-                   const char* cache_dir) {
+                   const char* cache_dir, char* cover_resource,
+                   size_t cover_resource_size) {
     char jpg[512], png[512], resource[512];
     snprintf(jpg, sizeof(jpg), "%s/cover.jpg", cache_dir);
     snprintf(png, sizeof(png), "%s/cover.png", cache_dir);
@@ -1257,6 +1681,10 @@ void extract_cover(EpubZipArchive& zip, const char* opf_path, const char* opf,
     const ManifestItem* cover = find_cover_item(opf, manifest, count);
     if (!cover || !resolve_resource_path(opf_path, cover->href, resource,
                                         sizeof(resource))) return;
+    if (cover_resource && cover_resource_size) {
+        strncpy(cover_resource, resource, cover_resource_size - 1);
+        cover_resource[cover_resource_size - 1] = 0;
+    }
     const bool is_png = strstr(cover->media_type, "png") != nullptr ||
                         strcasestr(cover->href, ".png") != nullptr;
     const bool is_jpeg = strstr(cover->media_type, "jpeg") != nullptr ||
@@ -1280,6 +1708,34 @@ bool draw_cover() {
         ? img_show_png_cached(*g_epub_disp, g_cover_path)
         : img_show_jpg_cached(*g_epub_disp, g_cover_path);
     img_set_force_linear_gray(false);
+    return ok;
+}
+
+int image_index_for_page(int page) {
+    for (int i = 0; i < g_image_count; ++i)
+        if (g_image_pages && g_image_pages[i] == page) return i;
+    return -1;
+}
+
+bool is_epub_image_page(int page) {
+    return image_index_for_page(page) >= 0;
+}
+
+bool draw_epub_image_page(int page) {
+    const int index = image_index_for_page(page);
+    if (index < 0 || !g_epub_disp) return false;
+    const char* path = g_image_entries[index].path;
+    img_set_rotation(90);
+    img_set_force_linear_gray(true);
+    g_epub_disp->setMode(BB_MODE_4BPP);
+    g_epub_disp->fillScreen(0x0F);
+    const char* ext = strrchr(path, '.');
+    const bool ok = ext && strcasecmp(ext, ".png") == 0
+        ? img_show_png_cached(*g_epub_disp, path)
+        : img_show_jpg_cached(*g_epub_disp, path);
+    img_set_force_linear_gray(false);
+    Serial.printf("EPUB: render image page %d/%d %s status=%s\n",
+                  index + 1, g_image_count, path, ok ? "ok" : "fail");
     return ok;
 }
 
@@ -1347,7 +1803,8 @@ void log_cached_note_summary(const char* meta_path) {
 
 bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
                            const char* text_path, const char* meta_path,
-                           const char* chapter_path,
+                           const char* chapter_path, const char* toc_path,
+                           const char* image_path,
                            const struct stat& source) {
     const uint32_t build_start = millis();
     char container_path[512], opf_path[512], chapter_temp[512], chapter_text[512], text_temp[512];
@@ -1405,15 +1862,20 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
                   (unsigned)opf_size, manifest_count);
 
     phase_start = millis();
-    extract_cover(zip, container_path, opf, manifest, manifest_count, cache_dir);
+    char cover_resource[512] = {};
+    extract_cover(zip, container_path, opf, manifest, manifest_count, cache_dir,
+                  cover_resource, sizeof(cover_resource));
     Serial.printf("EPUB: timing cover-extract=%lums\n",
                   (unsigned long)(millis() - phase_start));
+
+    collect_toc(zip, container_path, opf, manifest, manifest_count);
 
     collect_cross_file_notes(zip, opf, manifest, manifest_count,
                              container_path);
 
     FILE* output = fopen(text_temp, "wb");
     if (!output) {
+        clear_build_toc();
         clear_cross_notes();
         free(manifest);
         free(opf);
@@ -1431,12 +1893,18 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
     int chapter_capacity = 64;
     uint32_t* chapter_offsets = (uint32_t*)epub_alloc(
         chapter_capacity * sizeof(uint32_t));
-    if (!chapter_offsets) {
+    ImagePageEntry* image_entries = (ImagePageEntry*)epub_alloc(
+        manifest_count * sizeof(ImagePageEntry));
+    int image_count = 0;
+    if (!chapter_offsets || !image_entries) {
+        free(chapter_offsets); free(image_entries);
         fclose(output); free(output_io_buffer); free(chapter_io_buffer);
+        clear_build_toc();
         clear_cross_notes();
         free(manifest); free(opf); remove(text_temp); return false;
     }
     const char* p = opf;
+    bool fatal_file_limit = false;
     while ((p = strstr(p, "<itemref")) != nullptr) {
         const char* end = strchr(p, '>');
         if (!end) break;
@@ -1460,7 +1928,16 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
                 g_last_note_scan_ms = 0;
                 g_last_xhtml_stream_ms = 0;
                 uint32_t step_start = millis();
+                errno = 0;
                 const bool extracted = zip.extract_to_file(opf_path, chapter_temp);
+                if (!extracted && (errno == EMFILE || errno == ENFILE)) {
+                    Serial.printf(
+                        "EPUB: fatal open-file limit while extracting %s; "
+                        "aborting instead of skipping the remaining chapters\n",
+                        opf_path);
+                    fatal_file_limit = true;
+                    break;
+                }
                 const uint32_t extract_ms = millis() - step_start;
 
                 bool flattened = false;
@@ -1510,7 +1987,82 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
                         if (chapters > 0) fputc('\f', output);
                         chapter_offsets[chapters] = (uint32_t)ftell(output);
                         appended = copy_file_to_stream(chapter_text, output);
-                        if (appended) ++chapters;
+                        if (appended) {
+                            const uint32_t base = chapter_offsets[chapters];
+                            for (int toc = 0; toc < g_build_toc_count; ++toc) {
+                                TocBuildEntry& item = g_build_toc[toc];
+                                if (item.map_to_next_content &&
+                                    item.entry.text_offset == UINT32_MAX) {
+                                    item.entry.text_offset = base;
+                                    item.map_to_next_content = false;
+                                }
+                                if (strcmp(item.resource, opf_path) != 0) continue;
+                                if (!item.fragment[0]) item.local_offset = 0;
+                                if (item.local_offset != UINT32_MAX)
+                                    item.entry.text_offset = base + item.local_offset;
+                            }
+                            ++chapters;
+                        }
+                    }
+                }
+                if (!appended && extracted) {
+                    char image_resource[512] = {};
+                    const bool found_image = first_chapter_image(
+                        chapter_temp, opf_path, image_resource,
+                        sizeof(image_resource));
+                    const char* image_ext = strrchr(image_resource, '.');
+                    const bool is_png = image_ext &&
+                        strcasecmp(image_ext, ".png") == 0;
+                    const bool is_jpeg = image_ext &&
+                        (strcasecmp(image_ext, ".jpg") == 0 ||
+                         strcasecmp(image_ext, ".jpeg") == 0);
+                    const bool is_cover = cover_resource[0] &&
+                        strcmp(image_resource, cover_resource) == 0;
+                    if (found_image && (is_png || is_jpeg) && !is_cover) {
+                        char cached_image[384];
+                        snprintf(cached_image, sizeof(cached_image),
+                                 "%s/page-%03d.%s", cache_dir, image_count,
+                                 is_png ? "png" : "jpg");
+                        if (zip.extract_to_file(image_resource, cached_image)) {
+                            if (chapters == chapter_capacity) {
+                                const int new_capacity = chapter_capacity * 2;
+                                uint32_t* grown = (uint32_t*)ps_realloc(
+                                    chapter_offsets,
+                                    new_capacity * sizeof(uint32_t));
+                                if (grown) {
+                                    chapter_offsets = grown;
+                                    chapter_capacity = new_capacity;
+                                }
+                            }
+                            if (chapters < chapter_capacity &&
+                                (chapters == 0 || fputc('\f', output) != EOF)) {
+                                const uint32_t base = (uint32_t)ftell(output);
+                                if (fputc(' ', output) != EOF) {
+                                    chapter_offsets[chapters] = base;
+                                    image_entries[image_count].text_offset = base;
+                                    strncpy(image_entries[image_count].path,
+                                            cached_image,
+                                            sizeof(image_entries[image_count].path) - 1);
+                                    image_entries[image_count].path[
+                                        sizeof(image_entries[image_count].path) - 1] = 0;
+                                    for (int toc = 0; toc < g_build_toc_count; ++toc) {
+                                        TocBuildEntry& toc_item = g_build_toc[toc];
+                                        if (toc_item.map_to_next_content &&
+                                            toc_item.entry.text_offset == UINT32_MAX) {
+                                            toc_item.entry.text_offset = base;
+                                            toc_item.map_to_next_content = false;
+                                        }
+                                        if (strcmp(toc_item.resource, opf_path) == 0)
+                                            toc_item.entry.text_offset = base;
+                                    }
+                                    ++image_count;
+                                    ++chapters;
+                                    appended = true;
+                                    Serial.printf("EPUB: image page %s -> %s\n",
+                                                  image_resource, cached_image);
+                                }
+                            }
+                        }
                     }
                 }
                 const uint32_t append_ms = millis() - step_start;
@@ -1527,6 +2079,16 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
                     appended ? "ok" : "skip", opf_path);
                 if (!appended) {
                     Serial.printf("EPUB: skipped unreadable chapter %s\n", opf_path);
+                    // Many EPUBs put a volume-title image in its own spine
+                    // document and point the NCX entry at that image-only
+                    // file. Until inline images are paginated, keep the TOC
+                    // entry and send it to the next readable spine document.
+                    for (int toc = 0; toc < g_build_toc_count; ++toc) {
+                        TocBuildEntry& item = g_build_toc[toc];
+                        if (item.entry.text_offset == UINT32_MAX &&
+                            strcmp(item.resource, opf_path) == 0)
+                            item.map_to_next_content = true;
+                    }
                 }
                 remove(chapter_temp);
                 remove(chapter_text);
@@ -1542,10 +2104,14 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
     zip.close();
     clear_cross_notes();
 
-    if (chapters == 0) {
+    if (fatal_file_limit || chapters == 0) {
         remove(text_temp);
         free(chapter_offsets);
-        Serial.println("EPUB: no readable spine chapters");
+        free(image_entries);
+        clear_build_toc();
+        Serial.println(fatal_file_limit
+            ? "EPUB: cache build aborted by open-file limit"
+            : "EPUB: no readable spine chapters");
         return false;
     }
 
@@ -1553,22 +2119,31 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
     remove(text_path);
     if (rename(text_temp, text_path) != 0 ||
         !write_chapters(chapter_path, chapter_offsets, chapters) ||
+        !write_toc(toc_path) ||
+        !write_images(image_path, image_entries, image_count) ||
         !write_cache_meta(meta_path, source, note_defs_total, note_refs_total,
                           note_matches_total)) {
         remove(text_temp);
         remove(text_path);
         remove(meta_path);
         remove(chapter_path);
+        remove(toc_path);
+        remove(image_path);
         free(chapter_offsets);
+        free(image_entries);
+        clear_build_toc();
         return false;
     }
     free(chapter_offsets);
+    free(image_entries);
+    clear_build_toc();
     Serial.printf("EPUB: timing cache-finalize=%lums\n",
                   (unsigned long)(millis() - phase_start));
     Serial.printf("EPUB: notes total defs=%d refs=%d matched=%d missing=%d\n",
                   note_defs_total, note_refs_total, note_matches_total,
                   note_refs_total - note_matches_total);
     Serial.printf("EPUB: cached %d chapters\n", chapters);
+    Serial.printf("EPUB: cached %d image pages\n", image_count);
     Serial.printf("EPUB: timing build-total=%lums\n",
                   (unsigned long)(millis() - build_start));
     return true;
@@ -1595,6 +2170,8 @@ bool reader_epub_open(const char* epub_path) {
              cache_dir);
     snprintf(meta_path, sizeof(meta_path), "%s/source.meta", cache_dir);
     snprintf(g_chapter_path, sizeof(g_chapter_path), "%s/chapters.bin", cache_dir);
+    snprintf(g_toc_path, sizeof(g_toc_path), "%s/toc.bin", cache_dir);
+    snprintf(g_image_path, sizeof(g_image_path), "%s/images.bin", cache_dir);
     snprintf(g_position_path, sizeof(g_position_path), "%s/position.bin", cache_dir);
     snprintf(index_path, sizeof(index_path),
              "/sdcard/t2/index/t2/epub/%08lx/book.txt.idx",
@@ -1606,7 +2183,9 @@ bool reader_epub_open(const char* epub_path) {
     const bool valid = cache_is_valid(meta_path, source) &&
                        stat(g_cache_text_path, &cached_text) == 0 &&
                        cached_text.st_size > 0 &&
-                       stat(g_chapter_path, &cached_text) == 0;
+                       stat(g_chapter_path, &cached_text) == 0 &&
+                       stat(g_toc_path, &cached_text) == 0 &&
+                       stat(g_image_path, &cached_text) == 0;
     Serial.printf("EPUB: timing cache-check=%lums valid=%d\n",
                   (unsigned long)(millis() - cache_check_start), valid ? 1 : 0);
     if (!valid) {
@@ -1616,7 +2195,9 @@ bool reader_epub_open(const char* epub_path) {
         remove(g_position_path);
         if (stat(epub_path, &source) != 0 ||
             !build_epub_text_cache(epub_path, cache_dir, g_cache_text_path,
-                                   meta_path, g_chapter_path, source)) {
+                                   meta_path, g_chapter_path, g_toc_path,
+                                   g_image_path,
+                                   source)) {
             g_cache_text_path[0] = 0;
             return false;
         }
@@ -1635,7 +2216,9 @@ bool reader_epub_open(const char* epub_path) {
         g_cover_path[sizeof(g_cover_path) - 1] = 0;
     }
     reader_txt_set_page_number_offset(g_cover_path[0] ? 1 : 0);
-    if (!load_chapters(g_chapter_path) || !reader_txt_open(g_cache_text_path)) {
+    if (!load_chapters(g_chapter_path) || !load_toc(g_toc_path) ||
+        !load_images(g_image_path) ||
+        !reader_txt_open(g_cache_text_path)) {
         reader_epub_close();
         return false;
     }
@@ -1646,6 +2229,28 @@ bool reader_epub_open(const char* epub_path) {
     }
     for (int i = 0; i < g_chapter_count; ++i)
         g_chapter_pages[i] = reader_txt_page_for_offset(g_chapter_offsets[i]);
+    if (g_image_count > 0) {
+        g_image_pages = (int*)epub_alloc(g_image_count * sizeof(int));
+        if (!g_image_pages) {
+            reader_epub_close();
+            return false;
+        }
+        for (int i = 0; i < g_image_count; ++i)
+            g_image_pages[i] = reader_txt_page_for_offset(
+                g_image_entries[i].text_offset);
+    }
+    if (g_toc_count > 0) {
+        g_toc_pages = (int*)epub_alloc(g_toc_count * sizeof(int));
+        if (!g_toc_pages) {
+            reader_epub_close();
+            return false;
+        }
+        for (int i = 0; i < g_toc_count; ++i)
+            g_toc_pages[i] = reader_txt_page_for_offset(
+                g_toc_entries[i].text_offset);
+    }
+    reader_txt_set_external_page_callbacks(is_epub_image_page,
+                                           draw_epub_image_page);
 
     g_on_cover = false;
     if (g_cover_path[0] && reader_txt_current_page() == 0) {
@@ -1657,7 +2262,8 @@ bool reader_epub_open(const char* epub_path) {
         }
         g_on_cover = saved != 0;
     }
-    Serial.printf("EPUB: mapped %d chapters, cover=%s\n", g_chapter_count,
+    Serial.printf("EPUB: mapped %d chapters, toc=%d, images=%d, cover=%s\n",
+                  g_chapter_count, g_toc_count, g_image_count,
                   g_cover_path[0] ? "yes" : "no");
     Serial.printf("EPUB: timing open-total-before-render=%lums\n",
                   (unsigned long)(millis() - open_start));
@@ -1665,15 +2271,28 @@ bool reader_epub_open(const char* epub_path) {
 }
 
 void reader_epub_close() {
+    reader_txt_set_external_page_callbacks(nullptr, nullptr);
     reader_txt_close();
     free(g_chapter_offsets);
     free(g_chapter_pages);
+    free(g_toc_entries);
+    free(g_toc_pages);
+    free(g_image_entries);
+    free(g_image_pages);
     g_chapter_offsets = nullptr;
     g_chapter_pages = nullptr;
     g_chapter_count = 0;
+    g_toc_entries = nullptr;
+    g_toc_pages = nullptr;
+    g_toc_count = 0;
+    g_image_entries = nullptr;
+    g_image_pages = nullptr;
+    g_image_count = 0;
     g_on_cover = false;
     g_cache_text_path[0] = 0;
     g_chapter_path[0] = 0;
+    g_toc_path[0] = 0;
+    g_image_path[0] = 0;
     g_cover_path[0] = 0;
     g_position_path[0] = 0;
 }
@@ -1706,7 +2325,10 @@ void reader_epub_move_pages(int delta) {
     write_epub_position();
     reader_txt_jump_page(target - cover_pages);
 }
-void reader_epub_render() { if (!g_on_cover) reader_txt_render(); else draw_cover(); }
+void reader_epub_render() {
+    if (g_on_cover) draw_cover();
+    else if (!draw_epub_image_page(reader_txt_current_page())) reader_txt_render();
+}
 void reader_epub_show_current() { if (g_on_cover) show_cover(); else reader_txt_show_current(); }
 void reader_epub_pre_render() { if (!g_on_cover) reader_txt_pre_render(); }
 void reader_epub_save_progress() { reader_txt_save_page(); write_epub_position(); }
@@ -1734,11 +2356,61 @@ bool reader_epub_bookmark_jump(int slot) {
     return true;
 }
 
-int reader_epub_chapter_count() { return g_chapter_count; }
+static bool toc_is_leaf(int index) {
+    if (!g_toc_entries || index < 0 || index >= g_toc_count) return false;
+    return index + 1 >= g_toc_count ||
+           g_toc_entries[index + 1].depth <= g_toc_entries[index].depth;
+}
+
+static int leaf_toc_count() {
+    int count = 0;
+    int previous_page = -1;
+    for (int i = 0; i < g_toc_count; ++i) {
+        if (!toc_is_leaf(i)) continue;
+        const int page = g_toc_pages ? g_toc_pages[i] : -1;
+        if (page < 0 || page == previous_page) continue;
+        previous_page = page;
+        ++count;
+    }
+    return count;
+}
+
+static int leaf_toc_index(int ordinal) {
+    int previous_page = -1;
+    for (int i = 0, current = 0; i < g_toc_count; ++i) {
+        if (!toc_is_leaf(i)) continue;
+        const int page = g_toc_pages ? g_toc_pages[i] : -1;
+        if (page < 0 || page == previous_page) continue;
+        previous_page = page;
+        if (current++ == ordinal) return i;
+    }
+    return -1;
+}
+
+int reader_epub_chapter_count() {
+    const int toc_chapters = leaf_toc_count();
+    return toc_chapters > 0 ? toc_chapters : g_chapter_count;
+}
 
 int reader_epub_current_chapter() {
-    if (g_on_cover || !g_chapter_pages || g_chapter_count == 0) return -1;
+    if (g_on_cover) return -1;
     const int page = reader_txt_current_page();
+    const int toc_chapters = leaf_toc_count();
+    if (toc_chapters > 0 && g_toc_pages) {
+        int current = -1;
+        int ordinal = 0;
+        int previous_page = -1;
+        for (int i = 0; i < g_toc_count; ++i) {
+            if (!toc_is_leaf(i)) continue;
+            const int target_page = g_toc_pages[i];
+            if (target_page < 0 || target_page == previous_page) continue;
+            previous_page = target_page;
+            if (g_toc_pages[i] > page) break;
+            current = ordinal++;
+        }
+        return current;
+    }
+    if (!g_chapter_pages || g_chapter_count == 0) return -1;
     int current = 0;
     for (int i = 1; i < g_chapter_count; ++i) {
         if (g_chapter_pages[i] > page) break;
@@ -1748,7 +2420,28 @@ int reader_epub_current_chapter() {
 }
 
 bool reader_epub_move_chapters(int delta) {
-    if (!g_chapter_pages || g_chapter_count == 0 || delta == 0) return false;
+    if (delta == 0) return false;
+    const int toc_chapters = leaf_toc_count();
+    if (toc_chapters > 0 && g_toc_pages) {
+        if (g_on_cover && delta < 0) return false;
+        int current = reader_epub_current_chapter();
+        if (current < 0) current = delta > 0 ? -1 : 0;
+        int target = current + delta;
+        if (target < 0) target = 0;
+        if (target >= toc_chapters) target = toc_chapters - 1;
+        if (!g_on_cover && target == current) return false;
+        const int toc_index = leaf_toc_index(target);
+        if (toc_index < 0) return false;
+        g_on_cover = false;
+        write_epub_position();
+        Serial.printf(
+            "EPUB: jump chapter %d/%d toc=%d page=%d title=%s\n",
+            target + 1, toc_chapters, toc_index + 1,
+            g_toc_pages[toc_index] + 1, g_toc_entries[toc_index].title);
+        return reader_txt_jump_page(g_toc_pages[toc_index]);
+    }
+
+    if (!g_chapter_pages || g_chapter_count == 0) return false;
     if (g_on_cover && delta < 0) return false;
     int current = reader_epub_current_chapter();
     if (current < 0) current = delta > 0 ? -1 : 0;
@@ -1761,4 +2454,43 @@ bool reader_epub_move_chapters(int delta) {
     Serial.printf("EPUB: jump chapter %d/%d page %d\n", target + 1,
                   g_chapter_count, g_chapter_pages[target] + 1);
     return reader_txt_jump_page(g_chapter_pages[target]);
+}
+
+int reader_epub_toc_count() { return g_toc_count; }
+
+const char* reader_epub_toc_title(int index) {
+    return g_toc_entries && index >= 0 && index < g_toc_count
+        ? g_toc_entries[index].title : "";
+}
+
+int reader_epub_toc_depth(int index) {
+    return g_toc_entries && index >= 0 && index < g_toc_count
+        ? g_toc_entries[index].depth : 0;
+}
+
+int reader_epub_toc_page(int index) {
+    return g_toc_pages && index >= 0 && index < g_toc_count
+        ? g_toc_pages[index] + (g_cover_path[0] ? 1 : 0) : -1;
+}
+
+int reader_epub_current_toc() {
+    if (g_on_cover || !g_toc_pages || g_toc_count == 0) return 0;
+    const int page = reader_txt_current_page();
+    int current = 0;
+    for (int i = 1; i < g_toc_count; ++i) {
+        if (g_toc_pages[i] > page) break;
+        current = i;
+    }
+    return current;
+}
+
+bool reader_epub_toc_jump(int index) {
+    if (!g_toc_pages || index < 0 || index >= g_toc_count) return false;
+    g_on_cover = false;
+    write_epub_position();
+    Serial.printf("EPUB: TOC jump %d/%d depth=%d page=%d title=%s\n",
+                  index + 1, g_toc_count, reader_epub_toc_depth(index),
+                  reader_epub_toc_page(index) + 1,
+                  reader_epub_toc_title(index));
+    return reader_txt_jump_page(g_toc_pages[index]);
 }

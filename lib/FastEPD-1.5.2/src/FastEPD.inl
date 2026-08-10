@@ -2215,8 +2215,14 @@ int bbepPartialUpdate(FASTEPDSTATE *pState, bool bKeepOn, int iStartLine, int iE
 //
 void bbepBackupPlane(FASTEPDSTATE *pState)
 {
-    int iSize = (pState->native_width/2) * pState->native_height;
     if (!pState->pPrevious || !pState->pCurrent) return;
+    // pPrevious is the 1-bpp comparison plane embedded in the second half of
+    // pCurrent's allocation.  Copying a 4-bpp plane here overruns that
+    // allocation and corrupts the following PSRAM heap block.  Grayscale full
+    // updates do not use the 1-bpp comparison plane, so only back it up when
+    // the current framebuffer is actually 1-bpp.
+    if (pState->mode != BB_MODE_1BPP) return;
+    int iSize = (pState->native_width/8) * pState->native_height;
     memcpy(pState->pPrevious, pState->pCurrent, iSize);
 }
 #endif // __BB_EP__

@@ -13,6 +13,9 @@ int  img_get_rotation();
 // should disable it after rendering so normal image-path policy is preserved.
 void img_set_force_linear_gray(bool enabled);
 
+// Scale small images up as well as large images down, preserving aspect ratio.
+void img_set_force_fullscreen(bool enabled);
+
 // Restore the last cached orientation for this image. The payload itself is
 // still validated by img_show_*_cached() before display.
 bool img_restore_cached_rotation(FASTEPD& disp, const char* img_path);

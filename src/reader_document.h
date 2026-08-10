@@ -41,6 +41,7 @@ bool reader_document_open(FASTEPD& disp, const char* path,
 void reader_document_close();
 bool reader_document_is_open();
 ReaderDocumentType reader_document_type();
+const char* reader_document_name();
 
 void reader_document_next_page();
 void reader_document_prev_page();
@@ -51,6 +52,15 @@ void reader_document_move_pages(int delta);
 int reader_document_chapter_count();
 int reader_document_current_chapter();
 bool reader_document_move_chapters(int delta);
+
+// EPUB navigation document (EPUB 3 nav.xhtml / EPUB 2 toc.ncx). TXT returns
+// an empty directory through the same interface.
+int reader_document_toc_count();
+const char* reader_document_toc_title(int index);
+int reader_document_toc_depth(int index);
+int reader_document_toc_page(int index);
+int reader_document_current_toc();
+bool reader_document_toc_jump(int index);
 
 void reader_document_render();
 void reader_document_show_current();

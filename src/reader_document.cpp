@@ -28,11 +28,20 @@ struct ReaderBackend {
     int (*chapter_count)();
     int (*current_chapter)();
     bool (*move_chapters)(int);
+    int (*toc_count)();
+    const char* (*toc_title)(int);
+    int (*toc_depth)(int);
+    int (*toc_page)(int);
+    int (*current_toc)();
+    bool (*toc_jump)(int);
 };
 
 int no_chapters() { return 0; }
 int no_current_chapter() { return -1; }
 bool cannot_move_chapters(int) { return false; }
+const char* no_toc_title(int) { return ""; }
+int no_toc_value(int) { return -1; }
+bool cannot_jump_toc(int) { return false; }
 
 const ReaderBackend kTxtBackend = {
     reader_txt_init,
@@ -54,6 +63,12 @@ const ReaderBackend kTxtBackend = {
     no_chapters,
     no_current_chapter,
     cannot_move_chapters,
+    no_chapters,
+    no_toc_title,
+    no_toc_value,
+    no_toc_value,
+    no_current_chapter,
+    cannot_jump_toc,
 };
 
 const ReaderBackend kEpubBackend = {
@@ -76,10 +91,17 @@ const ReaderBackend kEpubBackend = {
     reader_epub_chapter_count,
     reader_epub_current_chapter,
     reader_epub_move_chapters,
+    reader_epub_toc_count,
+    reader_epub_toc_title,
+    reader_epub_toc_depth,
+    reader_epub_toc_page,
+    reader_epub_current_toc,
+    reader_epub_toc_jump,
 };
 
 const ReaderBackend* g_backend = nullptr;
 ReaderDocumentType g_type = READER_DOCUMENT_NONE;
+char g_document_name[512] = {};
 
 const ReaderBackend* backend_for(ReaderDocumentType type) {
     switch (type) {
@@ -115,10 +137,18 @@ bool reader_document_open(FASTEPD& disp, const char* path,
     const ReaderBackend* backend = backend_for(type);
     if (!backend || !path || !path[0]) return false;
 
+    const char* name = strrchr(path, '/');
+    name = name ? name + 1 : path;
+    strncpy(g_document_name, name, sizeof(g_document_name) - 1);
+    g_document_name[sizeof(g_document_name) - 1] = 0;
+    char* extension = strrchr(g_document_name, '.');
+    if (extension) *extension = 0;
+
     backend->init(disp, viewport.x, viewport.y, viewport.max_width,
                   viewport.line_height);
     if (!backend->open(path)) {
         backend->close();
+        g_document_name[0] = 0;
         return false;
     }
 
@@ -131,10 +161,12 @@ void reader_document_close() {
     if (g_backend) g_backend->close();
     g_backend = nullptr;
     g_type = READER_DOCUMENT_NONE;
+    g_document_name[0] = 0;
 }
 
 bool reader_document_is_open() { return g_backend != nullptr; }
 ReaderDocumentType reader_document_type() { return g_type; }
+const char* reader_document_name() { return g_document_name; }
 
 void reader_document_next_page() {
     if (g_backend) g_backend->next_page();
@@ -158,6 +190,30 @@ int reader_document_current_chapter() {
 
 bool reader_document_move_chapters(int delta) {
     return g_backend && g_backend->move_chapters(delta);
+}
+
+int reader_document_toc_count() {
+    return g_backend ? g_backend->toc_count() : 0;
+}
+
+const char* reader_document_toc_title(int index) {
+    return g_backend ? g_backend->toc_title(index) : "";
+}
+
+int reader_document_toc_depth(int index) {
+    return g_backend ? g_backend->toc_depth(index) : 0;
+}
+
+int reader_document_toc_page(int index) {
+    return g_backend ? g_backend->toc_page(index) : -1;
+}
+
+int reader_document_current_toc() {
+    return g_backend ? g_backend->current_toc() : -1;
+}
+
+bool reader_document_toc_jump(int index) {
+    return g_backend && g_backend->toc_jump(index);
 }
 
 void reader_document_render() {

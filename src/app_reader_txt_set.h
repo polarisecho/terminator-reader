@@ -16,6 +16,7 @@ typedef enum {
     TXT_SET_REBUILD   = 5,  // 重建索引
     TXT_SET_COUNT     = 6,
     TXT_SET_BOOKMARK_READ = 100,
+    TXT_SET_TOC_READ = 101,
     TXT_SET_NONE      = -1, // 未实现/无动作
 } TxtSetAction;
 

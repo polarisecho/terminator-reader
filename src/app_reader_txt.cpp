@@ -56,6 +56,8 @@ static uint32_t  g_total_pages  = 0;
 static char      g_txt_path[512] = {0};
 static char      g_idx_path[512] = {0};
 static FILE*     g_txt_file = nullptr;
+static ReaderTxtExternalPageFn g_external_page = nullptr;
+static ReaderTxtExternalRenderFn g_external_render = nullptr;
 
 // 阅读计时
 static uint32_t g_reading_total_sec = 0;
@@ -80,6 +82,17 @@ static void IRAM_ATTR btn_isr() { g_pre_abort = true; }
 
 // 前向声明
 static void pre_render_next_page();
+
+static bool is_external_page(int page) {
+    return g_external_page && g_external_page(page);
+}
+
+static bool render_page_content(int page) {
+    if (is_external_page(page) && g_external_render)
+        return g_external_render(page);
+    reader_txt_render();
+    return true;
+}
 
 // ═══════════════════════════════════
 //  路径工具
@@ -553,9 +566,21 @@ void reader_txt_set_page_number_offset(int offset) {
 
 static int g_pre_rendered_page = -1;  // pCurrent 里是第几页
 
+void reader_txt_set_external_page_callbacks(ReaderTxtExternalPageFn is_external,
+                                            ReaderTxtExternalRenderFn render) {
+    g_external_page = is_external;
+    g_external_render = render;
+    g_pre_rendered_page = -1;
+}
+
 static void pre_render_next_page() {
     int next = g_cur_page + 1;
     if (next >= (int)g_total_pages) {
+        g_pre_rendered_page = -1;
+        power_request_light_sleep();
+        return;
+    }
+    if (is_external_page(next)) {
         g_pre_rendered_page = -1;
         power_request_light_sleep();
         return;
@@ -569,7 +594,7 @@ static void pre_render_next_page() {
     g_cur_page = next;
     g_disp->setMode(BB_MODE_4BPP);
     g_disp->fillScreen(0x0F);
-    reader_txt_render();
+    render_page_content(next);
     g_cur_page = save;
 
     g_in_pre_render = false;
@@ -615,7 +640,7 @@ static void turn_page(int new_page) {
         // 命中！直接刷
     } else {
         g_disp->clearWhite(false);
-        reader_txt_render();
+        render_page_content(new_page);
     }
 
     // A cache miss has already performed the complete black/white clear in
@@ -751,7 +776,7 @@ void reader_txt_show_current() {
     t2_btn_capture_begin();
     g_disp->setMode(BB_MODE_4BPP);
     g_disp->clearWhite(false);
-    reader_txt_render();
+    render_page_content(g_cur_page);
     g_disp->fullUpdate(false, false);
     g_disp->backupPlane();
     t2_btn_capture_end();

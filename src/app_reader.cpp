@@ -130,6 +130,12 @@ static void handle_txt_set_action(TxtSetAction act) {
             reader_document_show_current();
             g_btn_prev = t2_btnReadAll() & 0x0F;
             break;
+        case TXT_SET_TOC_READ:
+            // The TOC jump renders the target page synchronously.
+            reader_txt_set_close();
+            app_set_mode(APP_MODE_READER);
+            g_btn_prev = t2_btnReadAll() & 0x0F;
+            break;
         case TXT_SET_EXIT:
             reader_txt_set_close();
             reader_document_close();
