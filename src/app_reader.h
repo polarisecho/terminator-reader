@@ -8,11 +8,12 @@ class FASTEPD;
 
 // ── 应用模式枚举 ──
 typedef enum {
-    APP_MODE_MENU     = 0,  // 主菜单
-    APP_MODE_READER   = 1,  // 文本阅读器
-    APP_MODE_BOOK_SET = 2,  // 阅读设置
-    APP_MODE_SET      = 3,  // 系统设置
-    APP_MODE_IMAGE    = 4,  // 图片查看
+    APP_MODE_LAUNCHER = 0,  // APP 选择界面
+    APP_MODE_MENU     = 1,  // 文件夹/文件浏览器
+    APP_MODE_READER   = 2,  // 文本阅读器
+    APP_MODE_BOOK_SET = 3,  // 阅读设置
+    APP_MODE_SET      = 4,  // 系统设置
+    APP_MODE_IMAGE    = 5,  // 图片查看
 } AppMode;
 
 // ── 四个按钮的位定义（对应 t2_btnReadAll 返回值） ──

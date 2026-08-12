@@ -508,11 +508,8 @@ static void render_footer(uint8_t* buf, int w, int h) {
     sysmode_draw_footer_text(*g_disp, footer_warning, vs, 5, foot_y, 500,
                              g_line_h);
 
-    // 右下角阅读时间
-    uint32_t sec = reader_document_reading_time_sec();
     char ts[16];
-    snprintf(ts, sizeof(ts), "%uh%um", (unsigned)(sec / 3600),
-             (unsigned)((sec % 3600) / 60));
+    sysmode_format_rtc_time(ts, sizeof(ts));
     int tw = utf8font_measure_text(ts);
     sysmode_draw_footer_text(*g_disp, footer_warning, ts, w - tw - 5,
                              foot_y, w - 5, g_line_h);

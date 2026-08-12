@@ -157,15 +157,17 @@ static void render_list() {
     sysmode_draw_footer_text(*g_disp, footer_warning, page,
                              (w - page_w) / 2, foot_y, w - 5, g_line_h);
 
-    const char* mode = "文件";
-    const int mode_w = utf8font_measure_text(mode);
+    char time_text[16];
+    sysmode_format_rtc_time(time_text, sizeof(time_text));
+    const int time_w = utf8font_measure_text(time_text);
     if (app_is_shift()) {
         const int shift_w = utf8font_measure_text("SHIFT");
         const int shift_x = w * 3 / 4 - shift_w / 2;
         sysmode_draw_footer_text(*g_disp, footer_warning, "SHIFT", shift_x,
                                  foot_y, w - 5, g_line_h);
     }
-    sysmode_draw_footer_text(*g_disp, footer_warning, mode, w - mode_w - 5,
+    sysmode_draw_footer_text(*g_disp, footer_warning, time_text,
+                             w - time_w - 5,
                              foot_y, w - 5, g_line_h);
     t2_btn_capture_poll();
 }

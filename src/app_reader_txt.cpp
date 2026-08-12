@@ -62,6 +62,7 @@ static ReaderTxtExternalRenderFn g_external_render = nullptr;
 // 阅读计时
 static uint32_t g_reading_total_sec = 0;
 static uint32_t g_last_turn_ms = 0;
+static bool g_footer_show_rtc = false;
 static uint32_t g_bookmarks[READER_BOOKMARK_COUNT] = {
     BOOKMARK_EMPTY, BOOKMARK_EMPTY, BOOKMARK_EMPTY,
     BOOKMARK_EMPTY, BOOKMARK_EMPTY
@@ -553,6 +554,7 @@ void reader_txt_close() {
     g_cur_page = 0;
     g_txt_path[0] = 0;
     g_idx_path[0] = 0;
+    g_footer_show_rtc = false;
     reset_bookmarks();
 }
 
@@ -949,11 +951,15 @@ void reader_txt_render() {
     sysmode_draw_footer_text(*g_disp, footer_warning, vs, 5, foot_y, 500,
                              g_line_h);
 
-    // ── 右下角阅读时间 ──
-    uint32_t sec = g_reading_total_sec;
     char ts[16];
-    snprintf(ts, sizeof(ts), "%uh%um", (unsigned)(sec / 3600),
-             (unsigned)((sec % 3600) / 60));
+    if (g_footer_show_rtc) {
+        sysmode_format_rtc_time(ts, sizeof(ts));
+    } else {
+        const uint32_t sec = g_reading_total_sec;
+        snprintf(ts, sizeof(ts), "%uh%um", (unsigned)(sec / 3600),
+                 (unsigned)((sec % 3600) / 60));
+    }
+    g_footer_show_rtc = !g_footer_show_rtc;
     int tw = utf8font_measure_text(ts);
     sysmode_draw_footer_text(*g_disp, footer_warning, ts, scr_w - tw - 5,
                              foot_y, scr_w - 5, g_line_h);

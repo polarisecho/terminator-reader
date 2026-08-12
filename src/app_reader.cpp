@@ -1,4 +1,5 @@
 #include "app_reader.h"
+#include "app_launcher.h"
 #include "app_reader_menu.h"
 #include "app_reader_txt.h"
 #include "app_reader_txt_set.h"
@@ -12,10 +13,43 @@
 #include <string.h>
 
 static FASTEPD* g_disp = nullptr;
-static AppMode g_mode = APP_MODE_MENU;
+static AppMode g_mode = APP_MODE_LAUNCHER;
 static uint8_t g_btn_prev = 0x0F;
 static bool g_shift = false;
 static uint32_t g_last_shift_press_ms = 0;
+
+static void return_to_launcher() {
+    menu_reader_close();
+    g_shift = false;
+    app_set_mode(APP_MODE_LAUNCHER);
+    app_launcher_init(*g_disp);
+    app_launcher_show();
+    g_btn_prev = t2_btnReadAll() & 0x0F;
+}
+
+static void folder_up_or_launcher() {
+    if (!menu_reader_up()) return_to_launcher();
+}
+
+static void open_launcher_item(AppLauncherItem item) {
+    switch (item) {
+        case APP_LAUNCHER_FOLDER:
+            app_set_mode(APP_MODE_MENU);
+            menu_reader_open("/");
+            break;
+        case APP_LAUNCHER_READER:
+            Serial.println("APP: reader entry reserved");
+            break;
+        case APP_LAUNCHER_GALLERY:
+            Serial.println("APP: gallery entry reserved");
+            break;
+        case APP_LAUNCHER_SETTINGS:
+            Serial.println("APP: settings entry reserved");
+            break;
+        default:
+            break;
+    }
+}
 
 static void move_reader_chapters_and_leave_shift(int delta) {
     // The chapter page is rendered synchronously. Clear SHIFT first so the
@@ -88,7 +122,7 @@ static void rotate_current_image(int delta) {
 
 void app_reader_init(FASTEPD& disp) {
     g_disp = &disp;
-    g_mode = APP_MODE_MENU;
+    g_mode = APP_MODE_LAUNCHER;
     g_btn_prev = 0x0F;
     g_shift = false;
     clear_current_image();
@@ -97,7 +131,15 @@ void app_reader_init(FASTEPD& disp) {
 
     menu_reader_init(disp, 120, 50, disp.width() - 40, 100);
     if (!menu_reader_is_1bpp()) menu_reader_toggle_mode();
-    menu_reader_open("/");
+    app_launcher_init(disp);
+    app_launcher_show();
+
+    // The key that dismissed the boot screen must not also operate the
+    // launcher after the slow display update finishes.
+    g_btn_prev = t2_btnReadAll() & 0x0F;
+    uint16_t ignored_up = 0;
+    uint16_t ignored_down = 0;
+    t2_btn_capture_take(&ignored_up, &ignored_down);
 
     // 阅读器设置菜单（居中列表，复用主菜单布局参数）
     reader_txt_set_init(disp, 400, 50, disp.width() - 40, 100);
@@ -157,6 +199,7 @@ void app_handle_btn(uint8_t btn_state) {
 
     // ── 圆形 SHIFT/BACK 键 ──
     if (btn_pressed(BTN_BACK, cur, prev)) {
+        if (g_mode == APP_MODE_LAUNCHER) return;
         if (g_mode == APP_MODE_IMAGE) {
             clear_current_image();
             app_set_mode(APP_MODE_MENU);
@@ -194,6 +237,10 @@ void app_handle_btn(uint8_t btn_state) {
     if (btn_pressed(BTN_UP, cur, prev)) {
         Serial.printf("BTN UP  mode=%d shift=%d\n", g_mode, g_shift);
         switch (g_mode) {
+            case APP_MODE_LAUNCHER:
+                app_launcher_select_prev();
+                g_btn_prev = t2_btnReadAll() & 0x0F;
+                break;
             case APP_MODE_IMAGE:
                 rotate_current_image(90);
                 break;
@@ -217,6 +264,10 @@ void app_handle_btn(uint8_t btn_state) {
     if (btn_pressed(BTN_DOWN, cur, prev)) {
         Serial.printf("BTN DOWN mode=%d shift=%d\n", g_mode, g_shift);
         switch (g_mode) {
+            case APP_MODE_LAUNCHER:
+                app_launcher_select_next();
+                g_btn_prev = t2_btnReadAll() & 0x0F;
+                break;
             case APP_MODE_IMAGE:
                 rotate_current_image(-90);
                 break;
@@ -240,6 +291,10 @@ void app_handle_btn(uint8_t btn_state) {
     if (btn_pressed(BTN_OK, cur, prev)) {
         Serial.printf("BTN OK  mode=%d shift=%d\n", g_mode, g_shift);
         switch (g_mode) {
+            case APP_MODE_LAUNCHER:
+                open_launcher_item(app_launcher_selected());
+                g_btn_prev = t2_btnReadAll() & 0x0F;
+                break;
             case APP_MODE_IMAGE:
                 clear_current_image();
                 app_set_mode(APP_MODE_MENU);
@@ -260,12 +315,12 @@ void app_handle_btn(uint8_t btn_state) {
 
             case APP_MODE_MENU:
                 if (g_shift) {
-                    menu_reader_up();
+                    folder_up_or_launcher();
                 } else {
                     int sel = menu_reader_selected_index();
                     int n   = menu_reader_count();
                     if (sel == 0) {
-                        menu_reader_up();
+                        folder_up_or_launcher();
                     } else if (menu_reader_selected_is_dir()) {
                         menu_reader_enter();
                     } else {
@@ -383,7 +438,9 @@ void app_process_captured_buttons() {
         Serial.printf("BTN queued: up=%u down=%u delta=%d mode=%d\n",
                       (unsigned)up, (unsigned)down, delta, (int)g_mode);
 
-        if (g_mode == APP_MODE_MENU) {
+        if (g_mode == APP_MODE_LAUNCHER) {
+            app_launcher_move_selection(delta);
+        } else if (g_mode == APP_MODE_MENU) {
             if (g_shift) menu_reader_goto_page(menu_reader_current_page() + delta);
             else menu_reader_move_selection(delta);
         } else if (g_mode == APP_MODE_READER) {

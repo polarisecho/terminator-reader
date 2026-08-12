@@ -15,6 +15,7 @@
 #include "esp_system.h"
 
 static FASTEPD* g_sys_epd = nullptr;
+static PCF8563_Class* g_sys_rtc = nullptr;
 static bool g_sd_ready = false;
 static bool g_sd_mount_attempted = false;
 static bool g_init_button_down = false;
@@ -108,6 +109,7 @@ void sysmode_handle_btn() {
 
 void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
     g_sys_epd = &epaper;
+    g_sys_rtc = &rtc;
     Serial.begin(115200);
     delay(100);
     Wire.begin(SDA_PIN, SCL_PIN);
@@ -217,6 +219,17 @@ void sysmode_format_footer_battery(char* out, size_t out_size, int mv) {
 #else
     snprintf(out, out_size, "%.2fV", mv / 1000.0f);
 #endif
+}
+
+void sysmode_format_rtc_time(char* out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    if (!g_sys_rtc) {
+        snprintf(out, out_size, "--:--");
+        return;
+    }
+    const RTC_Date now = g_sys_rtc->getDateTime();
+    snprintf(out, out_size, "%02u:%02u",
+             (unsigned)now.hour, (unsigned)now.minute);
 }
 
 bool sysmode_begin_footer_warning(FASTEPD& disp, int footer_y, int mv) {
