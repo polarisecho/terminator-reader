@@ -349,6 +349,18 @@ void utf8font_set_pixel_callback(void (*set_pixel)(int px, int py, uint8_t color
     g_set_pixel = set_pixel;
 }
 
+static int glyph_render_rows(const FontIndexHeader* hdr,
+                             const GlyphInfo* gi, int bytes_per_row) {
+    if (!hdr || !gi || bytes_per_row <= 0 ||
+        gi->glyph_offset_height >= hdr->glyph_height) {
+        return 0;
+    }
+    const int layout_rows =
+        (int)hdr->glyph_height - (int)gi->glyph_offset_height;
+    const int stored_rows = (int)gi->data_size / bytes_per_row;
+    return min(layout_rows, stored_rows);
+}
+
 // 通过回调绘制单个字形（4bpp 灰度值 0..15）
 uint8_t utf8font_draw_glyph(uint16_t cp, int x, int y, void (*set_pixel)(int px, int py, uint8_t color)) {
     if (!set_pixel) return 0;
@@ -364,8 +376,8 @@ uint8_t utf8font_draw_glyph(uint16_t cp, int x, int y, void (*set_pixel)(int px,
     }
 
     int w = gi->glyph_width;
-    int h = hdr->glyph_height;
     int bytes_per_row = (w + 1) / 2;
+    int h = glyph_render_rows(hdr, gi, bytes_per_row);
     for (int row = 0; row < h; row++) {
         const uint8_t* p = buf + row * bytes_per_row;
         for (int col = 0; col < w; col++) {
@@ -450,8 +462,8 @@ uint8_t utf8font_draw_glyph_4bpp(uint16_t cp, int x, int y,
     }
 
     int w = gi->glyph_width;
-    int h = hdr->glyph_height;
     int src_pitch = (w + 1) / 2;
+    int h = glyph_render_rows(hdr, gi, src_pitch);
     int native_w = (g_native_width > 0) ? g_native_width : buf_w;
     int dst_pitch = (native_w + 1) / 2;
 
@@ -522,7 +534,7 @@ uint8_t utf8font_draw_glyph_1bpp(uint16_t cp, int x, int y,
     }
 
     int w = gi->glyph_width;
-    int h = hdr->glyph_height;
+    int h = glyph_render_rows(hdr, gi, (w + 1) / 2);
     int src_pitch = (w + 1) / 2;       // 源数据：4bpp，2像素/字节
     int native_w = (g_native_width > 0) ? g_native_width : buf_w;
     int dst_pitch = (native_w + 7) / 8;   // 目标缓冲：1bpp，8像素/字节
@@ -641,11 +653,12 @@ static uint8_t utf8font_draw_glyph_inverted_buf(uint16_t cp, int x, int y,
     const int mode = g_get_mode ? g_get_mode() : 3;
     const int native_w = (g_native_width > 0) ? g_native_width : buf_w;
     const int src_pitch = (gi->glyph_width + 1) / 2;
+    const int render_rows = glyph_render_rows(hdr, gi, src_pitch);
     const int dst_pitch = mode == 1
         ? (native_w + 7) / 8
         : (native_w + 1) / 2;
 
-    for (int row = 0; row < hdr->glyph_height; ++row) {
+    for (int row = 0; row < render_rows; ++row) {
         const int py = y + row + gi->glyph_offset_height;
         if (py < 0 || py >= buf_h) continue;
         const uint8_t* src = glyph_buf + row * src_pitch;
