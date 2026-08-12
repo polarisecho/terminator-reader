@@ -268,6 +268,10 @@ class FASTEPD
     // grayscale pixels, which partialUpdate() would misread as old 1bpp state.
     void begin1bppOverlay(uint8_t currentColor = BBEP_WHITE,
                           uint8_t previousColor = BBEP_WHITE);
+    // Declare a logical rectangle that was physically black in the preceding
+    // 4bpp update. Unregistered pixels are assumed white. Both 1bpp planes are
+    // seeded identically, so later overlay drawing creates correct transitions.
+    void seed1bppOverlayBlackRect(int x, int y, int w, int h);
     void invertRect(int x, int y, int w, int h);
     void drawRoundRect(int x, int y, int w, int h, int r, uint8_t color);
     void fillRoundRect(int x, int y, int w, int h, int r, uint8_t color);

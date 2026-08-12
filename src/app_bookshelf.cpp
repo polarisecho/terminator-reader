@@ -38,6 +38,7 @@ int g_capacity = 0;
 int g_selected = 0;
 int g_page = 0;
 int g_tab = 1;
+int g_tab_cursor = 1;
 Focus g_focus = FOCUS_BOOK;
 
 constexpr int kColumns = 3;
@@ -46,6 +47,8 @@ constexpr int kPerPage = kColumns * kRows;
 constexpr int kMarginX = 120;
 constexpr int kHeaderY = 50;
 constexpr int kTabH = 105;
+constexpr int kTabStripLeft = 220;
+constexpr int kTabStripTop = 20;
 constexpr int kBackY = 190;
 constexpr int kBackH = 100;
 constexpr int kGridY = 380;
@@ -76,12 +79,14 @@ int card_x(int visible_index) {
 int card_y(int visible_index) {
     return kGridY + (visible_index / kColumns) * kRowStep;
 }
-int tab_center(int tab) { return screen_w() * (tab + 1) / 4; }
+int tab_strip_right() { return screen_w() - kTabStripLeft; }
 int tab_width(int tab) {
     (void)tab;
-    return 300;
+    return (tab_strip_right() - kTabStripLeft) / 3;
 }
-int tab_left(int tab) { return tab_center(tab) - tab_width(tab) / 2; }
+int tab_left(int tab) { return kTabStripLeft + tab * tab_width(tab); }
+int tab_center(int tab) { return tab_left(tab) + tab_width(tab) / 2; }
+int tab_strip_bottom() { return kTabStripTop + kTabH; }
 
 bool ensure_dir(const char* path) {
     struct stat st = {};
@@ -126,6 +131,11 @@ bool grow_books() {
 int compare_books(const void* a, const void* b) {
     const BookEntry* lhs = static_cast<const BookEntry*>(a);
     const BookEntry* rhs = static_cast<const BookEntry*>(b);
+    if (lhs->open_order && rhs->open_order &&
+        lhs->open_order != rhs->open_order)
+        return lhs->open_order < rhs->open_order ? 1 : -1;
+    if (lhs->opened_at != rhs->opened_at)
+        return lhs->opened_at < rhs->opened_at ? 1 : -1;
     if (lhs->open_order != rhs->open_order)
         return lhs->open_order < rhs->open_order ? 1 : -1;
     if (lhs->modified != rhs->modified)
@@ -157,6 +167,22 @@ bool scan_tab() {
         if (!reader_storage_book_id(book.path, &numeric, book.id)) continue;
         book.open_order = reader_storage_open_order_load(book.id);
         book.opened_at = reader_storage_open_time_load(book.id);
+        if (!book.opened_at) {
+            char state_path[544];
+            snprintf(state_path, sizeof(state_path),
+                     "/sdcard/t2/data/books/%s/state.bin", book.id);
+            struct stat state_st = {};
+            if (stat(state_path, &state_st) == 0 && state_st.st_mtime > 0)
+                book.opened_at = static_cast<uint64_t>(state_st.st_mtime);
+        }
+        // FAT timestamps on old cards can carry a bogus year. Do not present
+        // those as a decades-old reading event; a real open will replace this
+        // fallback with an RTC timestamp in opened.bin.
+        const uint64_t now = sysmode_rtc_timestamp();
+        const uint64_t ten_years = 10ULL * 365ULL * 86400ULL;
+        if (!now || book.opened_at > now ||
+            now - book.opened_at > ten_years)
+            book.opened_at = 0;
         book.modified = static_cast<int64_t>(st.st_mtime);
         book.epub = epub;
         ++g_count;
@@ -261,34 +287,30 @@ void draw_cover(const BookEntry& book, int x, int y) {
 }
 
 void draw_tabs() {
+    const FontIndexHeader* font = utf8font_header();
+    const int font_h = font ? font->glyph_height : 80;
+    const int text_y = kTabStripTop + max(0, (kTabH - font_h) / 2);
     for (int i = 0; i < 3; ++i) {
         const int text_w = utf8font_measure_text(kTabLabels[i]);
         const int text_x = tab_center(i) - text_w / 2;
         if (i == g_tab) {
-            g_disp->fillRect(tab_left(i), kHeaderY - 5, tab_width(i), kTabH,
+            g_disp->fillRect(tab_left(i) + 2, kTabStripTop,
+                             tab_width(i) - 4, kTabH,
                              BBEP_BLACK);
             utf8font_drawSingleLine_inverted_buf(
-                kTabLabels[i], text_x, kHeaderY,
-                tab_left(i) + tab_width(i), kTabH,
+                kTabLabels[i], text_x, text_y,
+                tab_left(i) + tab_width(i), font_h,
                 g_disp->currentBuffer(), screen_w(), screen_h());
         } else {
-            utf8font_drawSingleLine_buf(kTabLabels[i], text_x, kHeaderY,
-                                        tab_left(i) + tab_width(i), kTabH,
+            utf8font_drawSingleLine_buf(kTabLabels[i], text_x, text_y,
+                                        tab_left(i) + tab_width(i), font_h,
                                         g_disp->currentBuffer(), screen_w(),
                                         screen_h());
         }
     }
-    for (int i = 0; i < 2; ++i) {
-        const int x = (tab_center(i) + tab_center(i + 1)) / 2;
-        g_disp->fillRect(x - 1, kHeaderY - 5, 2, kTabH, BBEP_BLACK);
-    }
 }
 
 void draw_back_row() {
-    g_disp->fillRect(kMarginX, kBackY, screen_w() - 2 * kMarginX, 2,
-                     BBEP_BLACK);
-    g_disp->fillRect(kMarginX, kBackY + kBackH - 2,
-                     screen_w() - 2 * kMarginX, 2, BBEP_BLACK);
     const char* label = "返回";
     const int width = utf8font_measure_text(label);
     const FontIndexHeader* font = utf8font_header();
@@ -298,6 +320,12 @@ void draw_back_row() {
                                 screen_w() - kMarginX, font_h,
                                 g_disp->currentBuffer(), screen_w(),
                                 screen_h());
+    // Draw the rules last. Glyph bitmaps include white background pixels and
+    // can otherwise erase a rule when font offsets touch the row boundary.
+    g_disp->fillRect(kMarginX, kBackY, screen_w() - 2 * kMarginX, 2,
+                     BBEP_BLACK);
+    g_disp->fillRect(kMarginX, kBackY + kBackH - 2,
+                     screen_w() - 2 * kMarginX, 2, BBEP_BLACK);
 }
 
 void format_opened_ago(uint64_t opened_at, char* out, size_t out_size) {
@@ -379,11 +407,11 @@ void draw_focus(uint8_t color) {
             g_disp->drawRect(x + inset, kBackY + 8 + inset,
                              w - inset * 2, kBackH - 16 - inset * 2, color);
     } else if (g_focus == FOCUS_TAB) {
-        const int x = tab_left(g_tab) - 10;
+        const int x = tab_left(g_tab_cursor) + 10;
         for (int inset = 0; inset < kSelectionWidth; ++inset)
-            g_disp->drawRect(x + inset, kHeaderY - 15 + inset,
-                             tab_width(g_tab) + 20 - inset * 2,
-                             kTabH + 20 - inset * 2, color);
+            g_disp->drawRect(x + inset, kTabStripTop + 8 + inset,
+                             tab_width(g_tab_cursor) - 20 - inset * 2,
+                             kTabH - 16 - inset * 2, color);
     }
 }
 
@@ -410,9 +438,15 @@ void focus_bounds(Focus focus, int selected, int page, int* left, int* right) {
         *left = kMarginX;
         *right = screen_w() - kMarginX;
     } else {
-        *left = tab_left(g_tab) - 10;
-        *right = tab_left(g_tab) + tab_width(g_tab) + 10;
+        *left = tab_left(g_tab_cursor) + 10;
+        *right = tab_left(g_tab_cursor) + tab_width(g_tab_cursor) - 10;
     }
+}
+
+uint8_t focus_frame_color(bool visible) {
+    if (g_focus == FOCUS_TAB && g_tab_cursor == g_tab)
+        return visible ? BBEP_WHITE : BBEP_BLACK;
+    return visible ? BBEP_BLACK : BBEP_WHITE;
 }
 
 void refresh_focus(Focus old_focus, int old_selected, int old_page) {
@@ -423,11 +457,32 @@ void refresh_focus(Focus old_focus, int old_selected, int old_page) {
     int current_selected = g_selected;
     int current_page = g_page;
     g_focus = old_focus; g_selected = old_selected; g_page = old_page;
-    draw_focus(BBEP_WHITE);
+    draw_focus(focus_frame_color(false));
     g_focus = current_focus; g_selected = current_selected; g_page = current_page;
-    draw_focus(BBEP_BLACK);
+    draw_focus(focus_frame_color(true));
     focus_bounds(g_focus, g_selected, g_page, &l1, &r1);
     partial_logical_x(min(l0, l1), max(r0, r1));
+}
+
+void refresh_tab_cursor(int old_cursor) {
+    const int current = g_tab_cursor;
+    g_disp->setMode(BB_MODE_1BPP);
+    g_tab_cursor = old_cursor;
+    draw_focus(old_cursor == g_tab ? BBEP_BLACK : BBEP_WHITE);
+    const int old_left = tab_left(old_cursor) + 10;
+    const int old_right = tab_left(old_cursor) + tab_width(old_cursor) - 10;
+    g_tab_cursor = current;
+    draw_focus(current == g_tab ? BBEP_WHITE : BBEP_BLACK);
+    const int new_left = tab_left(current) + 10;
+    const int new_right = tab_left(current) + tab_width(current) - 10;
+    if (app_is_shift()) {
+        const int line_y = tab_strip_bottom() + 8;
+        g_disp->fillRect(tab_left(old_cursor) + 20, line_y,
+                         tab_width(old_cursor) - 40, 7, BBEP_WHITE);
+        g_disp->fillRect(tab_left(current) + 20, line_y,
+                         tab_width(current) - 40, 7, BBEP_BLACK);
+    }
+    partial_logical_x(min(old_left, new_left), max(old_right, new_right));
 }
 
 void draw_page_4bpp() {
@@ -469,13 +524,20 @@ void refresh_full() {
     draw_page_4bpp();
     g_disp->fullUpdate(false, false);
     g_disp->begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
-    draw_focus(BBEP_BLACK);
+    // The active tab was physically rendered as a black 4bpp rectangle. Seed
+    // that small known region into both 1bpp planes so the first white focus
+    // frame produces a real black->white partial transition.
+    g_disp->seed1bppOverlayBlackRect(tab_left(g_tab) + 2, kTabStripTop,
+                                     tab_width(g_tab) - 4, kTabH);
+    draw_focus(focus_frame_color(true));
     int left, right;
     focus_bounds(g_focus, g_selected, g_page, &left, &right);
     if (app_is_shift() && g_focus == FOCUS_TAB) {
-        const int mode_left = tab_left(0) - 10;
-        const int mode_right = tab_left(2) + tab_width(2) + 10;
-        g_disp->fillRect(mode_left, 20, mode_right - mode_left, 7,
+        const int mode_left = tab_left(g_tab_cursor) + 20;
+        const int mode_right = tab_left(g_tab_cursor) +
+                               tab_width(g_tab_cursor) - 20;
+        g_disp->fillRect(mode_left, tab_strip_bottom() + 8,
+                         mode_right - mode_left, 7,
                          BBEP_BLACK);
         left = min(left, mode_left);
         right = max(right, mode_right);
@@ -485,9 +547,10 @@ void refresh_full() {
     if (app_is_shift()) sysmode_refresh_shift_indicator(*g_disp);
 }
 
-void switch_tab(int delta) {
-    if (!delta) return;
-    g_tab = ((g_tab + delta) % 3 + 3) % 3;
+void switch_tab_to(int tab) {
+    if (tab < 0 || tab > 2 || tab == g_tab) return;
+    g_tab = tab;
+    g_tab_cursor = tab;
     g_selected = 0;
     g_page = 0;
     scan_tab();
@@ -501,6 +564,7 @@ void app_bookshelf_init(FASTEPD& disp) { g_disp = &disp; }
 bool app_bookshelf_open() {
     if (!g_disp) return false;
     g_tab = 1;
+    g_tab_cursor = g_tab;
     g_selected = 0;
     g_page = 0;
     g_focus = FOCUS_BOOK;
@@ -541,6 +605,11 @@ void app_bookshelf_move_horizontal(int delta) {
         if (g_count == 0) { g_focus = FOCUS_BACK; refresh_full(); return; }
         const int old_selected = g_selected;
         const int old_page = g_page;
+        if (delta < 0 && g_selected == 0) {
+            g_focus = FOCUS_BACK;
+            refresh_focus(FOCUS_BOOK, old_selected, old_page);
+            return;
+        }
         g_selected = ((g_selected + delta) % g_count + g_count) % g_count;
         g_page = g_selected / kPerPage;
         if (g_page != old_page) refresh_full();
@@ -548,6 +617,7 @@ void app_bookshelf_move_horizontal(int delta) {
     } else if (g_focus == FOCUS_BACK) {
         const Focus old = g_focus;
         g_focus = delta < 0 ? FOCUS_TAB : FOCUS_BOOK;
+        if (g_focus == FOCUS_TAB) g_tab_cursor = g_tab;
         if (g_focus == FOCUS_BOOK && g_count == 0) g_focus = FOCUS_BACK;
         refresh_focus(old, g_selected, g_page);
     } else if (!app_is_shift() && delta > 0) {
@@ -560,7 +630,9 @@ void app_bookshelf_move_horizontal(int delta) {
 bool app_bookshelf_move_vertical(int delta) {
     if (!delta || !g_disp) return false;
     if (g_focus == FOCUS_TAB) {
-        switch_tab(delta);
+        const int old_cursor = g_tab_cursor;
+        g_tab_cursor = ((g_tab_cursor + delta) % 3 + 3) % 3;
+        if (g_tab_cursor != old_cursor) refresh_tab_cursor(old_cursor);
         return false;
     }
     if (g_focus != FOCUS_BOOK || g_count == 0) return false;
@@ -586,19 +658,26 @@ bool app_bookshelf_move_vertical(int delta) {
 void app_bookshelf_shift_changed(bool enabled) {
     if (!g_disp) return;
     if (g_focus == FOCUS_TAB) {
-        const int x0 = tab_left(0) - 10;
-        const int x1 = tab_left(2) + tab_width(2) + 10;
+        const int x0 = tab_left(g_tab_cursor) + 20;
+        const int x1 = tab_left(g_tab_cursor) + tab_width(g_tab_cursor) - 20;
         g_disp->setMode(BB_MODE_1BPP);
-        g_disp->fillRect(x0, 20, x1 - x0, 7, BBEP_WHITE);
-        if (enabled) g_disp->fillRect(x0, 20, x1 - x0, 7, BBEP_BLACK);
-        partial_logical_x(x0, x1);
+        g_disp->fillRect(kTabStripLeft, tab_strip_bottom() + 8,
+                         tab_strip_right() - kTabStripLeft, 7, BBEP_WHITE);
+        if (enabled)
+            g_disp->fillRect(x0, tab_strip_bottom() + 8,
+                             x1 - x0, 7, BBEP_BLACK);
+        partial_logical_x(kTabStripLeft, tab_strip_right());
     }
     sysmode_refresh_shift_indicator(*g_disp);
 }
 
 BookshelfEnterResult app_bookshelf_enter() {
     if (g_focus == FOCUS_BACK) return BOOKSHELF_RETURN;
-    if (g_focus == FOCUS_TAB) return BOOKSHELF_STAY;
+    if (g_focus == FOCUS_TAB) {
+        if (g_tab_cursor != g_tab) switch_tab_to(g_tab_cursor);
+        // Confirming the already active tab is deliberately a reserved no-op.
+        return BOOKSHELF_STAY;
+    }
     return g_count > 0 ? BOOKSHELF_OPEN_BOOK : BOOKSHELF_STAY;
 }
 

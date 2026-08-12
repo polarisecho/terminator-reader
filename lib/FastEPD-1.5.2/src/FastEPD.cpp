@@ -64,6 +64,21 @@ void FASTEPD::begin1bppOverlay(uint8_t currentColor, uint8_t previousColor)
     bbepBegin1bppOverlay(&_state, currentColor, previousColor);
 }
 
+void FASTEPD::seed1bppOverlayBlackRect(int x, int y, int w, int h)
+{
+    if (_state.mode != BB_MODE_1BPP || !_state.pCurrent ||
+        !_state.pPrevious || w <= 0 || h <= 0) return;
+
+    // Use the normal rotation-aware rasterizer for both planes. pPrevious is
+    // embedded in the second half of the allocation, but temporarily making
+    // it the draw target is safe and avoids a full 1bpp-plane copy.
+    bbepRectangle(&_state, x, y, x + w - 1, y + h - 1, BBEP_BLACK, 1);
+    uint8_t* current = _state.pCurrent;
+    _state.pCurrent = _state.pPrevious;
+    bbepRectangle(&_state, x, y, x + w - 1, y + h - 1, BBEP_BLACK, 1);
+    _state.pCurrent = current;
+}
+
 int FASTEPD::setCustomMatrix(const uint8_t *pMatrix, size_t matrix_size)
 {
     return bbepSetCustomMatrix(&_state, pMatrix, matrix_size);

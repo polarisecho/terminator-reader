@@ -89,6 +89,11 @@ static int bookmark_field_w() { return utf8font_measure_text("00000"); }
 static int bookmark_value_left() {
     return bookmark_value_right() - bookmark_field_w();
 }
+static bool bookmark_is_current(int slot) {
+    return slot >= 0 && slot < READER_BOOKMARK_COUNT &&
+           reader_document_bookmark_page(slot) ==
+               reader_document_current_page();
+}
 static int action_right() {
     int text_w = utf8font_measure_text("读取");
     int overwrite_w = utf8font_measure_text("覆盖");
@@ -369,6 +374,13 @@ static void render_bookmark_panel() {
         snprintf(label, sizeof(label), "书签%d：", i + 1);
         utf8font_drawSentance_buf(label, bookmark_x(), bookmark_y(i + 1),
                                   bookmark_value_right(), g_line_h, buf, w, h);
+        if (bookmark_is_current(i)) {
+            const int marker_x = bookmark_x() + utf8font_measure_text(label) + 10;
+            utf8font_drawSingleLine_buf("（当前）", marker_x,
+                                        bookmark_y(i + 1),
+                                        bookmark_value_left() - 10,
+                                        g_line_h, buf, w, h);
+        }
 
         if (page >= 0) snprintf(page_text, sizeof(page_text), "%d", page + 1);
         else strncpy(page_text, "--", sizeof(page_text));
@@ -668,7 +680,11 @@ TxtSetAction reader_txt_set_move_selection(int delta) {
 
     if (g_view == TXT_SET_VIEW_BOOKMARK_ACTION) {
         if (delta < 0) {
-            if (g_action_slot >= 0 && reader_document_bookmark_jump(g_action_slot)) {
+            if (bookmark_is_current(g_action_slot)) {
+                Serial.printf("txt_set: bookmark %d already current; read ignored\n",
+                              g_action_slot + 1);
+            } else if (g_action_slot >= 0 &&
+                       reader_document_bookmark_jump(g_action_slot)) {
                 reset_view_state();
                 return TXT_SET_BOOKMARK_READ;
             }
@@ -717,7 +733,10 @@ TxtSetAction reader_txt_set_enter() {
     }
     if (g_view == TXT_SET_VIEW_BOOKMARKS) {
         if (g_bookmark_select == 0) close_bookmark_panel();
-        else open_bookmark_action();
+        else if (bookmark_is_current(g_bookmark_select - 1)) {
+            Serial.printf("txt_set: bookmark %d is current; enter ignored\n",
+                          g_bookmark_select);
+        } else open_bookmark_action();
         return TXT_SET_NONE;
     }
 

@@ -24,10 +24,17 @@ static uint8_t g_btn_prev = 0x0F;
 static bool g_shift = false;
 static uint32_t g_last_shift_press_ms = 0;
 static AppMode g_reader_return_mode = APP_MODE_MENU;
+static AppMode g_file_set_return_mode = APP_MODE_MENU;
 
 static void close_file_set(bool reload_directory) {
     file_set_close();
     g_shift = false;
+    if (g_file_set_return_mode == APP_MODE_BOOKSHELF) {
+        app_set_mode(APP_MODE_BOOKSHELF);
+        app_bookshelf_refresh();
+        g_btn_prev = t2_btnReadAll() & 0x0F;
+        return;
+    }
     app_set_mode(APP_MODE_MENU);
     if (reload_directory) {
         char path[512];
@@ -427,6 +434,7 @@ void app_handle_btn(uint8_t btn_state) {
                 menu_reader_refresh();
                 break;
             case APP_MODE_READER:
+                g_shift = false;
                 reader_document_set_reading_active(false);
                 app_set_mode(APP_MODE_BOOK_SET);
                 reader_txt_set_open();
@@ -445,6 +453,16 @@ void app_handle_btn(uint8_t btn_state) {
                 break;
 
             case APP_MODE_BOOKSHELF: {
+                if (g_shift) {
+                    const char* selected = app_bookshelf_selected_path();
+                    if (selected && selected[0]) {
+                        g_shift = false;
+                        g_file_set_return_mode = APP_MODE_BOOKSHELF;
+                        app_set_mode(APP_MODE_FILE_SET);
+                        if (!file_set_open(selected)) close_file_set(false);
+                        break;
+                    }
+                }
                 const BookshelfEnterResult result = app_bookshelf_enter();
                 if (result == BOOKSHELF_RETURN) {
                     app_bookshelf_close();
@@ -478,6 +496,7 @@ void app_handle_btn(uint8_t btn_state) {
                         char full[544];
                         snprintf(full, sizeof(full), "/sdcard%s", selected);
                         g_shift = false;
+                        g_file_set_return_mode = APP_MODE_MENU;
                         app_set_mode(APP_MODE_FILE_SET);
                         if (!file_set_open(full)) close_file_set(false);
                     } else {
