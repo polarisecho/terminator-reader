@@ -58,6 +58,12 @@ void FASTEPD::backupPlane(void)
     bbepBackupPlane(&_state);
 }
 
+void FASTEPD::begin1bppOverlay(uint8_t currentColor, uint8_t previousColor)
+{
+    bbepSetMode(&_state, BB_MODE_1BPP);
+    bbepBegin1bppOverlay(&_state, currentColor, previousColor);
+}
+
 int FASTEPD::setCustomMatrix(const uint8_t *pMatrix, size_t matrix_size)
 {
     return bbepSetCustomMatrix(&_state, pMatrix, matrix_size);

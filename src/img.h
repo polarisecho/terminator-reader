@@ -16,6 +16,11 @@ void img_set_force_linear_gray(bool enabled);
 // Scale small images up as well as large images down, preserving aspect ratio.
 void img_set_force_fullscreen(bool enabled);
 
+// Restrict aspect-fit rendering to a logical screen rectangle. This is used
+// by small 4bpp UI previews; clear it after drawing.
+void img_set_target_rect(int x, int y, int width, int height);
+void img_clear_target_rect();
+
 // Restore the last cached orientation for this image. The payload itself is
 // still validated by img_show_*_cached() before display.
 bool img_restore_cached_rotation(FASTEPD& disp, const char* img_path);

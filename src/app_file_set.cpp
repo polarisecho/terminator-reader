@@ -3,6 +3,7 @@
 #include "btn.h"
 #include "epub_metadata.h"
 #include "FastEPD.h"
+#include "img.h"
 #include "reader_storage.h"
 #include "sysmode.h"
 #include "utf8font.h"
@@ -44,6 +45,8 @@ char g_name[256] = {};
 char g_book_id[17] = {};
 EpubMetadata g_metadata = {};
 bool g_metadata_loaded = false;
+char g_thumbnail_path[544] = {};
+bool g_bar_plane_ready = false;
 
 void render_confirm_panel();
 
@@ -51,12 +54,20 @@ int screen_w() { return g_disp->width(); }
 int screen_h() { return g_disp->height(); }
 int bar_x() { return g_x - 80; }
 int bar_w() { return g_line_h * 4 / 5; }
-// Leave two completely empty rows between the title and "取消".
-int item_y(int item) { return g_y + (item + 3) * g_line_h; }
+// Keep the action list below the framed cover with a visible gap.
+int item_y(int item) { return g_y + (item + 10) * g_line_h; }
 int info_left() { return min(g_right - 700, g_x + 650); }
 int info_top() { return g_y + 2 * g_line_h; }
 int info_bottom() { return min(screen_h() - 2 * g_line_h,
                                screen_h() - 2 * g_line_h); }
+int thumbnail_frame_left() { return bar_x(); }
+int thumbnail_frame_top() { return info_top(); }
+int thumbnail_frame_width() {
+    return min(5 * g_line_h,
+               info_left() - 50 - thumbnail_frame_left() - 10);
+}
+int thumbnail_frame_height() { return thumbnail_frame_width() * 4 / 3; }
+constexpr int kThumbnailFrame = 2;
 // After the last normal menu row, leave two empty rows before the popup.
 int confirm_top() { return item_y(ITEM_DELETE_ALL) + 3 * g_line_h; }
 
@@ -74,8 +85,16 @@ void draw_bar(int item, uint8_t color) {
 
 void refresh_bar() {
     t2_btn_capture_begin();
-    g_disp->setMode(BB_MODE_1BPP);
-    draw_bar(g_previous, BBEP_WHITE);
+    if (!g_bar_plane_ready) {
+        // Both planes share the 4bpp allocation. Reset current AND previous on
+        // the first transition; clearing current alone leaves grayscale bytes
+        // in the partial-update comparison plane.
+        g_disp->begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
+        g_bar_plane_ready = true;
+    } else {
+        g_disp->setMode(BB_MODE_1BPP);
+        draw_bar(g_previous, BBEP_WHITE);
+    }
     draw_bar(g_selected, BBEP_BLACK);
     int start, end;
     if (g_disp->getRotation() == 0) {
@@ -228,8 +247,46 @@ void render_menu() {
                                   g_line_h, g_disp->currentBuffer(),
                                   screen_w(), screen_h());
     }
-    draw_bar(g_selected, BBEP_BLACK);
     draw_footer(g_name);
+}
+
+void render_thumbnail() {
+    if (!g_thumbnail_path[0]) return;
+    const int frame_x = thumbnail_frame_left();
+    const int frame_y = thumbnail_frame_top();
+    const int frame_w = thumbnail_frame_width();
+    const int frame_h = thumbnail_frame_height();
+    const int box_x = frame_x + kThumbnailFrame;
+    const int top = frame_y + kThumbnailFrame;
+    const int box_w = frame_w - 2 * kThumbnailFrame;
+    const int box_h = frame_h - 2 * kThumbnailFrame;
+    if (box_w <= 0 || box_h <= 0) return;
+
+    const int old_rotation = img_get_rotation();
+    img_set_rotation(90);
+    // Use the normal nonlinear image gray mapping for stronger perceived
+    // contrast on the large e-paper panel.
+    img_set_force_linear_gray(false);
+    // Covers are normally larger than this box. Disabling the small-image
+    // fullscreen fallback also prevents its whole-screen upscale pass.
+    img_set_force_fullscreen(false);
+    img_set_target_rect(box_x, top, box_w, box_h);
+    const char* ext = strrchr(g_thumbnail_path, '.');
+    const bool ok = ext && strcasecmp(ext, ".png") == 0
+        ? img_show_png_cached(*g_disp, g_thumbnail_path)
+        : img_show_jpg_cached(*g_disp, g_thumbnail_path);
+    img_clear_target_rect();
+    img_set_force_fullscreen(true);
+    img_set_force_linear_gray(false);
+    img_set_rotation(old_rotation);
+    for (int inset = 0; inset < kThumbnailFrame; ++inset)
+        g_disp->drawRect(frame_x + inset, frame_y + inset,
+                         frame_w - inset * 2, frame_h - inset * 2,
+                         BBEP_BLACK);
+    Serial.printf("file-set: thumbnail render path=%s status=%s frame=%d,%d "
+                  "%dx%d image-box=%dx%d\n", g_thumbnail_path,
+                  ok ? "ok" : "fail", frame_x, frame_y, frame_w, frame_h,
+                  box_w, box_h);
 }
 
 void render_info_panel() {
@@ -350,14 +407,21 @@ void render_confirm_panel() {
 
 void refresh_full() {
     t2_btn_capture_begin();
+    g_disp->setMode(BB_MODE_4BPP);
+    g_bar_plane_ready = false;
     g_disp->clearWhite(false);
-    g_disp->setMode(BB_MODE_1BPP);
+    g_disp->setMode(BB_MODE_4BPP);
     render_menu();
+    render_thumbnail();
     if (g_info_visible) render_info_panel();
     if (g_confirm_visible) render_confirm_panel();
     g_disp->fullUpdate(false, false);
     g_disp->backupPlane();
     t2_btn_capture_end();
+    // Keep the selector out of the 4bpp page. Only after the full refresh has
+    // completed, draw it in 1bpp and issue the narrow local update.
+    g_previous = g_selected;
+    refresh_bar();
 }
 
 bool path_is_under(const char* path, const char* root) {
@@ -404,6 +468,46 @@ bool delete_cache() {
 bool ensure_dir(const char* path) {
     struct stat st = {};
     return stat(path, &st) == 0 ? S_ISDIR(st.st_mode) : mkdir(path, 0755) == 0;
+}
+
+bool prepare_thumbnail() {
+    g_thumbnail_path[0] = 0;
+    if (!is_epub() || !g_book_id[0]) return false;
+    if (!ensure_dir("/sdcard/temp") ||
+        !ensure_dir("/sdcard/temp/reader")) return false;
+    char cache_dir[544];
+    const int dir_n = snprintf(cache_dir, sizeof(cache_dir),
+                               "/sdcard/temp/reader/%s", g_book_id);
+    if (dir_n <= 0 || (size_t)dir_n >= sizeof(cache_dir) ||
+        !ensure_dir(cache_dir)) return false;
+    char stem[544];
+    const int preview_w = thumbnail_frame_width() - 2 * kThumbnailFrame;
+    const int preview_h = thumbnail_frame_height() - 2 * kThumbnailFrame;
+    // Include the target size in the source/cache key. A firmware layout
+    // change must not restore an older, smaller rendered rectangle.
+    const int stem_n = snprintf(stem, sizeof(stem),
+                                "%s/cover-thumb-%dx%d", cache_dir,
+                                preview_w, preview_h);
+    if (stem_n <= 0 || (size_t)stem_n >= sizeof(stem)) return false;
+
+    const char* extensions[] = {".jpg", ".png"};
+    for (const char* extension : extensions) {
+        const int n = snprintf(g_thumbnail_path, sizeof(g_thumbnail_path),
+                               "%s%s", stem, extension);
+        struct stat st = {};
+        if (n > 0 && (size_t)n < sizeof(g_thumbnail_path) &&
+            stat(g_thumbnail_path, &st) == 0 && S_ISREG(st.st_mode)) {
+            Serial.printf("file-set: thumbnail source cache HIT %s\n",
+                          g_thumbnail_path);
+            return true;
+        }
+    }
+    g_thumbnail_path[0] = 0;
+    const bool ok = epub_cover_extract(g_path, stem, g_thumbnail_path,
+                                       sizeof(g_thumbnail_path));
+    Serial.printf("file-set: thumbnail source extract status=%s\n",
+                  ok ? "ok" : "fail");
+    return ok;
 }
 
 bool move_to(const char* folder) {
@@ -466,13 +570,16 @@ bool file_set_open(const char* full_path) {
     g_info_visible = false;
     g_confirm_visible = false;
     g_metadata_loaded = false;
+    g_bar_plane_ready = false;
     memset(&g_metadata, 0, sizeof(g_metadata));
+    prepare_thumbnail();
     refresh_full();
     return true;
 }
 
 void file_set_close() {
     g_path[0] = g_name[0] = g_book_id[0] = 0;
+    g_thumbnail_path[0] = 0;
     g_info_visible = false;
     g_confirm_visible = false;
 }

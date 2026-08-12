@@ -2225,4 +2225,19 @@ void bbepBackupPlane(FASTEPDSTATE *pState)
     int iSize = (pState->native_width/8) * pState->native_height;
     memcpy(pState->pPrevious, pState->pCurrent, iSize);
 }
+
+// Prepare the two 1bpp planes without touching the panel. This is specifically
+// for an overlay drawn after a 4bpp full update: the comparison plane aliases
+// valid grayscale framebuffer storage, so it must be explicitly reset before
+// bbepPartialUpdate() can interpret it as packed 1bpp history.
+void bbepBegin1bppOverlay(FASTEPDSTATE *pState, uint8_t currentColor,
+                          uint8_t previousColor)
+{
+    if (!pState || !pState->pCurrent || !pState->pPrevious) return;
+    const int size = (pState->native_width / 8) * pState->native_height;
+    const uint8_t current = currentColor == BBEP_WHITE ? 0xff : 0x00;
+    const uint8_t previous = previousColor == BBEP_WHITE ? 0xff : 0x00;
+    memset(pState->pCurrent, current, size);
+    memset(pState->pPrevious, previous, size);
+}
 #endif // __BB_EP__

@@ -263,6 +263,11 @@ class FASTEPD
     int setRotation(int iAngle);
     int getRotation(void) { return _state.rotation;}
     void backupPlane(void);
+    // Initialize both packed 1bpp planes after a 4bpp frame. pPrevious shares
+    // the second half of the grayscale allocation and otherwise still holds
+    // grayscale pixels, which partialUpdate() would misread as old 1bpp state.
+    void begin1bppOverlay(uint8_t currentColor = BBEP_WHITE,
+                          uint8_t previousColor = BBEP_WHITE);
     void invertRect(int x, int y, int w, int h);
     void drawRoundRect(int x, int y, int w, int h, int r, uint8_t color);
     void fillRoundRect(int x, int y, int w, int h, int r, uint8_t color);

@@ -18,6 +18,9 @@ static int g_img_rotation = 0;
 static bool g_force_linear_gray = false;
 // Small images use the same aspect-fit policy as large images by default.
 static bool g_force_fullscreen = true;
+static bool g_target_rect_enabled = false;
+static int g_target_x = 0, g_target_y = 0;
+static int g_target_w = 0, g_target_h = 0;
 
 void img_set_rotation(int rot) {
     rot = ((rot % 360) + 360) % 360;
@@ -29,6 +32,16 @@ void img_set_force_linear_gray(bool enabled) {
 }
 void img_set_force_fullscreen(bool enabled) {
     g_force_fullscreen = enabled;
+}
+void img_set_target_rect(int x, int y, int width, int height) {
+    g_target_rect_enabled = width > 0 && height > 0;
+    g_target_x = x;
+    g_target_y = y;
+    g_target_w = width;
+    g_target_h = height;
+}
+void img_clear_target_rect() {
+    g_target_rect_enabled = false;
 }
 
 namespace {
@@ -172,15 +185,28 @@ static bool compute_geometry(int iw, int ih, int scr_w, int scr_h,
     g.rh = ih;
   }
 
-  if (!g_force_fullscreen && g.rw <= scr_w && g.rh <= scr_h) {
+  int box_x = 0, box_y = 0, box_w = scr_w, box_h = scr_h;
+  if (g_target_rect_enabled) {
+    box_x = g_target_x;
+    box_y = g_target_y;
+    box_w = g_target_w;
+    box_h = g_target_h;
+    if (box_x < 0) { box_w += box_x; box_x = 0; }
+    if (box_y < 0) { box_h += box_y; box_y = 0; }
+    if (box_x + box_w > scr_w) box_w = scr_w - box_x;
+    if (box_y + box_h > scr_h) box_h = scr_h - box_y;
+    if (box_w <= 0 || box_h <= 0) return false;
+  }
+
+  if (!g_force_fullscreen && g.rw <= box_w && g.rh <= box_h) {
     g.dst_w = g.rw;
     g.dst_h = g.rh;
-  } else if ((int64_t)scr_w * g.rh <= (int64_t)scr_h * g.rw) {
-    g.dst_w = scr_w;
-    g.dst_h = (int)((int64_t)g.rh * scr_w / g.rw);
+  } else if ((int64_t)box_w * g.rh <= (int64_t)box_h * g.rw) {
+    g.dst_w = box_w;
+    g.dst_h = (int)((int64_t)g.rh * box_w / g.rw);
   } else {
-    g.dst_h = scr_h;
-    g.dst_w = (int)((int64_t)g.rw * scr_h / g.rh);
+    g.dst_h = box_h;
+    g.dst_w = (int)((int64_t)g.rw * box_h / g.rh);
   }
   // The streaming decoders currently map one destination sample per source
   // sample. Keep tiny images renderable until a dedicated upscale path is
@@ -191,8 +217,8 @@ static bool compute_geometry(int iw, int ih, int scr_w, int scr_h,
   }
   if (g.dst_w < 1) g.dst_w = 1;
   if (g.dst_h < 1) g.dst_h = 1;
-  g.dst_x = (scr_w - g.dst_w) / 2;
-  g.dst_y = (scr_h - g.dst_h) / 2;
+  g.dst_x = box_x + (box_w - g.dst_w) / 2;
+  g.dst_y = box_y + (box_h - g.dst_h) / 2;
   *out = g;
   return true;
 }
@@ -599,8 +625,13 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
   if (g.dst_w > drw || g.dst_h > drh) {
     g.dst_w = drw;
     g.dst_h = drh;
-    g.dst_x = (g.scr_w - g.dst_w) / 2;
-    g.dst_y = (g.scr_h - g.dst_h) / 2;
+    if (g_target_rect_enabled) {
+      g.dst_x = g_target_x + (g_target_w - g.dst_w) / 2;
+      g.dst_y = g_target_y + (g_target_h - g.dst_h) / 2;
+    } else {
+      g.dst_x = (g.scr_w - g.dst_w) / 2;
+      g.dst_y = (g.scr_h - g.dst_h) / 2;
+    }
   }
 
   int16_t* map_rx = build_axis_map(drw, g.dst_w);
