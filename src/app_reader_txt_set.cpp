@@ -497,13 +497,16 @@ static void render_footer(uint8_t* buf, int w, int h) {
     int pn_w = (int)(strlen(pn) * g_line_h * 0.6f);
     int pn_x = (w - pn_w) / 2;
     if (pn_x < 0) pn_x = 0;
-    utf8font_drawSentance_buf(pn, pn_x, foot_y, 10000, g_line_h, buf, w, h);
-
     // 左下角电压
     int mv = sysmode_read_battery_mv();
     char vs[16];
-    snprintf(vs, sizeof(vs), "%.2fV", mv / 1000.0f);
-    utf8font_drawSentance_buf(vs, 5, foot_y, 500, g_line_h, buf, w, h);
+    sysmode_format_footer_battery(vs, sizeof(vs), mv);
+    const bool footer_warning =
+        sysmode_begin_footer_warning(*g_disp, foot_y, mv);
+    sysmode_draw_footer_text(*g_disp, footer_warning, pn, pn_x, foot_y,
+                             10000, g_line_h);
+    sysmode_draw_footer_text(*g_disp, footer_warning, vs, 5, foot_y, 500,
+                             g_line_h);
 
     // 右下角阅读时间
     uint32_t sec = reader_document_reading_time_sec();
@@ -511,8 +514,8 @@ static void render_footer(uint8_t* buf, int w, int h) {
     snprintf(ts, sizeof(ts), "%uh%um", (unsigned)(sec / 3600),
              (unsigned)((sec % 3600) / 60));
     int tw = utf8font_measure_text(ts);
-    utf8font_drawSentance_buf(ts, w - tw - 5, foot_y, w - 5,
-                              g_line_h, buf, w, h);
+    sysmode_draw_footer_text(*g_disp, footer_warning, ts, w - tw - 5,
+                             foot_y, w - 5, g_line_h);
 
     // Align to the actual default “返回” selector center. Leave one complete
     // line-thickness gap at the panel edge; touching x=0 appears to produce a
@@ -522,7 +525,8 @@ static void render_footer(uint8_t* buf, int w, int h) {
     const int decor_left = decor_thickness;
     const int decor_right = bar_x() - 12;
     g_disp->fillRect(decor_left, decor_y, decor_right - decor_left,
-                     decor_thickness, BBEP_BLACK);
+                     decor_thickness,
+                     footer_warning ? BBEP_WHITE : BBEP_BLACK);
 }
 
 static void render_list() {

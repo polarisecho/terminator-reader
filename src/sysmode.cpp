@@ -173,6 +173,77 @@ int sysmode_read_battery_mv() {
     return (int)(v_bat * 1000.0f);
 }
 
+int sysmode_battery_percent_from_mv(int mv) {
+    struct BatteryPoint {
+        int mv;
+        int percent;
+    };
+    static const BatteryPoint curve[] = {
+        {3500,   0},
+        {3600,   5},
+        {3700,  15},
+        {3750,  25},
+        {3800,  35},
+        {3850,  50},
+        {3900,  60},
+        {3950,  70},
+        {4000,  80},
+        {4050,  85},
+        {4100,  90},
+        {4150,  95},
+        {4200, 100},
+    };
+
+    if (mv <= curve[0].mv) return 0;
+    const int last = (int)(sizeof(curve) / sizeof(curve[0])) - 1;
+    if (mv >= curve[last].mv) return 100;
+
+    for (int i = 1; i <= last; ++i) {
+        if (mv <= curve[i].mv) {
+            const BatteryPoint& lo = curve[i - 1];
+            const BatteryPoint& hi = curve[i];
+            return lo.percent +
+                   (mv - lo.mv) * (hi.percent - lo.percent) /
+                       (hi.mv - lo.mv);
+        }
+    }
+    return 100;
+}
+
+void sysmode_format_footer_battery(char* out, size_t out_size, int mv) {
+    if (!out || out_size == 0) return;
+#if READER_BATTERY_PERCENT_ENABLED
+    snprintf(out, out_size, "%d%%", sysmode_battery_percent_from_mv(mv));
+#else
+    snprintf(out, out_size, "%.2fV", mv / 1000.0f);
+#endif
+}
+
+bool sysmode_begin_footer_warning(FASTEPD& disp, int footer_y, int mv) {
+#if READER_LOW_BATTERY_FOOTER_TEST
+    const bool warning = true;
+#else
+    const bool warning =
+        sysmode_battery_percent_from_mv(mv) < READER_LOW_BATTERY_PERCENT;
+#endif
+    if (!warning || footer_y < 0 || footer_y >= disp.height()) return false;
+    disp.fillRect(0, footer_y, disp.width(), disp.height() - footer_y,
+                  BBEP_BLACK);
+    return true;
+}
+
+void sysmode_draw_footer_text(FASTEPD& disp, bool warning, const char* text,
+                              int x, int y, int max_width, int line_height) {
+    uint8_t* buf = disp.currentBuffer();
+    if (warning) {
+        utf8font_drawSentance_inverted_buf(text, x, y, max_width, line_height,
+                                           buf, disp.width(), disp.height());
+    } else {
+        utf8font_drawSentance_buf(text, x, y, max_width, line_height,
+                                  buf, disp.width(), disp.height());
+    }
+}
+
 // ═══════════════════════════════════════════
 //  图标预留接口（静态变量）
 // ═══════════════════════════════════════════

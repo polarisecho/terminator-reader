@@ -493,7 +493,7 @@ uint8_t utf8font_draw_glyph_4bpp(uint16_t cp, int x, int y,
 }
 
 // 将字形写入 1bpp 帧缓冲（8像素/字节，MSB优先）
-// 源字形数据为4bpp，像素值 > 2 渲染为1（有色），≤ 2 渲染为0（白色）
+// 源字形数据为4bpp（0=黑，15=白）：0..5 截断为黑，6..15 截断为白。
 uint8_t utf8font_draw_glyph_1bpp(uint16_t cp, int x, int y,
                                  uint8_t* buf, int buf_w, int buf_h) {
     if (!buf || buf_w <= 0 || buf_h <= 0) return 0;
@@ -550,10 +550,10 @@ uint8_t utf8font_draw_glyph_1bpp(uint16_t cp, int x, int y,
                 case 270: mask = 1 << (py & 7);    break;
                 default:  mask = 0x80 >> (px & 7); break;  // 0°
             }
-            if (pix > 13) {
-                buf[di] |= mask;   // 有色
+            if (pix > 5) {
+                buf[di] |= mask;   // 白色
             } else {
-                buf[di] &= ~mask;  // 白色
+                buf[di] &= ~mask;  // 黑色
             }
         }
     }
@@ -615,6 +615,111 @@ uint8_t utf8font_draw_glyph_buf(uint16_t cp, int x, int y,
     }
     // 默认 4bpp（BB_MODE_4BPP=3 或其他）
     return utf8font_draw_glyph_4bpp(cp, x, y, buf, buf_w, buf_h);
+}
+
+static uint8_t utf8font_draw_glyph_inverted_buf(uint16_t cp, int x, int y,
+                                                uint8_t* buf, int buf_w,
+                                                int buf_h) {
+    if (!buf || buf_w <= 0 || buf_h <= 0) return 0;
+    const FontIndexHeader* hdr = utf8font_header();
+    if (!hdr) return 0;
+    if (cp == 0x20) return hdr->glyph_height / 2;
+    if (cp == 0x09) {
+        const int tab_width = max(1, (int)hdr->glyph_height * 2);
+        return tab_width - (x % tab_width);
+    }
+
+    const GlyphInfo* gi = utf8font_find_glyph(cp);
+    if (!gi || gi->data_size == 0) return 0;
+    uint8_t* glyph_buf = (uint8_t*)ps_malloc(gi->data_size);
+    if (!glyph_buf) return 0;
+    if (!utf8font_read_glyph(cp, glyph_buf, gi->data_size, nullptr)) {
+        free(glyph_buf);
+        return 0;
+    }
+
+    const int mode = g_get_mode ? g_get_mode() : 3;
+    const int native_w = (g_native_width > 0) ? g_native_width : buf_w;
+    const int src_pitch = (gi->glyph_width + 1) / 2;
+    const int dst_pitch = mode == 1
+        ? (native_w + 7) / 8
+        : (native_w + 1) / 2;
+
+    for (int row = 0; row < hdr->glyph_height; ++row) {
+        const int py = y + row + gi->glyph_offset_height;
+        if (py < 0 || py >= buf_h) continue;
+        const uint8_t* src = glyph_buf + row * src_pitch;
+        for (int col = 0; col < gi->glyph_width; ++col) {
+            const int px = x + col + gi->glyph_offset_width;
+            if (px < 0 || px >= buf_w) continue;
+            const uint8_t packed = src[col >> 1];
+            const uint8_t pix = (col & 1) ? (packed & 0x0F) : (packed >> 4);
+
+            int nx;
+            int ny;
+            logical_to_native(px, py, buf_w, buf_h, &nx, &ny);
+            if (nx < 0 || nx >= native_w || ny < 0 || ny >= g_native_height)
+                continue;
+
+            if (mode == 1) {
+                // The footer is already black. Any glyph coverage becomes
+                // pure white; untouched pure-white source is background.
+                if (pix < 0x0F) {
+                    const int index = ny * dst_pitch + (nx >> 3);
+                    buf[index] |= (uint8_t)(0x80 >> (nx & 7));
+                }
+            } else {
+                const int index = ny * dst_pitch + (nx >> 1);
+                const uint8_t inverted = (uint8_t)(0x0F - pix);
+                if (nx & 1) {
+                    buf[index] = (uint8_t)((buf[index] & 0xF0) | inverted);
+                } else {
+                    buf[index] =
+                        (uint8_t)((buf[index] & 0x0F) | (inverted << 4));
+                }
+            }
+        }
+    }
+
+    free(glyph_buf);
+    return gi->advance_width;
+}
+
+void utf8font_drawSentance_inverted_buf(const char* str, int x, int y,
+                                        int max_width, int line_height,
+                                        uint8_t* buf, int buf_w, int buf_h) {
+    if (!str || !buf) return;
+    const char* p = str;
+    int cur_x = x;
+    int cur_y = y;
+    while (*p) {
+        if (*p == '\n') {
+            cur_x = x;
+            cur_y += line_height;
+            ++p;
+            continue;
+        }
+        const uint8_t len = utf8_char_length((uint8_t)*p);
+        if (len == 0) {
+            ++p;
+            continue;
+        }
+        const uint16_t cp = decode_utf8_to_codepoint(p, len);
+        int expected = get_glyph_adv_width(cp);
+        if (cp == 0x20) expected = line_height / 2;
+        else if (cp == 0x09) {
+            const int tab_width = max(1, line_height * 2);
+            expected = tab_width - (cur_x % tab_width);
+        }
+        if (expected > 0 && cur_x + expected > max_width && cur_x > x) {
+            cur_x = x;
+            cur_y += line_height;
+        }
+        const int advance = utf8font_draw_glyph_inverted_buf(
+            cp, cur_x, cur_y, buf, buf_w, buf_h);
+        if (advance > 0) cur_x += advance;
+        p += len;
+    }
 }
 
 void utf8font_drawSentance_buf(const char* str, int x, int y, int max_width, int line_height,

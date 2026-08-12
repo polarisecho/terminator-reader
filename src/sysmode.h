@@ -1,5 +1,6 @@
 #pragma once
 
+#include <stddef.h>
 #include <stdint.h>
 #include <stdbool.h>
 
@@ -24,6 +25,29 @@ void sysmode_handle_btn();
 
 // ── 电池电压（IO4 = ADC1_CH3，分压 2/3，返回毫伏） ──
 int sysmode_read_battery_mv();
+
+// 左下角电池信息：1 显示估算百分比，0 显示原始电压。
+#ifndef READER_BATTERY_PERCENT_ENABLED
+#define READER_BATTERY_PERCENT_ENABLED 1
+#endif
+
+// 4.20V = 100%，3.50V = 0%，中间按锂电池典型放电曲线分段插值。
+int  sysmode_battery_percent_from_mv(int mv);
+void sysmode_format_footer_battery(char* out, size_t out_size, int mv);
+
+// 测试开关：1 = 底栏始终反色；0 = 仅电量低于阈值时反色。
+#ifndef READER_LOW_BATTERY_FOOTER_TEST
+#define READER_LOW_BATTERY_FOOTER_TEST 0
+#endif
+
+#ifndef READER_LOW_BATTERY_PERCENT
+#define READER_LOW_BATTERY_PERCENT 15
+#endif
+
+// 在底栏绘制前调用；低电量时铺黑底并返回 true，不额外读取 ADC。
+bool sysmode_begin_footer_warning(FASTEPD& disp, int footer_y, int mv);
+void sysmode_draw_footer_text(FASTEPD& disp, bool warning, const char* text,
+                              int x, int y, int max_width, int line_height);
 
 // ── 绘制状态栏（右上角：电池电压 + 图标区，在主界面渲染后、update 前调用） ──
 void sysmode_draw_statusbar(FASTEPD& disp);

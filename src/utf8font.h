@@ -65,6 +65,12 @@ uint8_t utf8font_draw_glyph_buf(uint16_t cp, int x, int y,
 void utf8font_drawSentance_buf(const char* str, int x, int y, int max_width, int line_height,
                                uint8_t* buf, int buf_w, int buf_h);
 
+// Draw text for a pre-cleared black background. In 1bpp every non-white
+// source glyph pixel is written as pure white; in 4bpp write 15-source.
+void utf8font_drawSentance_inverted_buf(const char* str, int x, int y,
+                                        int max_width, int line_height,
+                                        uint8_t* buf, int buf_w, int buf_h);
+
 // Draw one physical line only. Characters that do not fit before right_x are
 // not painted; this function never advances y or wraps remaining text.
 void utf8font_drawSingleLine_buf(const char* str, int x, int y, int right_x,
@@ -85,7 +91,8 @@ void utf8font_drawSentance_4bpp(const char* str, int x, int y, int max_width, in
                                 uint8_t* buf, int buf_w, int buf_h) ;
 
 // Render a single glyph into a 1bpp buffer (8 pixels per byte, MSB first).
-// Source glyph data is 4bpp; pixels > 2 are rendered as 1 (colored), ≤ 2 as 0 (white).
+// Source glyph data is 4bpp (0=black, 15=white): 0..5 become black,
+// 6..15 become white.
 uint8_t utf8font_draw_glyph_1bpp(uint16_t cp, int x, int y,
                                  uint8_t* buf, int buf_w, int buf_h);
 

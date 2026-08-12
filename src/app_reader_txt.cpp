@@ -937,13 +937,17 @@ void reader_txt_render() {
     if (pn_x < 0) pn_x = 0;
     int foot_y = scr_h - g_line_h - 2;
     if (foot_y < g_y) foot_y = g_y;
-    utf8font_drawSentance_buf(pn, pn_x, foot_y, 10000, g_line_h, buf, scr_w, scr_h);
 
     // ── 左下角电压 ──
     int mv = sysmode_read_battery_mv();
     char vs[16];
-    snprintf(vs, sizeof(vs), "%.2fV", mv / 1000.0f);
-    utf8font_drawSentance_buf(vs, 5, foot_y, 500, g_line_h, buf, scr_w, scr_h);
+    sysmode_format_footer_battery(vs, sizeof(vs), mv);
+    const bool footer_warning =
+        sysmode_begin_footer_warning(*g_disp, foot_y, mv);
+    sysmode_draw_footer_text(*g_disp, footer_warning, pn, pn_x, foot_y,
+                             10000, g_line_h);
+    sysmode_draw_footer_text(*g_disp, footer_warning, vs, 5, foot_y, 500,
+                             g_line_h);
 
     // ── 右下角阅读时间 ──
     uint32_t sec = g_reading_total_sec;
@@ -951,7 +955,7 @@ void reader_txt_render() {
     snprintf(ts, sizeof(ts), "%uh%um", (unsigned)(sec / 3600),
              (unsigned)((sec % 3600) / 60));
     int tw = utf8font_measure_text(ts);
-    utf8font_drawSentance_buf(ts, scr_w - tw - 5, foot_y, scr_w - 5,
-                              g_line_h, buf, scr_w, scr_h);
+    sysmode_draw_footer_text(*g_disp, footer_warning, ts, scr_w - tw - 5,
+                             foot_y, scr_w - 5, g_line_h);
 
 }

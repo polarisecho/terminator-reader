@@ -144,27 +144,29 @@ static void render_list() {
 
     int mv = sysmode_read_battery_mv();
     char voltage[16];
-    snprintf(voltage, sizeof(voltage), "%.2fV", mv / 1000.0f);
-    utf8font_drawSentance_buf(voltage, 5, foot_y, w - 5, g_line_h,
-                              buf, w, h);
+    sysmode_format_footer_battery(voltage, sizeof(voltage), mv);
+    const bool footer_warning =
+        sysmode_begin_footer_warning(*g_disp, foot_y, mv);
+    sysmode_draw_footer_text(*g_disp, footer_warning, voltage, 5, foot_y,
+                             w - 5, g_line_h);
 
     char page[32];
     snprintf(page, sizeof(page), "%d/%d页", total > 0 ? g_page + 1 : 0,
              total);
     const int page_w = utf8font_measure_text(page);
-    utf8font_drawSentance_buf(page, (w - page_w) / 2, foot_y, w - 5,
-                              g_line_h, buf, w, h);
+    sysmode_draw_footer_text(*g_disp, footer_warning, page,
+                             (w - page_w) / 2, foot_y, w - 5, g_line_h);
 
     const char* mode = "文件";
     const int mode_w = utf8font_measure_text(mode);
     if (app_is_shift()) {
         const int shift_w = utf8font_measure_text("SHIFT");
         const int shift_x = w * 3 / 4 - shift_w / 2;
-        utf8font_drawSentance_buf("SHIFT", shift_x, foot_y, w - 5,
-                                  g_line_h, buf, w, h);
+        sysmode_draw_footer_text(*g_disp, footer_warning, "SHIFT", shift_x,
+                                 foot_y, w - 5, g_line_h);
     }
-    utf8font_drawSentance_buf(mode, w - mode_w - 5, foot_y, w - 5,
-                              g_line_h, buf, w, h);
+    sysmode_draw_footer_text(*g_disp, footer_warning, mode, w - mode_w - 5,
+                             foot_y, w - 5, g_line_h);
     t2_btn_capture_poll();
 }
 
