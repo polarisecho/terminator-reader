@@ -37,6 +37,9 @@ void sysmode_format_footer_battery(char* out, size_t out_size, int mv);
 
 // Read HH:MM from the external PCF8563 RTC on demand.
 void sysmode_format_rtc_time(char* out, size_t out_size);
+// Seconds on a stable civil-time scale derived from the external RTC. Returns
+// zero when the RTC value is unavailable or invalid.
+uint64_t sysmode_rtc_timestamp();
 
 // 测试开关：1 = 底栏始终反色；0 = 仅电量低于阈值时反色。
 #ifndef READER_LOW_BATTERY_FOOTER_TEST

@@ -857,6 +857,43 @@ static const uint32_t TMP_FLAG_KNOWN = TMP_FLAG_NATIVE_RECT | TMP_FLAG_LINEAR_GR
 static const uint32_t TMP_DATA_OFFSET = 512U;
 static_assert(sizeof(TmpHdr) <= TMP_DATA_OFFSET, "cache header exceeds aligned block");
 
+static bool cache_rect_matches_target(const TmpHdr& hdr, int scr_w,
+                                      int scr_h, int rotation) {
+    if (!g_target_rect_enabled) return true;
+    int x = g_target_x, y = g_target_y;
+    int w = g_target_w, h = g_target_h;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x + w > scr_w) w = scr_w - x;
+    if (y + h > scr_h) h = scr_h - y;
+    if (w <= 0 || h <= 0) return false;
+    NativeRect target = {};
+    switch (rotation) {
+      case 90:
+        target = {y, scr_w - x - w, h, w, true};
+        break;
+      case 180:
+        target = {scr_w - x - w, scr_h - y - h, w, h, true};
+        break;
+      case 270:
+        target = {scr_h - y - h, x, h, w, true};
+        break;
+      default:
+        target = {x, y, w, h, true};
+        break;
+    }
+    // Aspect-fit output may be smaller than the target, but it is always
+    // centered. Position-sensitive validation makes cached thumbnails safe
+    // when a book moves to a different shelf grid slot.
+    return abs((int)hdr.x * 2 + (int)hdr.w -
+               (target.x * 2 + target.w)) <= 2 &&
+           abs((int)hdr.y * 2 + (int)hdr.h -
+               (target.y * 2 + target.h)) <= 2 &&
+           hdr.x >= target.x && hdr.y >= target.y &&
+           (int)hdr.x + hdr.w <= target.x + target.w &&
+           (int)hdr.y + hdr.h <= target.y + target.h;
+}
+
 static inline uint8_t packed4_get(const uint8_t* row, int x) {
     uint8_t v = row[x >> 1];
     return (x & 1) ? (v & 0x0F) : (v >> 4);
@@ -1211,6 +1248,7 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
             have_source_stat &&
             hdr.source_size == (uint64_t)source_st.st_size &&
             hdr.source_mtime == (int64_t)source_st.st_mtime &&
+            cache_rect_matches_target(hdr, scr_w, scr_h, rotation) &&
             hdr.w > 0 && hdr.h > 0 &&
             (uint32_t)hdr.x + hdr.w <= (uint32_t)native_w &&
             (uint32_t)hdr.y + hdr.h <= (uint32_t)native_h &&

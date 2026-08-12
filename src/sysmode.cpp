@@ -232,6 +232,29 @@ void sysmode_format_rtc_time(char* out, size_t out_size) {
              (unsigned)now.hour, (unsigned)now.minute);
 }
 
+uint64_t sysmode_rtc_timestamp() {
+    if (!g_sys_rtc) return 0;
+    const RTC_Date now = g_sys_rtc->getDateTime();
+    if (now.year < 2000 || now.year > 2199 || now.month < 1 ||
+        now.month > 12 || now.day < 1 || now.day > 31 || now.hour > 23 ||
+        now.minute > 59 || now.second > 59) return 0;
+    // Howard Hinnant's civil-date conversion, shifted to Unix-day zero. Only
+    // differences are used by the bookshelf, so local timezone is irrelevant.
+    int year = now.year;
+    const unsigned month = now.month;
+    year -= month <= 2;
+    const int era = (year >= 0 ? year : year - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(year - era * 400);
+    const unsigned doy = (153 * (month + (month > 2 ? -3 : 9)) + 2) / 5 +
+                         now.day - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    const int64_t days = era * 146097LL + static_cast<int64_t>(doe) - 719468;
+    if (days < 0) return 0;
+    return static_cast<uint64_t>(days) * 86400ULL +
+           static_cast<uint64_t>(now.hour) * 3600ULL +
+           static_cast<uint64_t>(now.minute) * 60ULL + now.second;
+}
+
 bool sysmode_begin_footer_warning(FASTEPD& disp, int footer_y, int mv) {
 #if READER_LOW_BATTERY_FOOTER_TEST
     const bool warning = true;

@@ -1,0 +1,608 @@
+#include "app_bookshelf.h"
+
+#include "app_reader.h"
+#include "btn.h"
+#include "epub_metadata.h"
+#include "FastEPD.h"
+#include "img.h"
+#include "reader_storage.h"
+#include "sysmode.h"
+#include "utf8font.h"
+
+#include <Arduino.h>
+#include <ctype.h>
+#include <dirent.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/stat.h>
+
+namespace {
+
+enum Focus : uint8_t { FOCUS_BOOK, FOCUS_BACK, FOCUS_TAB };
+
+struct BookEntry {
+    char path[544];
+    char name[256];
+    char id[17];
+    uint64_t open_order;
+    uint64_t opened_at;
+    int64_t modified;
+    bool epub;
+};
+
+FASTEPD* g_disp = nullptr;
+BookEntry* g_books = nullptr;
+int g_count = 0;
+int g_capacity = 0;
+int g_selected = 0;
+int g_page = 0;
+int g_tab = 1;
+Focus g_focus = FOCUS_BOOK;
+
+constexpr int kColumns = 3;
+constexpr int kRows = 2;
+constexpr int kPerPage = kColumns * kRows;
+constexpr int kMarginX = 120;
+constexpr int kHeaderY = 50;
+constexpr int kTabH = 105;
+constexpr int kBackY = 190;
+constexpr int kBackH = 100;
+constexpr int kGridY = 380;
+constexpr int kCoverW = 500;
+constexpr int kCoverH = 667;
+constexpr int kTitleH = 100;
+constexpr int kTimeH = 100;
+constexpr int kRowStep = 930;
+constexpr int kSelectionPad = 10;
+constexpr int kSelectionWidth = 5;
+constexpr int kCoverFrame = 2;
+
+const char* const kTabLabels[3] = {"待看", "书架", "完成"};
+const char* const kTabFolders[3] = {
+    "/sdcard/Books/Inbox", "/sdcard/Books/Shelf",
+    "/sdcard/Books/Finished",
+};
+
+int screen_w() { return g_disp->width(); }
+int screen_h() { return g_disp->height(); }
+int col_gap() {
+    return (screen_w() - 2 * kMarginX - kColumns * kCoverW) /
+           (kColumns - 1);
+}
+int card_x(int visible_index) {
+    return kMarginX + (visible_index % kColumns) * (kCoverW + col_gap());
+}
+int card_y(int visible_index) {
+    return kGridY + (visible_index / kColumns) * kRowStep;
+}
+int tab_center(int tab) { return screen_w() * (tab + 1) / 4; }
+int tab_width(int tab) {
+    (void)tab;
+    return 300;
+}
+int tab_left(int tab) { return tab_center(tab) - tab_width(tab) / 2; }
+
+bool ensure_dir(const char* path) {
+    struct stat st = {};
+    return stat(path, &st) == 0 ? S_ISDIR(st.st_mode) : mkdir(path, 0755) == 0;
+}
+
+bool supported_name(const char* name, bool* epub) {
+    const char* ext = name ? strrchr(name, '.') : nullptr;
+    if (!ext) return false;
+    if (strcasecmp(ext, ".epub") == 0) {
+        if (epub) *epub = true;
+        return true;
+    }
+    if (strcasecmp(ext, ".txt") == 0) {
+        if (epub) *epub = false;
+        return true;
+    }
+    return false;
+}
+
+void display_name(const char* filename, char* out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    strncpy(out, filename ? filename : "", out_size - 1);
+    out[out_size - 1] = 0;
+    char* ext = strrchr(out, '.');
+    if (ext) *ext = 0;
+}
+
+bool grow_books() {
+    const int next = g_capacity ? g_capacity * 2 : 16;
+    BookEntry* grown = static_cast<BookEntry*>(ps_malloc(
+        static_cast<size_t>(next) * sizeof(BookEntry)));
+    if (!grown) return false;
+    if (g_books && g_count > 0)
+        memcpy(grown, g_books, static_cast<size_t>(g_count) * sizeof(BookEntry));
+    free(g_books);
+    g_books = grown;
+    g_capacity = next;
+    return true;
+}
+
+int compare_books(const void* a, const void* b) {
+    const BookEntry* lhs = static_cast<const BookEntry*>(a);
+    const BookEntry* rhs = static_cast<const BookEntry*>(b);
+    if (lhs->open_order != rhs->open_order)
+        return lhs->open_order < rhs->open_order ? 1 : -1;
+    if (lhs->modified != rhs->modified)
+        return lhs->modified < rhs->modified ? 1 : -1;
+    return strcasecmp(lhs->name, rhs->name);
+}
+
+bool scan_tab() {
+    g_count = 0;
+    ensure_dir("/sdcard/Books");
+    ensure_dir(kTabFolders[g_tab]);
+    DIR* dir = opendir(kTabFolders[g_tab]);
+    if (!dir) return false;
+    const uint32_t started = millis();
+    for (dirent* entry = readdir(dir); entry; entry = readdir(dir)) {
+        if (entry->d_name[0] == '.') continue;
+        bool epub = false;
+        if (!supported_name(entry->d_name, &epub)) continue;
+        if (g_count == g_capacity && !grow_books()) break;
+        BookEntry& book = g_books[g_count];
+        memset(&book, 0, sizeof(book));
+        const int n = snprintf(book.path, sizeof(book.path), "%s/%s",
+                               kTabFolders[g_tab], entry->d_name);
+        if (n <= 0 || static_cast<size_t>(n) >= sizeof(book.path)) continue;
+        struct stat st = {};
+        if (stat(book.path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
+        display_name(entry->d_name, book.name, sizeof(book.name));
+        uint64_t numeric = 0;
+        if (!reader_storage_book_id(book.path, &numeric, book.id)) continue;
+        book.open_order = reader_storage_open_order_load(book.id);
+        book.opened_at = reader_storage_open_time_load(book.id);
+        book.modified = static_cast<int64_t>(st.st_mtime);
+        book.epub = epub;
+        ++g_count;
+        delay(0);
+    }
+    closedir(dir);
+    if (g_count > 1)
+        qsort(g_books, g_count, sizeof(BookEntry), compare_books);
+    Serial.printf("bookshelf: scan tab=%s books=%d time=%lums\n",
+                  kTabLabels[g_tab], g_count,
+                  static_cast<unsigned long>(millis() - started));
+    if (g_count == 0) g_selected = 0;
+    else if (g_selected >= g_count) g_selected = g_count - 1;
+    g_page = g_count > 0 ? g_selected / kPerPage : 0;
+    return true;
+}
+
+void fit_ellipsis(const char* source, char* out, size_t out_size,
+                  int max_width) {
+    if (!out || out_size == 0) return;
+    out[0] = 0;
+    if (!source || max_width <= 0) return;
+    if (utf8font_measure_text(source) <= max_width) {
+        strncpy(out, source, out_size - 1);
+        out[out_size - 1] = 0;
+        return;
+    }
+    const char* dots = "...";
+    const int dots_w = utf8font_measure_text(dots);
+    const char* p = source;
+    size_t used = 0;
+    int width = 0;
+    while (*p) {
+        const uint8_t len = utf8_char_length(static_cast<uint8_t>(*p));
+        if (!len) { ++p; continue; }
+        int advance = get_glyph_adv_width(decode_utf8_to_codepoint(p, len));
+        if (advance < 0) advance = 0;
+        if (width + advance + dots_w > max_width ||
+            used + len + 4 > out_size) break;
+        memcpy(out + used, p, len);
+        used += len;
+        width += advance;
+        p += len;
+    }
+    out[used] = 0;
+    if (used + 4 <= out_size) memcpy(out + used, dots, 4);
+}
+
+bool prepare_cover(const BookEntry& book, char* out, size_t out_size) {
+    if (!book.epub || !book.id[0]) return false;
+    ensure_dir("/sdcard/temp");
+    ensure_dir("/sdcard/temp/reader");
+    char dir[544];
+    snprintf(dir, sizeof(dir), "/sdcard/temp/reader/%s", book.id);
+    if (!ensure_dir(dir)) return false;
+    char stem[544];
+    snprintf(stem, sizeof(stem), "%s/shelf-cover-%dx%d", dir,
+             kCoverW - 2 * kCoverFrame, kCoverH - 2 * kCoverFrame);
+    const char* extensions[] = {".jpg", ".png"};
+    for (const char* ext : extensions) {
+        const int n = snprintf(out, out_size, "%s%s", stem, ext);
+        struct stat st = {};
+        if (n > 0 && static_cast<size_t>(n) < out_size &&
+            stat(out, &st) == 0 && S_ISREG(st.st_mode)) return true;
+    }
+    out[0] = 0;
+    return epub_cover_extract(book.path, stem, out, out_size);
+}
+
+void draw_cover(const BookEntry& book, int x, int y) {
+    char cover[544] = {};
+    bool rendered = false;
+    if (prepare_cover(book, cover, sizeof(cover))) {
+        const int old_rotation = img_get_rotation();
+        img_set_rotation(90);
+        img_set_force_linear_gray(false);
+        img_set_force_fullscreen(false);
+        img_set_target_rect(x + kCoverFrame, y + kCoverFrame,
+                            kCoverW - 2 * kCoverFrame,
+                            kCoverH - 2 * kCoverFrame);
+        const char* ext = strrchr(cover, '.');
+        rendered = ext && strcasecmp(ext, ".png") == 0
+            ? img_show_png_cached(*g_disp, cover)
+            : img_show_jpg_cached(*g_disp, cover);
+        img_clear_target_rect();
+        img_set_force_fullscreen(true);
+        img_set_force_linear_gray(false);
+        img_set_rotation(old_rotation);
+    }
+    if (!rendered) {
+        const char* marker = book.epub ? "EPUB" : "TXT";
+        const int marker_w = utf8font_measure_text(marker);
+        utf8font_drawSingleLine_buf(marker, x + (kCoverW - marker_w) / 2,
+                                    y + (kCoverH - 100) / 2,
+                                    x + kCoverW - 10, 100,
+                                    g_disp->currentBuffer(), screen_w(),
+                                    screen_h());
+    }
+    for (int inset = 0; inset < kCoverFrame; ++inset)
+        g_disp->drawRect(x + inset, y + inset, kCoverW - inset * 2,
+                         kCoverH - inset * 2, BBEP_BLACK);
+}
+
+void draw_tabs() {
+    for (int i = 0; i < 3; ++i) {
+        const int text_w = utf8font_measure_text(kTabLabels[i]);
+        const int text_x = tab_center(i) - text_w / 2;
+        if (i == g_tab) {
+            g_disp->fillRect(tab_left(i), kHeaderY - 5, tab_width(i), kTabH,
+                             BBEP_BLACK);
+            utf8font_drawSingleLine_inverted_buf(
+                kTabLabels[i], text_x, kHeaderY,
+                tab_left(i) + tab_width(i), kTabH,
+                g_disp->currentBuffer(), screen_w(), screen_h());
+        } else {
+            utf8font_drawSingleLine_buf(kTabLabels[i], text_x, kHeaderY,
+                                        tab_left(i) + tab_width(i), kTabH,
+                                        g_disp->currentBuffer(), screen_w(),
+                                        screen_h());
+        }
+    }
+    for (int i = 0; i < 2; ++i) {
+        const int x = (tab_center(i) + tab_center(i + 1)) / 2;
+        g_disp->fillRect(x - 1, kHeaderY - 5, 2, kTabH, BBEP_BLACK);
+    }
+}
+
+void draw_back_row() {
+    g_disp->fillRect(kMarginX, kBackY, screen_w() - 2 * kMarginX, 2,
+                     BBEP_BLACK);
+    g_disp->fillRect(kMarginX, kBackY + kBackH - 2,
+                     screen_w() - 2 * kMarginX, 2, BBEP_BLACK);
+    const char* label = "返回";
+    const int width = utf8font_measure_text(label);
+    const FontIndexHeader* font = utf8font_header();
+    const int font_h = font ? font->glyph_height : 80;
+    const int text_y = kBackY + max(0, (kBackH - font_h) / 2);
+    utf8font_drawSingleLine_buf(label, (screen_w() - width) / 2, text_y,
+                                screen_w() - kMarginX, font_h,
+                                g_disp->currentBuffer(), screen_w(),
+                                screen_h());
+}
+
+void format_opened_ago(uint64_t opened_at, char* out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    if (!opened_at) {
+        snprintf(out, out_size, "未打开");
+        return;
+    }
+    const uint64_t now = sysmode_rtc_timestamp();
+    if (!now || now <= opened_at) {
+        snprintf(out, out_size, "刚刚");
+        return;
+    }
+    const uint64_t seconds = now - opened_at;
+    const uint64_t minutes = seconds / 60;
+    const uint64_t hours = seconds / 3600;
+    const uint64_t days = seconds / 86400;
+    if (minutes < 1) snprintf(out, out_size, "刚刚");
+    else if (hours < 1)
+        snprintf(out, out_size, "%llum前", (unsigned long long)minutes);
+    else if (days < 1)
+        snprintf(out, out_size, "%lluh%llum前",
+                 (unsigned long long)hours,
+                 (unsigned long long)(minutes % 60));
+    else if (days < 7)
+        snprintf(out, out_size, "%llud%lluh前",
+                 (unsigned long long)days,
+                 (unsigned long long)(hours % 24));
+    else if (days < 30)
+        snprintf(out, out_size, "%lluw%llud前",
+                 (unsigned long long)(days / 7),
+                 (unsigned long long)(days % 7));
+    else if (days < 365)
+        snprintf(out, out_size, "%llum%llud前",
+                 (unsigned long long)(days / 30),
+                 (unsigned long long)(days % 30));
+    else
+        snprintf(out, out_size, "%lluy%llum前",
+                 (unsigned long long)(days / 365),
+                 (unsigned long long)((days % 365) / 30));
+}
+
+void draw_footer() {
+    const int y = screen_h() - 102;
+    const int mv = sysmode_read_battery_mv();
+    char battery[16], time_text[16], page[32];
+    sysmode_format_footer_battery(battery, sizeof(battery), mv);
+    sysmode_format_rtc_time(time_text, sizeof(time_text));
+    const int pages = g_count > 0 ? (g_count + kPerPage - 1) / kPerPage : 0;
+    snprintf(page, sizeof(page), "%d/%d", pages ? g_page + 1 : 0, pages);
+    const bool warning = sysmode_begin_footer_warning(*g_disp, y, mv);
+    sysmode_draw_footer_text(*g_disp, warning, battery, 5, y,
+                             screen_w() - 5, 100);
+    const int page_w = utf8font_measure_text(page);
+    sysmode_draw_footer_text(*g_disp, warning, page,
+                             (screen_w() - page_w) / 2, y,
+                             screen_w() - 5, 100);
+    const int time_w = utf8font_measure_text(time_text);
+    sysmode_draw_footer_text(*g_disp, warning, time_text,
+                             screen_w() - time_w - 5, y,
+                             screen_w() - 5, 100);
+}
+
+void draw_focus(uint8_t color) {
+    if (g_focus == FOCUS_BOOK && g_count > 0) {
+        const int visible = g_selected - g_page * kPerPage;
+        if (visible < 0 || visible >= kPerPage) return;
+        const int x = card_x(visible) - kSelectionPad;
+        const int y = card_y(visible) - kSelectionPad;
+        const int w = kCoverW + 2 * kSelectionPad;
+        const int h = kCoverH + kTitleH + kTimeH + 2 * kSelectionPad;
+        for (int inset = 0; inset < kSelectionWidth; ++inset)
+            g_disp->drawRect(x + inset, y + inset, w - inset * 2,
+                             h - inset * 2, color);
+    } else if (g_focus == FOCUS_BACK) {
+        const int x = kMarginX;
+        const int w = screen_w() - 2 * kMarginX;
+        for (int inset = 0; inset < kSelectionWidth; ++inset)
+            g_disp->drawRect(x + inset, kBackY + 8 + inset,
+                             w - inset * 2, kBackH - 16 - inset * 2, color);
+    } else if (g_focus == FOCUS_TAB) {
+        const int x = tab_left(g_tab) - 10;
+        for (int inset = 0; inset < kSelectionWidth; ++inset)
+            g_disp->drawRect(x + inset, kHeaderY - 15 + inset,
+                             tab_width(g_tab) + 20 - inset * 2,
+                             kTabH + 20 - inset * 2, color);
+    }
+}
+
+void partial_logical_x(int left, int right) {
+    if (left > right) { const int t = left; left = right; right = t; }
+    left = max(0, left);
+    right = min(screen_w() - 1, right);
+    if (right < left) return;
+    int start = 0, end = g_disp->height() - 1;
+    const int rotation = g_disp->getRotation();
+    if (rotation == 90 || rotation == 270) {
+        start = screen_w() - right - 1;
+        end = screen_w() - left;
+    }
+    g_disp->partialUpdate(false, max(0, start), min(screen_w() - 1, end));
+}
+
+void focus_bounds(Focus focus, int selected, int page, int* left, int* right) {
+    if (focus == FOCUS_BOOK && g_count > 0) {
+        const int visible = selected - page * kPerPage;
+        *left = card_x(visible) - kSelectionPad;
+        *right = *left + kCoverW + 2 * kSelectionPad;
+    } else if (focus == FOCUS_BACK) {
+        *left = kMarginX;
+        *right = screen_w() - kMarginX;
+    } else {
+        *left = tab_left(g_tab) - 10;
+        *right = tab_left(g_tab) + tab_width(g_tab) + 10;
+    }
+}
+
+void refresh_focus(Focus old_focus, int old_selected, int old_page) {
+    int l0, r0, l1, r1;
+    focus_bounds(old_focus, old_selected, old_page, &l0, &r0);
+    // Redraw old as white first, then current black.
+    Focus current_focus = g_focus;
+    int current_selected = g_selected;
+    int current_page = g_page;
+    g_focus = old_focus; g_selected = old_selected; g_page = old_page;
+    draw_focus(BBEP_WHITE);
+    g_focus = current_focus; g_selected = current_selected; g_page = current_page;
+    draw_focus(BBEP_BLACK);
+    focus_bounds(g_focus, g_selected, g_page, &l1, &r1);
+    partial_logical_x(min(l0, l1), max(r0, r1));
+}
+
+void draw_page_4bpp() {
+    g_disp->setMode(BB_MODE_4BPP);
+    g_disp->clearWhite(false);
+    g_disp->setMode(BB_MODE_4BPP);
+    g_disp->fillScreen(0x0f);
+    draw_tabs();
+    draw_back_row();
+    const int start = g_page * kPerPage;
+    const int end = min(g_count, start + kPerPage);
+    for (int i = start; i < end; ++i) {
+        const int visible = i - start;
+        const int x = card_x(visible);
+        const int y = card_y(visible);
+        draw_cover(g_books[i], x, y);
+        char title[256];
+        fit_ellipsis(g_books[i].name, title, sizeof(title), kCoverW);
+        const int title_w = utf8font_measure_text(title);
+        utf8font_drawSingleLine_buf(title, x + max(0, (kCoverW - title_w) / 2),
+                                    y + kCoverH + 10, x + kCoverW,
+                                    kTitleH, g_disp->currentBuffer(),
+                                    screen_w(), screen_h());
+        char opened[48];
+        format_opened_ago(g_books[i].opened_at, opened, sizeof(opened));
+        const int opened_w = utf8font_measure_text(opened);
+        utf8font_drawSingleLine_buf(
+            opened, x + max(0, (kCoverW - opened_w) / 2),
+            y + kCoverH + kTitleH, x + kCoverW, kTimeH,
+            g_disp->currentBuffer(), screen_w(), screen_h());
+        t2_btn_capture_poll();
+    }
+    draw_footer();
+}
+
+void refresh_full() {
+    if (!g_disp) return;
+    t2_btn_capture_begin();
+    draw_page_4bpp();
+    g_disp->fullUpdate(false, false);
+    g_disp->begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
+    draw_focus(BBEP_BLACK);
+    int left, right;
+    focus_bounds(g_focus, g_selected, g_page, &left, &right);
+    if (app_is_shift() && g_focus == FOCUS_TAB) {
+        const int mode_left = tab_left(0) - 10;
+        const int mode_right = tab_left(2) + tab_width(2) + 10;
+        g_disp->fillRect(mode_left, 20, mode_right - mode_left, 7,
+                         BBEP_BLACK);
+        left = min(left, mode_left);
+        right = max(right, mode_right);
+    }
+    partial_logical_x(left, right);
+    t2_btn_capture_end();
+    if (app_is_shift()) sysmode_refresh_shift_indicator(*g_disp);
+}
+
+void switch_tab(int delta) {
+    if (!delta) return;
+    g_tab = ((g_tab + delta) % 3 + 3) % 3;
+    g_selected = 0;
+    g_page = 0;
+    scan_tab();
+    refresh_full();
+}
+
+} // namespace
+
+void app_bookshelf_init(FASTEPD& disp) { g_disp = &disp; }
+
+bool app_bookshelf_open() {
+    if (!g_disp) return false;
+    g_tab = 1;
+    g_selected = 0;
+    g_page = 0;
+    g_focus = FOCUS_BOOK;
+    if (!scan_tab()) return false;
+    if (g_count == 0) g_focus = FOCUS_BACK;
+    refresh_full();
+    return true;
+}
+
+void app_bookshelf_close() {
+    free(g_books);
+    g_books = nullptr;
+    g_count = g_capacity = 0;
+    g_selected = g_page = 0;
+}
+
+void app_bookshelf_refresh() {
+    char selected_id[17] = {};
+    if (g_focus == FOCUS_BOOK && g_selected >= 0 && g_selected < g_count)
+        strncpy(selected_id, g_books[g_selected].id, sizeof(selected_id) - 1);
+    scan_tab();
+    if (selected_id[0]) {
+        for (int i = 0; i < g_count; ++i) {
+            if (strcmp(g_books[i].id, selected_id) == 0) {
+                g_selected = i;
+                g_page = i / kPerPage;
+                break;
+            }
+        }
+    }
+    if (g_count == 0 && g_focus == FOCUS_BOOK) g_focus = FOCUS_BACK;
+    refresh_full();
+}
+
+void app_bookshelf_move_horizontal(int delta) {
+    if (!delta || !g_disp) return;
+    if (g_focus == FOCUS_BOOK) {
+        if (g_count == 0) { g_focus = FOCUS_BACK; refresh_full(); return; }
+        const int old_selected = g_selected;
+        const int old_page = g_page;
+        g_selected = ((g_selected + delta) % g_count + g_count) % g_count;
+        g_page = g_selected / kPerPage;
+        if (g_page != old_page) refresh_full();
+        else refresh_focus(FOCUS_BOOK, old_selected, old_page);
+    } else if (g_focus == FOCUS_BACK) {
+        const Focus old = g_focus;
+        g_focus = delta < 0 ? FOCUS_TAB : FOCUS_BOOK;
+        if (g_focus == FOCUS_BOOK && g_count == 0) g_focus = FOCUS_BACK;
+        refresh_focus(old, g_selected, g_page);
+    } else if (!app_is_shift() && delta > 0) {
+        const Focus old = g_focus;
+        g_focus = FOCUS_BACK;
+        refresh_focus(old, g_selected, g_page);
+    }
+}
+
+bool app_bookshelf_move_vertical(int delta) {
+    if (!delta || !g_disp) return false;
+    if (g_focus == FOCUS_TAB) {
+        switch_tab(delta);
+        return false;
+    }
+    if (g_focus != FOCUS_BOOK || g_count == 0) return false;
+    const int old_selected = g_selected;
+    const int old_page = g_page;
+    const int target_unclamped = g_selected + delta * kColumns;
+    if (target_unclamped < 0) {
+        g_focus = FOCUS_BACK;
+        refresh_focus(FOCUS_BOOK, old_selected, old_page);
+        return true;
+    }
+    int target = target_unclamped;
+    if (target < 0) target = 0;
+    if (target >= g_count) target = g_count - 1;
+    if (target == g_selected) return false;
+    g_selected = target;
+    g_page = g_selected / kPerPage;
+    if (g_page != old_page) refresh_full();
+    else refresh_focus(FOCUS_BOOK, old_selected, old_page);
+    return false;
+}
+
+void app_bookshelf_shift_changed(bool enabled) {
+    if (!g_disp) return;
+    if (g_focus == FOCUS_TAB) {
+        const int x0 = tab_left(0) - 10;
+        const int x1 = tab_left(2) + tab_width(2) + 10;
+        g_disp->setMode(BB_MODE_1BPP);
+        g_disp->fillRect(x0, 20, x1 - x0, 7, BBEP_WHITE);
+        if (enabled) g_disp->fillRect(x0, 20, x1 - x0, 7, BBEP_BLACK);
+        partial_logical_x(x0, x1);
+    }
+    sysmode_refresh_shift_indicator(*g_disp);
+}
+
+BookshelfEnterResult app_bookshelf_enter() {
+    if (g_focus == FOCUS_BACK) return BOOKSHELF_RETURN;
+    if (g_focus == FOCUS_TAB) return BOOKSHELF_STAY;
+    return g_count > 0 ? BOOKSHELF_OPEN_BOOK : BOOKSHELF_STAY;
+}
+
+const char* app_bookshelf_selected_path() {
+    return g_focus == FOCUS_BOOK && g_selected >= 0 && g_selected < g_count
+        ? g_books[g_selected].path : "";
+}

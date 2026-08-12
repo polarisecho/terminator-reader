@@ -1,10 +1,12 @@
 #include "app_reader.h"
 #include "app_launcher.h"
+#include "app_bookshelf.h"
 #include "app_file_set.h"
 #include "app_reader_menu.h"
 #include "app_reader_txt.h"
 #include "app_reader_txt_set.h"
 #include "reader_document.h"
+#include "reader_storage.h"
 #include "sd.h"
 #include "sysmode.h"
 #include "img.h"
@@ -21,6 +23,7 @@ static AppMode g_mode = APP_MODE_LAUNCHER;
 static uint8_t g_btn_prev = 0x0F;
 static bool g_shift = false;
 static uint32_t g_last_shift_press_ms = 0;
+static AppMode g_reader_return_mode = APP_MODE_MENU;
 
 static void close_file_set(bool reload_directory) {
     file_set_close();
@@ -73,8 +76,12 @@ static void open_launcher_item(AppLauncherItem item) {
             break;
         case APP_LAUNCHER_READER:
             ensure_reader_folders();
-            app_set_mode(APP_MODE_MENU);
-            if (!menu_reader_open("/Books/Shelf")) menu_reader_open("/Books");
+            g_shift = false;
+            app_set_mode(APP_MODE_BOOKSHELF);
+            if (!app_bookshelf_open()) {
+                app_set_mode(APP_MODE_MENU);
+                menu_reader_open("/Books");
+            }
             break;
         case APP_LAUNCHER_GALLERY:
             Serial.println("APP: gallery entry reserved");
@@ -165,6 +172,7 @@ void app_reader_init(FASTEPD& disp) {
     menu_reader_init(disp, 120, 50, disp.width() - 40, 100);
     if (!menu_reader_is_1bpp()) menu_reader_toggle_mode();
     app_launcher_init(disp);
+    app_bookshelf_init(disp);
     app_launcher_show();
 
     // The key that dismissed the boot screen must not also operate the
@@ -217,13 +225,60 @@ static void handle_txt_set_action(TxtSetAction act) {
         case TXT_SET_EXIT:
             reader_txt_set_close();
             reader_document_close();
-            app_set_mode(APP_MODE_MENU);
-            menu_reader_refresh();
+            app_set_mode(g_reader_return_mode);
+            if (g_reader_return_mode == APP_MODE_BOOKSHELF)
+                app_bookshelf_refresh();
+            else
+                menu_reader_refresh();
             g_btn_prev = t2_btnReadAll() & 0x0F;
             break;
         default:
             break;
     }
+}
+
+static bool open_reader_document(const char* full_path,
+                                 ReaderDocumentType doc_type,
+                                 AppMode return_mode) {
+    if (!full_path || !reader_document_can_open(doc_type)) return false;
+    g_reader_return_mode = return_mode;
+    app_set_mode(APP_MODE_READER);
+    g_disp->setMode(BB_MODE_4BPP);
+    const ReaderViewport viewport = {
+        READER_DEFAULT_MARGIN_LEFT,
+        READER_DEFAULT_MARGIN_TOP,
+        g_disp->width() - READER_DEFAULT_MARGIN_LEFT -
+            READER_DEFAULT_MARGIN_RIGHT,
+        READER_DEFAULT_LINE_HEIGHT,
+    };
+    t2_btn_capture_begin();
+    g_disp->clearWhite(false);
+    const uint32_t started = millis();
+    if (!reader_document_open(*g_disp, full_path, doc_type, viewport)) {
+        t2_btn_capture_end();
+        reader_document_close();
+        app_set_mode(return_mode);
+        return false;
+    }
+    uint64_t numeric_id = 0;
+    char book_id[17] = {};
+    if (reader_storage_book_id(full_path, &numeric_id, book_id) &&
+        !reader_storage_mark_opened(book_id, sysmode_rtc_timestamp()))
+        Serial.printf("bookshelf: cannot mark opened id=%s\n", book_id);
+    reader_document_render();
+    g_disp->fullUpdate(false, false);
+    g_disp->backupPlane();
+    t2_btn_capture_end();
+    reader_document_set_reading_active(true);
+    Serial.printf("DOC: bookshelf visible-total=%lums\n",
+                  (unsigned long)(millis() - started));
+    if (g_shift) {
+        reader_txt_invalidate_pre_render();
+        sysmode_refresh_shift_indicator(*g_disp);
+    } else if (!t2_btn_capture_pending()) {
+        reader_document_pre_render();
+    }
+    return true;
 }
 
 // ── 统一按钮入口 ──
@@ -266,6 +321,11 @@ void app_handle_btn(uint8_t btn_state) {
             handle_file_set_result(file_set_back());
             return;
         }
+        if (g_mode == APP_MODE_BOOKSHELF) {
+            app_toggle_shift();
+            app_bookshelf_shift_changed(g_shift);
+            return;
+        }
         app_toggle_shift();
         Serial.printf("BTN BACK shift=%s\n", g_shift ? "ON" : "OFF");
         sysmode_refresh_shift_indicator(*g_disp);
@@ -300,6 +360,16 @@ void app_handle_btn(uint8_t btn_state) {
             case APP_MODE_FILE_SET:
                 handle_file_set_result(file_set_move_selection(-1));
                 break;
+            case APP_MODE_BOOKSHELF:
+                if (g_shift) {
+                    if (app_bookshelf_move_vertical(-1)) {
+                        g_shift = false;
+                        app_bookshelf_shift_changed(false);
+                    }
+                } else {
+                    app_bookshelf_move_horizontal(-1);
+                }
+                break;
             case APP_MODE_SET:      break;
         }
     }
@@ -329,6 +399,16 @@ void app_handle_btn(uint8_t btn_state) {
                 break;
             case APP_MODE_FILE_SET:
                 handle_file_set_result(file_set_move_selection(1));
+                break;
+            case APP_MODE_BOOKSHELF:
+                if (g_shift) {
+                    if (app_bookshelf_move_vertical(1)) {
+                        g_shift = false;
+                        app_bookshelf_shift_changed(false);
+                    }
+                } else {
+                    app_bookshelf_move_horizontal(1);
+                }
                 break;
             case APP_MODE_SET:      break;
         }
@@ -363,6 +443,26 @@ void app_handle_btn(uint8_t btn_state) {
             case APP_MODE_FILE_SET:
                 handle_file_set_result(file_set_enter());
                 break;
+
+            case APP_MODE_BOOKSHELF: {
+                const BookshelfEnterResult result = app_bookshelf_enter();
+                if (result == BOOKSHELF_RETURN) {
+                    app_bookshelf_close();
+                    return_to_launcher();
+                } else if (result == BOOKSHELF_OPEN_BOOK) {
+                    const char* path = app_bookshelf_selected_path();
+                    const ReaderDocumentType type =
+                        reader_document_detect_type(path);
+                    Serial.printf("DOC: bookshelf opening type=%d %s\n",
+                                  (int)type, path ? path : "");
+                    if (!open_reader_document(path, type,
+                                              APP_MODE_BOOKSHELF)) {
+                        app_set_mode(APP_MODE_BOOKSHELF);
+                        app_bookshelf_refresh();
+                    }
+                }
+                break;
+            }
 
             case APP_MODE_MENU:
                 if (g_shift) {
@@ -438,6 +538,7 @@ void app_handle_btn(uint8_t btn_state) {
                             char full[544];
                             snprintf(full, sizeof(full), "/sdcard%s", path);
                             Serial.printf("DOC: opening type=%d %s\n", (int)doc_type, full);
+                            g_reader_return_mode = APP_MODE_MENU;
                             app_set_mode(APP_MODE_READER);
                             g_disp->setMode(BB_MODE_4BPP);
                             const ReaderViewport viewport = {
@@ -451,6 +552,12 @@ void app_handle_btn(uint8_t btn_state) {
                             g_disp->clearWhite(false);
                             const uint32_t doc_start = millis();
                             if (reader_document_open(*g_disp, full, doc_type, viewport)) {
+                                uint64_t numeric_id = 0;
+                                char book_id[17] = {};
+                                if (reader_storage_book_id(full, &numeric_id,
+                                                           book_id))
+                                    reader_storage_mark_opened(
+                                        book_id, sysmode_rtc_timestamp());
                                 const uint32_t open_ms = millis() - doc_start;
                                 const uint32_t render_start = millis();
                                 reader_document_render();
@@ -520,6 +627,15 @@ void app_process_captured_buttons() {
             handle_txt_set_action(reader_txt_set_move_selection(delta));
         } else if (g_mode == APP_MODE_FILE_SET) {
             handle_file_set_result(file_set_move_selection(delta));
+        } else if (g_mode == APP_MODE_BOOKSHELF) {
+            if (g_shift) {
+                if (app_bookshelf_move_vertical(delta)) {
+                    g_shift = false;
+                    app_bookshelf_shift_changed(false);
+                }
+            } else {
+                app_bookshelf_move_horizontal(delta);
+            }
         }
     }
 }

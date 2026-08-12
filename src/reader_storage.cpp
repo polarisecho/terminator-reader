@@ -9,6 +9,7 @@ namespace {
 
 constexpr uint32_t STATE_MAGIC = 0x31534452U; // "RDS1"
 constexpr uint32_t STATS_MAGIC = 0x31535452U; // "RTS1"
+constexpr uint32_t OPEN_MAGIC = 0x314E504FU;  // "OPN1"
 constexpr uint16_t STORAGE_VERSION = 1;
 constexpr uint32_t BOOKMARK_EMPTY = 0xffffffffU;
 constexpr size_t HASH_WINDOW = 64U * 1024U;
@@ -27,6 +28,15 @@ struct StatsFile {
     uint16_t version;
     uint16_t size;
     uint64_t total_seconds;
+    uint32_t checksum;
+};
+
+struct OpenFile {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    uint64_t order;
+    uint64_t opened_at;
     uint32_t checksum;
 };
 #pragma pack(pop)
@@ -207,6 +217,63 @@ bool reader_storage_state_save(const char* book_id,
     disk.state = state;
     disk.checksum = checksum32(&disk, offsetof(StateFile, checksum));
     return atomic_write(path, &disk, sizeof(disk));
+}
+
+uint64_t reader_storage_open_order_load(const char* book_id) {
+    if (!book_id || strlen(book_id) != 16) return 0;
+    char path[512];
+    snprintf(path, sizeof(path), "/sdcard/t2/data/books/%s/opened.bin",
+             book_id);
+    OpenFile disk = {};
+    if (!read_exact(path, &disk, sizeof(disk)) || disk.magic != OPEN_MAGIC ||
+        disk.version != STORAGE_VERSION || disk.size != sizeof(OpenFile) ||
+        disk.checksum != checksum32(&disk, offsetof(OpenFile, checksum)))
+        return 0;
+    return disk.order;
+}
+
+uint64_t reader_storage_open_time_load(const char* book_id) {
+    if (!book_id || strlen(book_id) != 16) return 0;
+    char path[512];
+    snprintf(path, sizeof(path), "/sdcard/t2/data/books/%s/opened.bin",
+             book_id);
+    OpenFile disk = {};
+    if (!read_exact(path, &disk, sizeof(disk)) || disk.magic != OPEN_MAGIC ||
+        disk.version != STORAGE_VERSION || disk.size != sizeof(OpenFile) ||
+        disk.checksum != checksum32(&disk, offsetof(OpenFile, checksum)))
+        return 0;
+    return disk.opened_at;
+}
+
+bool reader_storage_mark_opened(const char* book_id, uint64_t opened_at,
+                                uint64_t* out_order) {
+    if (!book_id || strlen(book_id) != 16) return false;
+    const char* sequence_path = "/sdcard/t2/data/open-sequence.bin";
+    OpenFile sequence = {};
+    if (!read_exact(sequence_path, &sequence, sizeof(sequence)) ||
+        sequence.magic != OPEN_MAGIC || sequence.version != STORAGE_VERSION ||
+        sequence.size != sizeof(OpenFile) ||
+        sequence.checksum != checksum32(&sequence,
+                                        offsetof(OpenFile, checksum))) {
+        sequence.magic = OPEN_MAGIC;
+        sequence.version = STORAGE_VERSION;
+        sequence.size = sizeof(OpenFile);
+        sequence.order = 0;
+        sequence.opened_at = 0;
+    }
+    ++sequence.order;
+    sequence.checksum = checksum32(&sequence, offsetof(OpenFile, checksum));
+    if (!atomic_write(sequence_path, &sequence, sizeof(sequence))) return false;
+
+    char path[512];
+    snprintf(path, sizeof(path), "/sdcard/t2/data/books/%s/opened.bin",
+             book_id);
+    OpenFile marker = sequence;
+    marker.opened_at = opened_at;
+    marker.checksum = checksum32(&marker, offsetof(OpenFile, checksum));
+    if (!atomic_write(path, &marker, sizeof(marker))) return false;
+    if (out_order) *out_order = marker.order;
+    return true;
 }
 
 uint64_t reader_storage_total_time_load() {

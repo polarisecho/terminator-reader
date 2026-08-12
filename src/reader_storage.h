@@ -27,6 +27,12 @@ bool reader_storage_state_load(const char* book_id,
 bool reader_storage_state_save(const char* book_id,
                                const ReaderPersistentState& state);
 
+// Monotonic open order used by the bookshelf. It is independent of RTC time
+// and survives deletion of /sdcard/temp.
+uint64_t reader_storage_open_order_load(const char* book_id);
+uint64_t reader_storage_open_time_load(const char* book_id);
+bool reader_storage_mark_opened(const char* book_id, uint64_t opened_at,
+                                uint64_t* out_order = nullptr);
+
 uint64_t reader_storage_total_time_load();
 bool reader_storage_total_time_save(uint64_t seconds);
-

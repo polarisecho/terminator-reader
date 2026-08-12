@@ -15,6 +15,7 @@ typedef enum {
     APP_MODE_SET      = 4,  // 系统设置
     APP_MODE_IMAGE    = 5,  // 图片查看
     APP_MODE_FILE_SET = 6,  // 文件设置/EPUB元数据
+    APP_MODE_BOOKSHELF = 7, // 封面网格书架
 } AppMode;
 
 // ── 四个按钮的位定义（对应 t2_btnReadAll 返回值） ──
