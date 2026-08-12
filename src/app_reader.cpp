@@ -1,22 +1,56 @@
 #include "app_reader.h"
 #include "app_launcher.h"
+#include "app_file_set.h"
 #include "app_reader_menu.h"
 #include "app_reader_txt.h"
 #include "app_reader_txt_set.h"
 #include "reader_document.h"
+#include "sd.h"
 #include "sysmode.h"
 #include "img.h"
 #include "btn.h"
 #include "FastEPD.h"
 #include "power.h"
 #include <Arduino.h>
+#include <SD_MMC.h>
 #include <string.h>
+#include <sys/stat.h>
 
 static FASTEPD* g_disp = nullptr;
 static AppMode g_mode = APP_MODE_LAUNCHER;
 static uint8_t g_btn_prev = 0x0F;
 static bool g_shift = false;
 static uint32_t g_last_shift_press_ms = 0;
+
+static void close_file_set(bool reload_directory) {
+    file_set_close();
+    g_shift = false;
+    app_set_mode(APP_MODE_MENU);
+    if (reload_directory) {
+        char path[512];
+        strncpy(path, sd_dir_path(), sizeof(path) - 1);
+        path[sizeof(path) - 1] = 0;
+        menu_reader_open(path);
+    } else {
+        menu_reader_refresh();
+    }
+    g_btn_prev = t2_btnReadAll() & 0x0F;
+}
+
+static void handle_file_set_result(FileSetResult result) {
+    if (result == FILE_SET_CLOSE) close_file_set(false);
+    else if (result == FILE_SET_CLOSE_REFRESH) close_file_set(true);
+}
+
+static void ensure_reader_folders() {
+    static const char* const paths[] = {
+        "/Books", "/Books/Inbox", "/Books/Shelf", "/Books/Finished",
+    };
+    for (const char* path : paths) {
+        if (!SD_MMC.exists(path) && !SD_MMC.mkdir(path))
+            Serial.printf("APP: cannot create reader folder %s\n", path);
+    }
+}
 
 static void return_to_launcher() {
     menu_reader_close();
@@ -38,7 +72,9 @@ static void open_launcher_item(AppLauncherItem item) {
             menu_reader_open("/");
             break;
         case APP_LAUNCHER_READER:
-            Serial.println("APP: reader entry reserved");
+            ensure_reader_folders();
+            app_set_mode(APP_MODE_MENU);
+            if (!menu_reader_open("/Books/Shelf")) menu_reader_open("/Books");
             break;
         case APP_LAUNCHER_GALLERY:
             Serial.println("APP: gallery entry reserved");
@@ -143,6 +179,7 @@ void app_reader_init(FASTEPD& disp) {
 
     // 阅读器设置菜单（居中列表，复用主菜单布局参数）
     reader_txt_set_init(disp, 400, 50, disp.width() - 40, 100);
+    file_set_init(disp, 400, 50, disp.width() - 40, 100);
 
     // 同步当前按钮状态，避免进入时残留按键触发误操作
     //g_btn_prev = t2_btnReadAll() & 0x0F;
@@ -169,6 +206,7 @@ static void handle_txt_set_action(TxtSetAction act) {
         case TXT_SET_BOOKMARK_READ:
             reader_txt_set_close();
             app_set_mode(APP_MODE_READER);
+            reader_document_set_reading_active(true);
             reader_document_show_current();
             g_btn_prev = t2_btnReadAll() & 0x0F;
             break;
@@ -176,6 +214,7 @@ static void handle_txt_set_action(TxtSetAction act) {
             // The TOC jump renders the target page synchronously.
             reader_txt_set_close();
             app_set_mode(APP_MODE_READER);
+            reader_document_set_reading_active(true);
             g_btn_prev = t2_btnReadAll() & 0x0F;
             break;
         case TXT_SET_EXIT:
@@ -226,6 +265,10 @@ void app_handle_btn(uint8_t btn_state) {
             handle_txt_set_action(TXT_SET_RETURN);
             return;
         }
+        if (g_mode == APP_MODE_FILE_SET) {
+            handle_file_set_result(file_set_back());
+            return;
+        }
         app_toggle_shift();
         Serial.printf("BTN BACK shift=%s\n", g_shift ? "ON" : "OFF");
         sysmode_refresh_shift_indicator(*g_disp);
@@ -257,6 +300,9 @@ void app_handle_btn(uint8_t btn_state) {
             case APP_MODE_BOOK_SET:
                 handle_txt_set_action(reader_txt_set_select_prev());
                 break;
+            case APP_MODE_FILE_SET:
+                handle_file_set_result(file_set_move_selection(-1));
+                break;
             case APP_MODE_SET:      break;
         }
     }
@@ -284,6 +330,9 @@ void app_handle_btn(uint8_t btn_state) {
             case APP_MODE_BOOK_SET:
                 handle_txt_set_action(reader_txt_set_select_next());
                 break;
+            case APP_MODE_FILE_SET:
+                handle_file_set_result(file_set_move_selection(1));
+                break;
             case APP_MODE_SET:      break;
         }
     }
@@ -301,6 +350,7 @@ void app_handle_btn(uint8_t btn_state) {
                 menu_reader_refresh();
                 break;
             case APP_MODE_READER:
+                reader_document_set_reading_active(false);
                 app_set_mode(APP_MODE_BOOK_SET);
                 reader_txt_set_open();
                 g_btn_prev = t2_btnReadAll() & 0x0F;
@@ -313,9 +363,29 @@ void app_handle_btn(uint8_t btn_state) {
                 break;
             }
 
+            case APP_MODE_FILE_SET:
+                handle_file_set_result(file_set_enter());
+                break;
+
             case APP_MODE_MENU:
                 if (g_shift) {
-                    folder_up_or_launcher();
+                    if (menu_reader_selected_index() > 0 &&
+                        !menu_reader_selected_is_dir()) {
+                        const char* selected = menu_reader_selected_path();
+                        if (reader_document_detect_type(selected) ==
+                            READER_DOCUMENT_NONE) {
+                            Serial.printf("file-set: unsupported file %s\n",
+                                          selected);
+                            break;
+                        }
+                        char full[544];
+                        snprintf(full, sizeof(full), "/sdcard%s", selected);
+                        g_shift = false;
+                        app_set_mode(APP_MODE_FILE_SET);
+                        if (!file_set_open(full)) close_file_set(false);
+                    } else {
+                        folder_up_or_launcher();
+                    }
                 } else {
                     int sel = menu_reader_selected_index();
                     int n   = menu_reader_count();
@@ -400,6 +470,7 @@ void app_handle_btn(uint8_t btn_state) {
                                     (unsigned long)update_ms,
                                     (unsigned long)(millis() - doc_start));
                                 t2_btn_capture_end();
+                                reader_document_set_reading_active(true);
                                 if (!t2_btn_capture_pending()) {
                                     reader_document_pre_render();
                                 }
@@ -450,6 +521,8 @@ void app_process_captured_buttons() {
                 reader_document_move_pages(delta);
         } else if (g_mode == APP_MODE_BOOK_SET) {
             handle_txt_set_action(reader_txt_set_move_selection(delta));
+        } else if (g_mode == APP_MODE_FILE_SET) {
+            handle_file_set_result(file_set_move_selection(delta));
         }
     }
 }

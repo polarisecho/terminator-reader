@@ -66,10 +66,15 @@ void reader_document_render();
 void reader_document_show_current();
 void reader_document_pre_render();
 void reader_document_save_progress();
+// Active reading time stops after ten minutes without a page/navigation
+// action. poll() performs the timeout save and is safe to call every loop.
+void reader_document_set_reading_active(bool active);
+void reader_document_poll();
 
 int reader_document_current_page();
 int reader_document_total_pages();
 uint32_t reader_document_reading_time_sec();
+uint64_t reader_document_total_reading_time_sec();
 
 int reader_document_bookmark_page(int slot);
 bool reader_document_bookmark_set_current(int slot);

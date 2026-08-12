@@ -18,7 +18,7 @@
 namespace {
 
 constexpr uint32_t EPUB_CACHE_MAGIC = 0x31435045U; // "EPC1"
-constexpr uint16_t EPUB_CACHE_VERSION = 13;
+constexpr uint16_t EPUB_CACHE_VERSION = 1;
 constexpr uint32_t EPUB_CHAPTER_MAGIC = 0x31504843U; // "CHP1"
 constexpr uint32_t EPUB_TOC_MAGIC = 0x31434f54U; // "TOC1"
 constexpr uint32_t EPUB_IMAGE_MAGIC = 0x31474d49U; // "IMG1"
@@ -131,7 +131,7 @@ char g_chapter_path[512] = {};
 char g_toc_path[512] = {};
 char g_image_path[512] = {};
 char g_cover_path[512] = {};
-char g_position_path[512] = {};
+char g_storage_id[17] = {};
 uint32_t* g_chapter_offsets = nullptr;
 int* g_chapter_pages = nullptr;
 int g_chapter_count = 0;
@@ -155,15 +155,6 @@ char* epub_strdup(const char* text) {
     char* copy = (char*)epub_alloc(size);
     if (copy) memcpy(copy, text, size);
     return copy;
-}
-
-uint32_t fnv1a(const char* text) {
-    uint32_t hash = 2166136261U;
-    while (text && *text) {
-        hash ^= (uint8_t)*text++;
-        hash *= 16777619U;
-    }
-    return hash;
 }
 
 bool mkdir_p(const char* path) {
@@ -1748,12 +1739,7 @@ void show_cover() {
 }
 
 void write_epub_position() {
-    if (!g_position_path[0]) return;
-    FILE* file = fopen(g_position_path, "wb");
-    if (!file) return;
-    const uint8_t on_cover = g_on_cover ? 1 : 0;
-    fwrite(&on_cover, 1, 1, file);
-    fclose(file);
+    // The cover flag is persistent user state and is saved by reader_document.
 }
 
 bool cache_is_valid(const char* meta_path, const struct stat& source) {
@@ -2156,26 +2142,34 @@ void reader_epub_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
     reader_txt_init(disp, x, y, max_w, line_h);
 }
 
+void reader_epub_set_storage_id(const char* book_id) {
+    if (!book_id) book_id = "";
+    strncpy(g_storage_id, book_id, sizeof(g_storage_id) - 1);
+    g_storage_id[sizeof(g_storage_id) - 1] = 0;
+    reader_txt_set_storage_id(g_storage_id);
+}
+
 bool reader_epub_open(const char* epub_path) {
     const uint32_t open_start = millis();
     reader_epub_close();
     struct stat source = {};
     if (!epub_path || stat(epub_path, &source) != 0) return false;
 
-    const uint32_t hash = fnv1a(epub_path);
+    if (!g_storage_id[0]) {
+        Serial.println("EPUB: missing path-independent storage id");
+        return false;
+    }
     char cache_dir[512], meta_path[512], index_path[512];
-    snprintf(cache_dir, sizeof(cache_dir), "/sdcard/t2/epub/%08lx",
-             (unsigned long)hash);
+    snprintf(cache_dir, sizeof(cache_dir), "/sdcard/temp/reader/%s/epub",
+             g_storage_id);
     snprintf(g_cache_text_path, sizeof(g_cache_text_path), "%s/book.txt",
              cache_dir);
     snprintf(meta_path, sizeof(meta_path), "%s/source.meta", cache_dir);
     snprintf(g_chapter_path, sizeof(g_chapter_path), "%s/chapters.bin", cache_dir);
     snprintf(g_toc_path, sizeof(g_toc_path), "%s/toc.bin", cache_dir);
     snprintf(g_image_path, sizeof(g_image_path), "%s/images.bin", cache_dir);
-    snprintf(g_position_path, sizeof(g_position_path), "%s/position.bin", cache_dir);
     snprintf(index_path, sizeof(index_path),
-             "/sdcard/t2/index/t2/epub/%08lx/book.txt.idx",
-             (unsigned long)hash);
+             "/sdcard/temp/reader/%s/pages.idx", g_storage_id);
     if (!mkdir_p(cache_dir)) return false;
 
     struct stat cached_text = {};
@@ -2192,7 +2186,6 @@ bool reader_epub_open(const char* epub_path) {
         // The TXT paginator has its own persistent index. Invalidate it whenever
         // the flattened EPUB text is rebuilt so stale byte offsets cannot leak.
         remove(index_path);
-        remove(g_position_path);
         if (stat(epub_path, &source) != 0 ||
             !build_epub_text_cache(epub_path, cache_dir, g_cache_text_path,
                                    meta_path, g_chapter_path, g_toc_path,
@@ -2252,16 +2245,9 @@ bool reader_epub_open(const char* epub_path) {
     reader_txt_set_external_page_callbacks(is_epub_image_page,
                                            draw_epub_image_page);
 
-    g_on_cover = false;
-    if (g_cover_path[0] && reader_txt_current_page() == 0) {
-        FILE* position = fopen(g_position_path, "rb");
-        uint8_t saved = 1;
-        if (position) {
-            if (fread(&saved, 1, 1, position) != 1) saved = 1;
-            fclose(position);
-        }
-        g_on_cover = saved != 0;
-    }
+    // A new book opens on its cover. Persistent restoration happens in the
+    // document layer after the disposable caches have been loaded.
+    g_on_cover = g_cover_path[0] && reader_txt_current_page() == 0;
     Serial.printf("EPUB: mapped %d chapters, toc=%d, images=%d, cover=%s\n",
                   g_chapter_count, g_toc_count, g_image_count,
                   g_cover_path[0] ? "yes" : "no");
@@ -2294,7 +2280,6 @@ void reader_epub_close() {
     g_toc_path[0] = 0;
     g_image_path[0] = 0;
     g_cover_path[0] = 0;
-    g_position_path[0] = 0;
 }
 
 void reader_epub_next_page() {
@@ -2354,6 +2339,40 @@ bool reader_epub_bookmark_jump(int slot) {
     g_on_cover = false;
     write_epub_position();
     return true;
+}
+
+uint32_t reader_epub_current_offset() {
+    return g_on_cover ? 0 : reader_txt_current_offset();
+}
+
+uint32_t reader_epub_position_flags() {
+    return g_on_cover ? 1U : 0U;
+}
+
+bool reader_epub_restore_location(uint32_t offset, uint32_t flags) {
+    if ((flags & 1U) && g_cover_path[0]) {
+        g_on_cover = true;
+        return true;
+    }
+    g_on_cover = false;
+    return reader_txt_restore_offset(offset);
+}
+
+bool reader_epub_jump_location(uint32_t offset, uint32_t flags) {
+    if ((flags & 1U) && g_cover_path[0]) {
+        const bool changed = !g_on_cover;
+        g_on_cover = true;
+        if (changed) show_cover();
+        return true;
+    }
+    g_on_cover = false;
+    return reader_txt_jump_offset(offset);
+}
+
+int reader_epub_page_for_location(uint32_t offset, uint32_t flags) {
+    if ((flags & 1U) && g_cover_path[0]) return 0;
+    const int page = reader_txt_page_for_offset(offset);
+    return page < 0 ? -1 : page + (g_cover_path[0] ? 1 : 0);
 }
 
 static bool toc_is_leaf(int index) {

@@ -17,9 +17,9 @@
 //  索引文件结构（0.1 版，全 u32）
 // ═══════════════════════════════════
 
-#define IDX_FILE_VER    2
+#define IDX_FILE_VER    1
 #define IDX_HEADER_SLOTS 16      // 0-15 为头部保留
-#define IDX_MAGIC        0x32584449  // "IDX2"
+#define IDX_MAGIC        0x31584449  // "IDX1"
 #define PAGE_FLAG_INDENT 0x80000000  // 页偏移高位=1 表示该页首行缩进
 
 // 头部各槽位
@@ -27,19 +27,15 @@ enum {
     IDX_SCREEN_W    = 0,
     IDX_SCREEN_H    = 1,
     IDX_VERSION     = 2,
-    IDX_CUR_PAGE    = 3,
+    IDX_LAYOUT      = 3,
     IDX_TOTAL_PAGES = 4,
-    IDX_READ_TIME   = 5,
-    IDX_BM0         = 6,
-    IDX_BM1         = 7,
-    IDX_BM2         = 8,
-    IDX_BM3         = 9,
-    IDX_BM4         = 10,
-    IDX_BM_MAGIC    = 11,
+    IDX_SOURCE_LO   = 5,
+    IDX_SOURCE_HI   = 6,
+    IDX_SOURCE_TIME = 7,
+    IDX_MAGIC_SLOT  = 12,
     // 12-15 留空
 };
 
-static const uint32_t BOOKMARK_MAGIC = 0x314D4B42U; // "BKM1"
 static const uint32_t BOOKMARK_EMPTY = 0xFFFFFFFFU;
 
 // ═══════════════════════════════════
@@ -55,6 +51,7 @@ static uint32_t* g_page_offsets = nullptr;  // PSRAM
 static uint32_t  g_total_pages  = 0;
 static char      g_txt_path[512] = {0};
 static char      g_idx_path[512] = {0};
+static char      g_storage_id[17] = {0};
 static FILE*     g_txt_file = nullptr;
 static ReaderTxtExternalPageFn g_external_page = nullptr;
 static ReaderTxtExternalRenderFn g_external_render = nullptr;
@@ -99,12 +96,12 @@ static bool render_page_content(int page) {
 //  路径工具
 // ═══════════════════════════════════
 
-static void make_idx_path(const char* txt_path, char* out, size_t sz) {
-    const char* pre = "/sdcard/";
-    size_t n = strlen(pre);
-    if (strncmp(txt_path, pre, n) == 0) {
-        snprintf(out, sz, "/sdcard/t2/index/%s.idx", txt_path + n);
+static void make_idx_path(char* out, size_t sz) {
+    if (!g_storage_id[0]) {
+        if (sz) out[0] = 0;
+        return;
     }
+    snprintf(out, sz, "/sdcard/temp/reader/%s/pages.idx", g_storage_id);
 }
 
 static void mkdir_p(const char* path) {
@@ -123,6 +120,22 @@ static void mkdir_p(const char* path) {
     if (!SD_MMC.exists(sd_root)) SD_MMC.mkdir(sd_root);
 }
 
+static uint32_t index_layout_signature() {
+    const uint32_t values[] = {
+        (uint32_t)g_x, (uint32_t)g_y, (uint32_t)g_max_w,
+        (uint32_t)g_line_h, (uint32_t)READER_LINE_SPACING,
+        (uint32_t)READER_INDENT,
+    };
+    uint32_t hash = 2166136261U;
+    for (uint32_t value : values) {
+        for (int shift = 0; shift < 32; shift += 8) {
+            hash ^= (uint8_t)(value >> shift);
+            hash *= 16777619U;
+        }
+    }
+    return hash;
+}
+
 // ═══════════════════════════════════
 //  索引读写
 // ═══════════════════════════════════
@@ -134,18 +147,25 @@ static bool load_index() {
 
     uint32_t hdr[IDX_HEADER_SLOTS];
     if (fread(hdr, sizeof(hdr), 1, f) != 1) { Serial.println("reader: idx 头读取失败"); fclose(f); return false; }
-    if (hdr[IDX_VERSION] != IDX_FILE_VER)     { Serial.printf("reader: idx 版本不匹配 %u != %u\n", hdr[IDX_VERSION], IDX_FILE_VER); fclose(f); return false; }
-
-    g_cur_page   = hdr[IDX_CUR_PAGE];
-    g_total_pages = hdr[IDX_TOTAL_PAGES];
-    g_reading_total_sec = hdr[IDX_READ_TIME];  // 累加：从上次保存的阅读时间恢复
-    reset_bookmarks();
-    if (hdr[IDX_BM_MAGIC] == BOOKMARK_MAGIC) {
-        for (int i = 0; i < READER_BOOKMARK_COUNT; ++i) {
-            uint32_t page = hdr[IDX_BM0 + i];
-            if (page < g_total_pages) g_bookmarks[i] = page;
-        }
+    struct stat source = {};
+    const bool have_source = stat(g_txt_path, &source) == 0;
+    const uint64_t source_size = have_source ? (uint64_t)source.st_size : 0;
+    if (hdr[IDX_VERSION] != IDX_FILE_VER || hdr[IDX_MAGIC_SLOT] != IDX_MAGIC ||
+        hdr[IDX_SCREEN_W] != (uint32_t)g_disp->width() ||
+        hdr[IDX_SCREEN_H] != (uint32_t)g_disp->height() ||
+        hdr[IDX_LAYOUT] != index_layout_signature() || !have_source ||
+        hdr[IDX_SOURCE_LO] != (uint32_t)source_size ||
+        hdr[IDX_SOURCE_HI] != (uint32_t)(source_size >> 32) ||
+        hdr[IDX_SOURCE_TIME] != (uint32_t)source.st_mtime) {
+        Serial.printf("reader: index format/layout mismatch version=%u\n",
+                      (unsigned)hdr[IDX_VERSION]);
+        fclose(f);
+        return false;
     }
+
+    g_cur_page   = 0;
+    g_total_pages = hdr[IDX_TOTAL_PAGES];
+    reset_bookmarks();
     if (g_total_pages == 0) { fclose(f); return false; }
 
     g_page_offsets = (uint32_t*)ps_malloc(g_total_pages * sizeof(uint32_t));
@@ -178,11 +198,15 @@ static bool save_index() {
     hdr[IDX_SCREEN_W]    = (uint32_t)g_disp->width();
     hdr[IDX_SCREEN_H]    = (uint32_t)g_disp->height();
     hdr[IDX_VERSION]     = IDX_FILE_VER;
-    hdr[IDX_CUR_PAGE]    = (uint32_t)g_cur_page;
+    hdr[IDX_LAYOUT]      = index_layout_signature();
     hdr[IDX_TOTAL_PAGES] = g_total_pages;
-    hdr[IDX_BM_MAGIC]    = BOOKMARK_MAGIC;
-    for (int i = 0; i < READER_BOOKMARK_COUNT; ++i) {
-        hdr[IDX_BM0 + i] = g_bookmarks[i];
+    hdr[IDX_MAGIC_SLOT]   = IDX_MAGIC;
+    struct stat source = {};
+    if (stat(g_txt_path, &source) == 0) {
+        const uint64_t source_size = (uint64_t)source.st_size;
+        hdr[IDX_SOURCE_LO] = (uint32_t)source_size;
+        hdr[IDX_SOURCE_HI] = (uint32_t)(source_size >> 32);
+        hdr[IDX_SOURCE_TIME] = (uint32_t)source.st_mtime;
     }
     // reading_time 留 0；12-15 保留为 0
 
@@ -478,13 +502,23 @@ void reader_txt_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
     attachInterrupt(digitalPinToInterrupt(PCA9535_INT), btn_isr, FALLING);
 }
 
+void reader_txt_set_storage_id(const char* book_id) {
+    if (!book_id) book_id = "";
+    strncpy(g_storage_id, book_id, sizeof(g_storage_id) - 1);
+    g_storage_id[sizeof(g_storage_id) - 1] = 0;
+}
+
 bool reader_txt_open(const char* txt_path) {
     const uint32_t open_start = millis();
     reader_txt_close();
 
     strncpy(g_txt_path, txt_path, sizeof(g_txt_path) - 1);
     g_txt_path[sizeof(g_txt_path) - 1] = 0;
-    make_idx_path(txt_path, g_idx_path, sizeof(g_idx_path));
+    make_idx_path(g_idx_path, sizeof(g_idx_path));
+    if (!g_idx_path[0]) {
+        Serial.println("reader: missing path-independent storage id");
+        return false;
+    }
 
     // 尝试加载已有索引
 #ifdef READER_FORCE_REBUILD
@@ -627,11 +661,7 @@ static void pre_render_next_page() {
 // ═══════════════════════════════════
 
 static void turn_page(int new_page) {
-    uint32_t now = millis();
-    if (g_last_turn_ms > 0 && now > g_last_turn_ms) {
-        g_reading_total_sec += (now - g_last_turn_ms) / 1000;
-    }
-    g_last_turn_ms = now;
+    g_last_turn_ms = millis();
 
     g_cur_page = new_page;
     g_disp->setMode(BB_MODE_4BPP);
@@ -695,6 +725,23 @@ int reader_txt_page_for_offset(uint32_t offset) {
     return hi < 0 ? 0 : hi;
 }
 
+uint32_t reader_txt_current_offset() {
+    return reader_txt_page_offset(g_cur_page);
+}
+
+bool reader_txt_restore_offset(uint32_t offset) {
+    const int page = reader_txt_page_for_offset(offset);
+    if (page < 0) return false;
+    g_cur_page = page;
+    g_pre_rendered_page = -1;
+    return true;
+}
+
+bool reader_txt_jump_offset(uint32_t offset) {
+    const int page = reader_txt_page_for_offset(offset);
+    return page >= 0 && reader_txt_jump_page(page);
+}
+
 void reader_txt_pre_render() {
     if (!t2_btn_capture_pending()) pre_render_next_page();
 }
@@ -704,25 +751,7 @@ void reader_txt_invalidate_pre_render() {
 }
 
 void reader_txt_save_page() {
-    if (!g_idx_path[0] || !g_page_offsets) return;
-    FILE* f = fopen(g_idx_path, "r+b");
-    if (!f) { Serial.println("reader: 保存页码失败，无法打开 idx"); return; }
-    // 先把当前会话累计的时间叠加到 g_reading_total_sec
-    uint32_t now = millis();
-    if (g_last_turn_ms > 0 && now > g_last_turn_ms) {
-        g_reading_total_sec += (now - g_last_turn_ms) / 1000;
-    }
-    g_last_turn_ms = now;
-    // 写页码
-    fseek(f, IDX_CUR_PAGE * sizeof(uint32_t), SEEK_SET);
-    uint32_t v = (uint32_t)g_cur_page;
-    fwrite(&v, sizeof(v), 1, f);
-    // 写阅读时间（单位：秒）
-    fseek(f, IDX_READ_TIME * sizeof(uint32_t), SEEK_SET);
-    uint32_t t = g_reading_total_sec;
-    fwrite(&t, sizeof(t), 1, f);
-    fclose(f);
-    Serial.printf("reader: 页码 %u 阅读时间 %us 已保存\n", v, t);
+    // pages.idx is disposable. User progress is saved by reader_document.
 }
 
 int reader_txt_current_page() { return g_cur_page; }
@@ -739,24 +768,7 @@ bool reader_txt_bookmark_set_current(int slot) {
     if (slot < 0 || slot >= READER_BOOKMARK_COUNT || !g_idx_path[0] ||
         g_cur_page < 0 || g_cur_page >= (int)g_total_pages) return false;
 
-    uint32_t updated[READER_BOOKMARK_COUNT];
-    memcpy(updated, g_bookmarks, sizeof(updated));
-    updated[slot] = (uint32_t)g_cur_page;
-
-    FILE* f = fopen(g_idx_path, "r+b");
-    if (!f) return false;
-    uint32_t magic = BOOKMARK_MAGIC;
-    // Write data first and the validity marker last. If power is lost during
-    // the write, an old index cannot expose partially written slots as valid.
-    bool ok = fseek(f, IDX_BM0 * sizeof(uint32_t), SEEK_SET) == 0 &&
-              fwrite(updated, sizeof(uint32_t), READER_BOOKMARK_COUNT, f) ==
-                  READER_BOOKMARK_COUNT &&
-              fseek(f, IDX_BM_MAGIC * sizeof(uint32_t), SEEK_SET) == 0 &&
-              fwrite(&magic, sizeof(magic), 1, f) == 1;
-    fclose(f);
-    if (!ok) return false;
-
-    memcpy(g_bookmarks, updated, sizeof(g_bookmarks));
+    g_bookmarks[slot] = (uint32_t)g_cur_page;
     Serial.printf("reader: bookmark %d = page %d\n", slot + 1,
                   g_cur_page + 1);
     return true;
@@ -768,7 +780,6 @@ bool reader_txt_bookmark_jump(int slot) {
     g_cur_page = page;
     g_pre_rendered_page = -1;
     g_last_turn_ms = millis();
-    reader_txt_save_page();
     return true;
 }
 

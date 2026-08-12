@@ -1,0 +1,32 @@
+#pragma once
+
+#include <stdint.h>
+#include <stddef.h>
+
+#include "reader_document.h"
+
+// Persistent user data format. Everything stored here must survive removal of
+// /sdcard/temp. Version numbers start at 1 because no legacy data is retained.
+struct ReaderPersistentState {
+    uint64_t book_id;
+    uint64_t reading_seconds;
+    uint32_t position_offset;
+    uint32_t position_flags;
+    uint32_t bookmark_offsets[READER_BOOKMARK_COUNT];
+    uint32_t bookmark_flags[READER_BOOKMARK_COUNT];
+};
+
+// Build a path-independent fingerprint from the source file. The returned
+// lower-case hexadecimal id is always 16 characters plus NUL.
+bool reader_storage_book_id(const char* source_path, uint64_t* out_id,
+                            char out_hex[17]);
+
+bool reader_storage_cache_dir(const char* book_id, char* out, size_t out_size);
+bool reader_storage_state_load(const char* book_id,
+                               ReaderPersistentState* out_state);
+bool reader_storage_state_save(const char* book_id,
+                               const ReaderPersistentState& state);
+
+uint64_t reader_storage_total_time_load();
+bool reader_storage_total_time_save(uint64_t seconds);
+
