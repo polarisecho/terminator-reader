@@ -60,6 +60,8 @@ static ReaderTxtExternalRenderFn g_external_render = nullptr;
 static uint32_t g_reading_total_sec = 0;
 static uint32_t g_last_turn_ms = 0;
 static bool g_footer_show_rtc = false;
+static char g_footer_chapter_once[256] = {};
+static bool g_skip_pre_render_once = false;
 static uint32_t g_bookmarks[READER_BOOKMARK_COUNT] = {
     BOOKMARK_EMPTY, BOOKMARK_EMPTY, BOOKMARK_EMPTY,
     BOOKMARK_EMPTY, BOOKMARK_EMPTY
@@ -69,6 +71,40 @@ static void reset_bookmarks() {
     for (int i = 0; i < READER_BOOKMARK_COUNT; ++i) {
         g_bookmarks[i] = BOOKMARK_EMPTY;
     }
+}
+
+static void fit_footer_ellipsis(const char* source, char* out,
+                                size_t out_size, int max_width) {
+    if (!out || out_size == 0) return;
+    out[0] = 0;
+    if (!source || max_width <= 0) return;
+    if (utf8font_measure_text(source) <= max_width) {
+        strncpy(out, source, out_size - 1);
+        out[out_size - 1] = 0;
+        return;
+    }
+    static const char dots[] = "...";
+    const int dots_width = utf8font_measure_text(dots);
+    const char* p = source;
+    size_t used = 0;
+    int width = 0;
+    while (*p) {
+        const uint8_t len = utf8_char_length((uint8_t)*p);
+        if (len == 0) { ++p; continue; }
+        const uint16_t cp = decode_utf8_to_codepoint(p, len);
+        int advance = get_glyph_adv_width(cp);
+        if (cp == 0x20) advance = g_line_h / 2;
+        if (advance < 0) advance = 0;
+        if (width + advance + dots_width > max_width ||
+            used + len + sizeof(dots) > out_size) break;
+        memcpy(out + used, p, len);
+        used += len;
+        width += advance;
+        p += len;
+    }
+    out[used] = 0;
+    if (used + sizeof(dots) <= out_size)
+        memcpy(out + used, dots, sizeof(dots));
 }
 
 // 预渲染中断标志
@@ -589,11 +625,24 @@ void reader_txt_close() {
     g_txt_path[0] = 0;
     g_idx_path[0] = 0;
     g_footer_show_rtc = false;
+    g_footer_chapter_once[0] = 0;
+    g_skip_pre_render_once = false;
     reset_bookmarks();
 }
 
 void reader_txt_set_page_number_offset(int offset) {
     g_page_number_offset = offset < 0 ? 0 : offset;
+}
+
+void reader_txt_set_footer_chapter_once(const char* title) {
+    if (!title) title = "";
+    strncpy(g_footer_chapter_once, title,
+            sizeof(g_footer_chapter_once) - 1);
+    g_footer_chapter_once[sizeof(g_footer_chapter_once) - 1] = 0;
+}
+
+void reader_txt_skip_pre_render_once() {
+    g_skip_pre_render_once = true;
 }
 
 // ═══════════════════════════════════
@@ -682,7 +731,9 @@ static void turn_page(int new_page) {
     g_disp->backupPlane();
     t2_btn_capture_end();
 
-    if (!t2_btn_capture_pending()) pre_render_next_page();
+    const bool skip_pre_render = g_skip_pre_render_once;
+    g_skip_pre_render_once = false;
+    if (!skip_pre_render && !t2_btn_capture_pending()) pre_render_next_page();
 }
 
 void reader_txt_next_page() {
@@ -703,7 +754,7 @@ void reader_txt_move_pages(int delta) {
 
 bool reader_txt_jump_page(int page) {
     if (page < 0 || page >= (int)g_total_pages) return false;
-    if (page != g_cur_page) turn_page(page);
+    if (page != g_cur_page || g_footer_chapter_once[0]) turn_page(page);
     return true;
 }
 
@@ -945,20 +996,54 @@ void reader_txt_render() {
     char pn[32];
     snprintf(pn, sizeof(pn), "%d / %d", g_cur_page + 1 + g_page_number_offset,
              (int)g_total_pages + g_page_number_offset);
-    int pn_w = (int)(strlen(pn) * g_line_h * 0.6f);
-    int pn_x = (scr_w - pn_w) / 2;
+    char footer_source[320];
+    if (!g_in_pre_render && g_footer_chapter_once[0]) {
+        snprintf(footer_source, sizeof(footer_source), "%s %s", pn,
+                 g_footer_chapter_once);
+    } else {
+        strncpy(footer_source, pn, sizeof(footer_source) - 1);
+        footer_source[sizeof(footer_source) - 1] = 0;
+    }
+    int mv = sysmode_read_battery_mv();
+    char vs[16];
+    sysmode_format_footer_battery(vs, sizeof(vs), mv);
+    const int battery_w = utf8font_measure_text(vs);
+    int footer_left = 5 + battery_w + g_line_h / 5;
+    int footer_right = scr_w - 500;
+    if (app_is_shift()) {
+        const int shift_w = utf8font_measure_text("SHIFT");
+        const int shift_x = scr_w * 3 / 4 - shift_w / 2;
+        // Keep one-third of a glyph between a possibly long chapter title and
+        // the separately refreshed SHIFT overlay.
+        footer_right = min(footer_right, shift_x - g_line_h / 3);
+    }
+    if (footer_right <= footer_left) {
+        footer_left = 0;
+        footer_right = scr_w;
+    }
+    char footer_center[320];
+    fit_footer_ellipsis(footer_source, footer_center, sizeof(footer_center),
+                        footer_right - footer_left);
+    const int footer_w = utf8font_measure_text(footer_center);
+    int pn_x = footer_left + max(0, (footer_right - footer_left - footer_w) / 2);
     if (pn_x < 0) pn_x = 0;
     int foot_y = scr_h - g_line_h - 2;
     if (foot_y < g_y) foot_y = g_y;
 
     // ── 左下角电压 ──
-    int mv = sysmode_read_battery_mv();
-    char vs[16];
-    sysmode_format_footer_battery(vs, sizeof(vs), mv);
     const bool footer_warning =
         sysmode_begin_footer_warning(*g_disp, foot_y, mv);
-    sysmode_draw_footer_text(*g_disp, footer_warning, pn, pn_x, foot_y,
-                             10000, g_line_h);
+    // Single-line clipping prevents a long chapter title from wrapping into
+    // the body or crossing into the SHIFT indicator.
+    if (footer_warning) {
+        utf8font_drawSingleLine_inverted_buf(
+            footer_center, pn_x, foot_y, footer_right, g_line_h,
+            g_disp->currentBuffer(), scr_w, scr_h);
+    } else {
+        utf8font_drawSingleLine_buf(footer_center, pn_x, foot_y, footer_right,
+                                    g_line_h, g_disp->currentBuffer(),
+                                    scr_w, scr_h);
+    }
     sysmode_draw_footer_text(*g_disp, footer_warning, vs, 5, foot_y, 500,
                              g_line_h);
 
@@ -974,5 +1059,7 @@ void reader_txt_render() {
     int tw = utf8font_measure_text(ts);
     sysmode_draw_footer_text(*g_disp, footer_warning, ts, scr_w - tw - 5,
                              foot_y, scr_w - 5, g_line_h);
+
+    if (!g_in_pre_render) g_footer_chapter_once[0] = 0;
 
 }

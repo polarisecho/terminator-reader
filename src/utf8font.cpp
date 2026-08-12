@@ -760,6 +760,30 @@ void utf8font_drawSingleLine_buf(const char* str, int x, int y, int right_x,
     }
 }
 
+void utf8font_drawSingleLine_inverted_buf(const char* str, int x, int y,
+                                          int right_x, int line_height,
+                                          uint8_t* buf, int buf_w, int buf_h) {
+    if (!str || !buf || right_x <= x) return;
+    const char* p = str;
+    int cur_x = x;
+    while (*p && *p != '\n') {
+        const uint8_t len = utf8_char_length((uint8_t)*p);
+        if (len == 0) { ++p; continue; }
+        const uint16_t cp = decode_utf8_to_codepoint(p, len);
+        int advance = get_glyph_adv_width(cp);
+        if (cp == 0x20) advance = line_height / 2;
+        else if (cp == 0x09) {
+            const int tab_width = max(1, line_height * 2);
+            advance = tab_width - (cur_x % tab_width);
+        }
+        if (advance > 0 && cur_x + advance > right_x) break;
+        const int drawn = utf8font_draw_glyph_inverted_buf(
+            cp, cur_x, y, buf, buf_w, buf_h);
+        if (drawn > 0) cur_x += drawn;
+        p += len;
+    }
+}
+
 void utf8font_drawSentance_4bpp(const char* str, int x, int y, int max_width, int line_height,
                                 uint8_t* buf, int buf_w, int buf_h) {
     const char* p = str;

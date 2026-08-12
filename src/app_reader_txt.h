@@ -20,6 +20,12 @@ class FASTEPD;
 void reader_txt_init(FASTEPD& disp, int x, int y, int max_w, int line_h);
 void reader_txt_set_page_number_offset(int offset);
 void reader_txt_set_storage_id(const char* book_id);
+// Appends a chapter title to the footer of the next foreground render only.
+// Pre-rendered pages do not consume this label.
+void reader_txt_set_footer_chapter_once(const char* title);
+// Suppresses the automatic next-page pre-render after the next foreground
+// page turn. Used by chapter navigation before its 1bpp SHIFT overlay.
+void reader_txt_skip_pre_render_once();
 
 typedef bool (*ReaderTxtExternalPageFn)(int page);
 typedef bool (*ReaderTxtExternalRenderFn)(int page);

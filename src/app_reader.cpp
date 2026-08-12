@@ -87,16 +87,13 @@ static void open_launcher_item(AppLauncherItem item) {
     }
 }
 
-static void move_reader_chapters_and_leave_shift(int delta) {
-    // The chapter page is rendered synchronously. Clear SHIFT first so the
-    // new 4BPP framebuffer never contains the transient indicator.
-    g_shift = false;
+static void move_reader_chapters_keep_shift(int delta) {
+    // Chapter rendering is synchronous. Keep SHIFT logically active, then
+    // restore its indicator as a separate 1bpp overlay after the 4bpp page.
     if (reader_document_move_chapters(delta)) {
-        Serial.println("BTN SHIFT auto-off after chapter jump");
-    } else {
-        // At the first/last chapter no page was changed, so keep the current
-        // on-screen SHIFT state usable.
-        g_shift = true;
+        reader_txt_invalidate_pre_render();
+        sysmode_refresh_shift_indicator(*g_disp);
+        Serial.println("BTN SHIFT retained after chapter jump");
     }
 }
 
@@ -289,7 +286,7 @@ void app_handle_btn(uint8_t btn_state) {
                 break;
             case APP_MODE_READER:
                 if (g_shift && reader_document_chapter_count() > 0)
-                    move_reader_chapters_and_leave_shift(-1);
+                    move_reader_chapters_keep_shift(-1);
                 else
                     reader_document_prev_page();
                 break;
@@ -319,7 +316,7 @@ void app_handle_btn(uint8_t btn_state) {
                 break;
             case APP_MODE_READER:
                 if (g_shift && reader_document_chapter_count() > 0)
-                    move_reader_chapters_and_leave_shift(1);
+                    move_reader_chapters_keep_shift(1);
                 else
                     reader_document_next_page();
                 break;
@@ -516,7 +513,7 @@ void app_process_captured_buttons() {
             else menu_reader_move_selection(delta);
         } else if (g_mode == APP_MODE_READER) {
             if (g_shift && reader_document_chapter_count() > 0)
-                move_reader_chapters_and_leave_shift(delta);
+                move_reader_chapters_keep_shift(delta);
             else
                 reader_document_move_pages(delta);
         } else if (g_mode == APP_MODE_BOOK_SET) {

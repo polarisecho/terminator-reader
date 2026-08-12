@@ -315,7 +315,6 @@ void sysmode_draw_statusbar(FASTEPD& disp) {
 // ═══════════════════════════════════════════
 
 void sysmode_refresh_shift_indicator(FASTEPD& disp) {
-    const int previous_mode = disp.getMode();
     const FontIndexHeader* hdr = utf8font_header();
     int font_h = hdr ? hdr->glyph_height : 100;
     int scr_w = disp.width();
@@ -340,7 +339,13 @@ void sysmode_refresh_shift_indicator(FASTEPD& disp) {
         e = s_y + s_h;               // inclusive: refresh height + 1
     }
 
-    disp.setMode(BB_MODE_1BPP);
+    if (disp.getMode() != BB_MODE_1BPP) {
+        // A 4bpp full page occupies the storage aliased by the 1bpp history
+        // plane. Initialize both overlay planes before the first partial.
+        disp.begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
+    } else {
+        disp.setMode(BB_MODE_1BPP);
+    }
     disp.fillRect(s_x, s_y, s_w + 1, s_h, BBEP_WHITE);
     if (app_is_shift()) {
         utf8font_drawSentance_buf("SHIFT", s_x, s_y, scr_w - 5, font_h,
@@ -348,7 +353,8 @@ void sysmode_refresh_shift_indicator(FASTEPD& disp) {
     }
 
     disp.partialUpdate(false, s, e);
-    disp.setMode(previous_mode);
+    // Stay in 1bpp so a second SHIFT press can erase the existing indicator
+    // using the comparison plane. Page rendering explicitly switches to 4bpp.
 }
 
 // ═══════════════════════════════════════════

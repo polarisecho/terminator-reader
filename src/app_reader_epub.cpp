@@ -2457,6 +2457,9 @@ bool reader_epub_move_chapters(int delta) {
             "EPUB: jump chapter %d/%d toc=%d page=%d title=%s\n",
             target + 1, toc_chapters, toc_index + 1,
             g_toc_pages[toc_index] + 1, g_toc_entries[toc_index].title);
+        reader_txt_set_footer_chapter_once(g_toc_entries[toc_index].title);
+        reader_txt_skip_pre_render_once();
+        reader_txt_invalidate_pre_render();
         return reader_txt_jump_page(g_toc_pages[toc_index]);
     }
 
@@ -2472,6 +2475,11 @@ bool reader_epub_move_chapters(int delta) {
     write_epub_position();
     Serial.printf("EPUB: jump chapter %d/%d page %d\n", target + 1,
                   g_chapter_count, g_chapter_pages[target] + 1);
+    char chapter_label[48];
+    snprintf(chapter_label, sizeof(chapter_label), "Chapter %d", target + 1);
+    reader_txt_set_footer_chapter_once(chapter_label);
+    reader_txt_skip_pre_render_once();
+    reader_txt_invalidate_pre_render();
     return reader_txt_jump_page(g_chapter_pages[target]);
 }
 
