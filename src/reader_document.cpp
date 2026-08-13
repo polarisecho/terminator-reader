@@ -194,12 +194,6 @@ bool save_state_internal(const char* reason) {
         Serial.println("reader-state: global time save failed");
     }
     g_page_changes_since_save = 0;
-    Serial.printf(
-        "reader-state: saved reason=%s offset=%u flags=%u book=%llus total=%llus\n",
-        reason, (unsigned)g_state.position_offset,
-        (unsigned)g_state.position_flags,
-        (unsigned long long)g_state.reading_seconds,
-        (unsigned long long)g_total_reading_seconds);
     return true;
 }
 
