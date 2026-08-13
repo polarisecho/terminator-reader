@@ -1698,8 +1698,11 @@ bool draw_cover() {
     const bool ok = ext && strcasecmp(ext, ".png") == 0
         ? img_show_png_cached(*g_epub_disp, g_cover_path)
         : img_show_jpg_cached(*g_epub_disp, g_cover_path);
+    if (!ok)
+        img_draw_error_placeholder(*g_epub_disp, g_cover_path,
+                                   img_get_last_error());
     img_set_force_linear_gray(false);
-    return ok;
+    return true;
 }
 
 int image_index_for_page(int page) {
@@ -1721,13 +1724,28 @@ bool draw_epub_image_page(int page) {
     g_epub_disp->setMode(BB_MODE_4BPP);
     g_epub_disp->fillScreen(0x0F);
     const char* ext = strrchr(path, '.');
-    const bool ok = ext && strcasecmp(ext, ".png") == 0
+    const bool decoded = ext && strcasecmp(ext, ".png") == 0
         ? img_show_png_cached(*g_epub_disp, path)
         : img_show_jpg_cached(*g_epub_disp, path);
+    if (!decoded) {
+        const char* display_name = strrchr(path, '/');
+        display_name = display_name ? display_name + 1 : path;
+        // New caches retain the original EPUB resource basename after the
+        // stable page-NNN- prefix. Old page-NNN.ext caches remain readable.
+        if (strncmp(display_name, "page-", 5) == 0 &&
+            display_name[5] >= '0' && display_name[5] <= '9' &&
+            display_name[6] >= '0' && display_name[6] <= '9' &&
+            display_name[7] >= '0' && display_name[7] <= '9' &&
+            display_name[8] == '-')
+            display_name += 9;
+        img_draw_error_placeholder(*g_epub_disp, display_name,
+                                   img_get_last_error());
+    }
     img_set_force_linear_gray(false);
     Serial.printf("EPUB: render image page %d/%d %s status=%s\n",
-                  index + 1, g_image_count, path, ok ? "ok" : "fail");
-    return ok;
+                  index + 1, g_image_count, path,
+                  decoded ? "ok" : "error-placeholder");
+    return true;
 }
 
 void show_cover() {
@@ -2005,10 +2023,28 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
                     const bool is_cover = cover_resource[0] &&
                         strcmp(image_resource, cover_resource) == 0;
                     if (found_image && (is_png || is_jpeg) && !is_cover) {
+                        char original_name[128] = {};
+                        const char* resource_name = strrchr(image_resource, '/');
+                        resource_name = resource_name ? resource_name + 1
+                                                      : image_resource;
+                        size_t name_used = 0;
+                        for (const char* p = resource_name; *p &&
+                             name_used + 1 < sizeof(original_name); ++p) {
+                            const unsigned char ch = (unsigned char)*p;
+                            const bool forbidden = ch < 0x20 || ch == '<' ||
+                                ch == '>' || ch == ':' || ch == '"' ||
+                                ch == '/' || ch == '\\' || ch == '|' ||
+                                ch == '?' || ch == '*';
+                            original_name[name_used++] = forbidden ? '_' : *p;
+                        }
+                        original_name[name_used] = 0;
+                        if (!original_name[0])
+                            snprintf(original_name, sizeof(original_name),
+                                     "image.%s", is_png ? "png" : "jpg");
                         char cached_image[384];
                         snprintf(cached_image, sizeof(cached_image),
-                                 "%s/page-%03d.%s", cache_dir, image_count,
-                                 is_png ? "png" : "jpg");
+                                 "%s/page-%03d-%s", cache_dir, image_count,
+                                 original_name);
                         if (zip.extract_to_file(image_resource, cached_image)) {
                             if (chapters == chapter_capacity) {
                                 const int new_capacity = chapter_capacity * 2;

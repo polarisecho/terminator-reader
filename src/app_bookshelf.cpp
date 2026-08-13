@@ -7,6 +7,7 @@
 #include "img.h"
 #include "reader_storage.h"
 #include "sysmode.h"
+#include "thumbnail_cache.h"
 #include "utf8font.h"
 
 #include <Arduino.h>
@@ -233,6 +234,7 @@ void fit_ellipsis(const char* source, char* out, size_t out_size,
 
 bool prepare_cover(const BookEntry& book, char* out, size_t out_size) {
     if (!book.epub || !book.id[0]) return false;
+    if (thumbnail_failure_cached(book.id)) return false;
     ensure_dir("/sdcard/temp");
     ensure_dir("/sdcard/temp/reader");
     char dir[544];
@@ -249,7 +251,57 @@ bool prepare_cover(const BookEntry& book, char* out, size_t out_size) {
             stat(out, &st) == 0 && S_ISREG(st.st_mode)) return true;
     }
     out[0] = 0;
-    return epub_cover_extract(book.path, stem, out, out_size);
+    const bool ok = epub_cover_extract(book.path, stem, out, out_size);
+    if (!ok) thumbnail_failure_store(book.id, "extract");
+    return ok;
+}
+
+void draw_cover_name(const BookEntry& book, int x, int y) {
+    char source[272];
+    snprintf(source, sizeof(source), "%s.%s", book.name,
+             book.epub ? "EPUB" : "TXT");
+    const FontIndexHeader* font = utf8font_header();
+    const int line_h = font ? max(1, static_cast<int>(font->glyph_height)) : 80;
+    const int left = x + 24;
+    const int right = x + kCoverW - 24;
+    const int max_lines = max(1, min(6, (kCoverH - 48) / line_h));
+    const int max_width = right - left;
+    const char* dots = "...";
+    const int dots_w = utf8font_measure_text(dots);
+    char label[272] = {};
+    size_t used = 0;
+    int line = 0;
+    int width = 0;
+    bool truncated = false;
+    for (const char* p = source; *p;) {
+        const uint8_t len = utf8_char_length(static_cast<uint8_t>(*p));
+        if (!len) { ++p; continue; }
+        int advance = get_glyph_adv_width(decode_utf8_to_codepoint(p, len));
+        if (advance < 0) advance = 0;
+        if (width > 0 && width + advance > max_width) {
+            ++line;
+            width = 0;
+        }
+        if (line >= max_lines || used + len + 4 > sizeof(label)) {
+            truncated = true;
+            break;
+        }
+        if (line == max_lines - 1 && p[len] &&
+            width + advance + dots_w > max_width) {
+            truncated = true;
+            break;
+        }
+        memcpy(label + used, p, len);
+        used += len;
+        width += advance;
+        p += len;
+    }
+    label[used] = 0;
+    if (truncated && used + 4 <= sizeof(label)) memcpy(label + used, dots, 4);
+    const int lines = min(line + 1, max_lines);
+    const int text_y = y + max(24, (kCoverH - lines * line_h) / 2);
+    utf8font_drawSentance_buf(label, left, text_y, right - left, line_h,
+                              g_disp->currentBuffer(), screen_w(), screen_h());
 }
 
 void draw_cover(const BookEntry& book, int x, int y) {
@@ -271,16 +323,9 @@ void draw_cover(const BookEntry& book, int x, int y) {
         img_set_force_fullscreen(true);
         img_set_force_linear_gray(false);
         img_set_rotation(old_rotation);
+        if (!rendered) thumbnail_failure_store(book.id, "render");
     }
-    if (!rendered) {
-        const char* marker = book.epub ? "EPUB" : "TXT";
-        const int marker_w = utf8font_measure_text(marker);
-        utf8font_drawSingleLine_buf(marker, x + (kCoverW - marker_w) / 2,
-                                    y + (kCoverH - 100) / 2,
-                                    x + kCoverW - 10, 100,
-                                    g_disp->currentBuffer(), screen_w(),
-                                    screen_h());
-    }
+    if (!rendered) draw_cover_name(book, x, y);
     for (int inset = 0; inset < kCoverFrame; ++inset)
         g_disp->drawRect(x + inset, y + inset, kCoverW - inset * 2,
                          kCoverH - inset * 2, BBEP_BLACK);

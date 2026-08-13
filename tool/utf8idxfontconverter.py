@@ -4,8 +4,13 @@ import struct
 
 from PIL import Image, ImageFont, ImageDraw
 
-DEFAULT_OUT_DIR = os.path.dirname(os.path.abspath(__file__))
+TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
+BASELINE_FONT = os.path.join(TOOL_DIR, "fzyx.otf")
+DEFAULT_OUT_DIR = os.path.join(TOOL_DIR, "SD_MIN", "font")
 DEFAULT_COMBINED_NAME = "default_font_80"
+DEFAULT_FONT_SIZES = (40, 60, 80, 100)
+GENERAL_STANDARD_CHINESE = os.path.join(TOOL_DIR, "general_standard_chinese_bmp.txt")
+READER_EXTRA_SYMBOLS = os.path.join(TOOL_DIR, "reader_extra_symbols.txt")
 
 # Jobs: list of dicts with ranges/font/fallback/name/height. Add more as needed.
 FONT_JOBS = [
@@ -55,7 +60,21 @@ FONT_JOBS = [
 	},
 	{
 		"name": "default_font_50",
-		"ranges": "4E00-9FFF",
+		"codepoints_file": GENERAL_STANDARD_CHINESE,
+		"font": "fzyx.otf",
+		"fallback": "systb.otf",
+		"height": 80,
+	},
+	{
+		"name": "default_font_50",
+		"ranges": "3040-309F,30A0-30FF",
+		"font": "fzyx.otf",
+		"fallback": "systb.otf",
+		"height": 80,
+	},
+	{
+		"name": "default_font_50",
+		"codepoints_file": READER_EXTRA_SYMBOLS,
 		"font": "fzyx.otf",
 		"fallback": "systb.otf",
 		"height": 80,
@@ -71,9 +90,25 @@ FONT_JOBS = [
 ]
 
 
+def make_font_jobs(height: int):
+	"""Create one combined-font job set for the requested pixel height."""
+	name = f"default_font_{height}"
+	jobs = []
+	for template in FONT_JOBS:
+		job = dict(template)
+		job["name"] = name
+		job["height"] = height
+		job["font"] = os.path.join(TOOL_DIR, template["font"])
+		if template.get("fallback"):
+			job["fallback"] = os.path.join(TOOL_DIR, template["fallback"])
+		jobs.append(job)
+	return jobs
+
+
 def _parse_int(value: str) -> int:
-	has_hex = any(c in value for c in "abcdefABCDEF")
-	return int(value, 16 if has_hex else 10)
+	# Unicode ranges are conventionally written as hexadecimal code points.
+	# Treat numeric-only values such as 2000 and 3000 as U+2000/U+3000 too.
+	return int(value, 16)
 
 
 def parse_ranges(ranges_text: str):
@@ -94,6 +129,37 @@ def parse_ranges(ranges_text: str):
 	return ranges
 
 
+def codepoints_to_ranges(codepoints):
+	values = sorted(set(codepoints))
+	if not values:
+		return []
+	ranges = []
+	start = previous = values[0]
+	for cp in values[1:]:
+		if cp == previous + 1:
+			previous = cp
+			continue
+		ranges.append((start, previous))
+		start = previous = cp
+	ranges.append((start, previous))
+	return ranges
+
+
+def load_codepoint_ranges(path: str):
+	with open(path, "r", encoding="utf-8") as source:
+		codepoints = []
+		for line in source:
+			line = line.split("#", 1)[0]
+			codepoints.extend(int(token, 16) for token in line.split())
+	return codepoints_to_ranges(codepoints)
+
+
+def job_ranges(job):
+	if job.get("codepoints_file"):
+		return load_codepoint_ranges(job["codepoints_file"])
+	return parse_ranges(job["ranges"])
+
+
 def clamp_u8(value: int, name: str) -> int:
 	if value < 0:
 		print(f"Warn: {name} < 0, clamp to 0")
@@ -102,6 +168,66 @@ def clamp_u8(value: int, name: str) -> int:
 		print(f"Warn: {name} > 255, clamp to 255")
 		return 255
 	return value
+
+
+def font_codepoints(font_path: str):
+	"""Read Unicode code points from a TrueType/OpenType cmap table."""
+	with open(font_path, "rb") as source:
+		data = source.read()
+	num_tables = struct.unpack_from(">H", data, 4)[0]
+	cmap_offset = None
+	for index in range(num_tables):
+		offset = 12 + index * 16
+		tag, _, table_offset, _ = struct.unpack_from(">4sIII", data, offset)
+		if tag == b"cmap":
+			cmap_offset = table_offset
+			break
+	if cmap_offset is None:
+		return set()
+
+	num_subtables = struct.unpack_from(">H", data, cmap_offset + 2)[0]
+	codepoints = set()
+	seen = set()
+	for index in range(num_subtables):
+		record = cmap_offset + 4 + index * 8
+		platform, encoding, relative = struct.unpack_from(">HHI", data, record)
+		if platform not in (0, 3):
+			continue
+		subtable = cmap_offset + relative
+		if subtable in seen:
+			continue
+		seen.add(subtable)
+		format_number = struct.unpack_from(">H", data, subtable)[0]
+		if format_number == 4:
+			seg_count = struct.unpack_from(">H", data, subtable + 6)[0] // 2
+			end_base = subtable + 14
+			start_base = end_base + seg_count * 2 + 2
+			for segment in range(seg_count):
+				end = struct.unpack_from(">H", data, end_base + segment * 2)[0]
+				start = struct.unpack_from(">H", data, start_base + segment * 2)[0]
+				if start == 0xFFFF:
+					continue
+				codepoints.update(range(start, end + 1))
+		elif format_number == 12:
+			groups = struct.unpack_from(">I", data, subtable + 12)[0]
+			for group in range(groups):
+				start, end, _ = struct.unpack_from(">III", data, subtable + 16 + group * 12)
+				codepoints.update(range(start, end + 1))
+	return codepoints
+
+
+def load_font(font_path: str, height: int):
+	font = ImageFont.truetype(font_path, height)
+	font.supported_codepoints = font_codepoints(font_path)
+	# Normalize every source font to the main Chinese font's baseline. The
+	# bitmap remains in .fnt; its logical top offset remains in the FDX record.
+	reference = ImageFont.truetype(BASELINE_FONT, height)
+	font.baseline_shift = reference.getmetrics()[0] - font.getmetrics()[0]
+	return font
+
+
+def font_has_codepoint(font: ImageFont.FreeTypeFont, cp: int):
+	return cp in getattr(font, "supported_codepoints", ())
 
 
 def pack_4bpp(img: Image.Image) -> bytes:
@@ -125,11 +251,11 @@ def pack_4bpp(img: Image.Image) -> bytes:
 def render_glyph(font: ImageFont.FreeTypeFont, fallback_font: ImageFont.FreeTypeFont, cp: int, glyph_height: int):
 	ch = chr(cp)
 	try:
+		if not font_has_codepoint(font, cp):
+			if fallback_font is None or not font_has_codepoint(fallback_font, cp):
+				return 0, 0, 0, 0, b""
+			font = fallback_font
 		bbox = font.getbbox(ch)
-		if bbox is None and fallback_font is not None:
-			bbox = fallback_font.getbbox(ch)
-			if bbox is not None:
-				font = fallback_font
 		if bbox is None:
 			return 0, 0, 0, 0, b""
 		x0, y0, x1, y1 = bbox
@@ -139,6 +265,8 @@ def render_glyph(font: ImageFont.FreeTypeFont, fallback_font: ImageFont.FreeType
 			return 0, 0, 0, 0, b""
 		pad_left = max(0, -x0)
 		pad_top = max(0, -y0)
+		normalized_y = y0 + getattr(font, "baseline_shift", 0)
+		top_crop = max(0, -normalized_y)
 		img_w = w + pad_left
 		img_h = h + pad_top
 		if img_h < glyph_height:
@@ -146,6 +274,11 @@ def render_glyph(font: ImageFont.FreeTypeFont, fallback_font: ImageFont.FreeType
 		img = Image.new("L", (img_w, img_h), 0)
 		draw = ImageDraw.Draw(img)
 		draw.text((pad_left - x0, pad_top - y0), ch, font=font, fill=255)
+		if top_crop:
+			img = img.crop((0, top_crop, img_w, img_h))
+			padded = Image.new("L", (img_w, max(glyph_height, img.height)), 0)
+			padded.paste(img, (0, 0))
+			img = padded
 		if img_h > glyph_height:
 			img = img.crop((0, 0, img_w, glyph_height))
 
@@ -156,7 +289,7 @@ def render_glyph(font: ImageFont.FreeTypeFont, fallback_font: ImageFont.FreeType
 
 		glyph_width = clamp_u8(img_w, "glyph_width")
 		glyph_offset_width = clamp_u8(max(0, x0), "glyph_offset_width")
-		glyph_offset_height = clamp_u8(max(0, y0), "glyph_offset_height")
+		glyph_offset_height = clamp_u8(max(0, normalized_y), "glyph_offset_height")
 		advance_width = clamp_u8(adv, "advance_width")
 
 		data = pack_4bpp(img)
@@ -168,9 +301,11 @@ def render_glyph(font: ImageFont.FreeTypeFont, fallback_font: ImageFont.FreeType
 def measure_glyph_height(font: ImageFont.FreeTypeFont, fallback_font: ImageFont.FreeTypeFont, cp: int) -> int:
 	ch = chr(cp)
 	try:
+		if not font_has_codepoint(font, cp):
+			if fallback_font is None or not font_has_codepoint(fallback_font, cp):
+				return 0
+			font = fallback_font
 		bbox = font.getbbox(ch)
-		if bbox is None and fallback_font is not None:
-			bbox = fallback_font.getbbox(ch)
 		if bbox is None:
 			return 0
 		x0, y0, x1, y1 = bbox
@@ -178,26 +313,15 @@ def measure_glyph_height(font: ImageFont.FreeTypeFont, fallback_font: ImageFont.
 		h = max(0, y1 - y0)
 		if w == 0 or h == 0:
 			return 0
-		pad_top = max(0, -y0)
-		return h + pad_top
+		normalized_y = y0 + getattr(font, "baseline_shift", 0)
+		return h + max(0, normalized_y)
 	except Exception:
 		return 0
 
 
 def has_glyph(font: ImageFont.FreeTypeFont, fallback_font: ImageFont.FreeTypeFont, cp: int) -> bool:
-	ch = chr(cp)
-	try:
-		bbox = font.getbbox(ch)
-		if bbox is None:
-			if fallback_font is None:
-				return False
-			bbox = fallback_font.getbbox(ch)
-			if bbox is None:
-				return False
-		x0, y0, x1, y1 = bbox
-		return (x1 - x0) > 0 and (y1 - y0) > 0
-	except Exception:
-		return False
+	return font_has_codepoint(font, cp) or (
+		fallback_font is not None and font_has_codepoint(fallback_font, cp))
 
 
 def build(font_path: str, fallback_path: str, name: str, ranges_text: str, height: int, out_dir: str, auto_split: bool, dump_ranges: bool):
@@ -205,7 +329,7 @@ def build(font_path: str, fallback_path: str, name: str, ranges_text: str, heigh
 	if not os.path.isfile(font_path):
 		raise FileNotFoundError(f"Font file not found: {font_path}")
 	try:
-		font = ImageFont.truetype(font_path, height)
+		font = load_font(font_path, height)
 	except OSError as exc:
 		raise OSError(f"Cannot open font file: {font_path}") from exc
 	fallback_font = None
@@ -213,7 +337,7 @@ def build(font_path: str, fallback_path: str, name: str, ranges_text: str, heigh
 		if not os.path.isfile(fallback_path):
 			raise FileNotFoundError(f"Fallback font file not found: {fallback_path}")
 		try:
-			fallback_font = ImageFont.truetype(fallback_path, height)
+			fallback_font = load_font(fallback_path, height)
 		except OSError as exc:
 			raise OSError(f"Cannot open fallback font file: {fallback_path}") from exc
 
@@ -244,53 +368,40 @@ def build(font_path: str, fallback_path: str, name: str, ranges_text: str, heigh
 	else:
 		ranges = input_ranges
 
-	header = struct.pack("<HHHH", 0x0100, len(ranges), height, 4)
-	range_entries = []
+	glyph_sources = {}
+	for start, end in ranges:
+		for cp in range(start, end + 1):
+			if has_glyph(font, fallback_font, cp):
+				glyph_sources.setdefault(cp, (font, fallback_font))
+
 	glyph_infos = []
 	data_blob = bytearray()
-
-	glyph_info_size = 12
-	range_entry_size = 12
-	header_size = 8
-
-	info_offset = header_size + len(ranges) * range_entry_size
-
-	missing = 0
 	printed = 0
-
-	for (start, end) in ranges:
-		count = end - start + 1
-		range_entries.append((start, count, info_offset))
-
-		for cp in range(start, end + 1):
-			gw, ox, oy, adv, data = render_glyph(font, fallback_font, cp, height)
-			if len(data) == 0:
-				missing += 1
-			else:
-				printed += 1
-			data_offset = len(data_blob)
-			data_size = len(data)
-			glyph_infos.append(struct.pack("<HBBBBIH", cp & 0xFFFF, gw, ox, oy, adv, data_offset, data_size))
-			data_blob.extend(data)
-
-		info_offset += count * glyph_info_size
+	for cp in sorted(glyph_sources):
+		glyph_font, glyph_fallback = glyph_sources[cp]
+		gw, ox, oy, adv, data = render_glyph(glyph_font, glyph_fallback, cp, height)
+		if not data:
+			continue
+		glyph_infos.append(struct.pack("<HIBBBB", cp, len(data_blob), gw, ox, oy, adv))
+		data_blob.extend(data)
+		printed += 1
+	header = struct.pack("<HHHH", 0x0200, len(glyph_infos), height, 4)
 
 	fdx_path = os.path.join(out_dir, f"{name}.fdx")
 	fnt_path = os.path.join(out_dir, f"{name}.fnt")
 
 	with open(fdx_path, "wb") as fdx:
 		fdx.write(header)
-		for start, count, offset in range_entries:
-			fdx.write(struct.pack("<III", start, count, offset))
 		for gi in glyph_infos:
 			fdx.write(gi)
+		fdx.write(struct.pack("<I", len(data_blob)))
 
 	with open(fnt_path, "wb") as fnt:
 		fnt.write(data_blob)
 
 	print(f"FDX: {fdx_path}")
 	print(f"FNT: {fnt_path}")
-	print(f"Glyphs: total={len(glyph_infos)} rendered={printed} empty={missing}")
+	print(f"Glyphs: {printed}")
 	print(f"FNT bytes: {len(data_blob)}")
 	if auto_split:
 		print(f"Ranges: {len(ranges)} (auto) from {len(input_ranges)} input ranges")
@@ -318,7 +429,7 @@ def build_jobs_combined(jobs, out_dir: str, auto_split: bool, dump_ranges: bool)
 		if not os.path.isfile(font_path):
 			raise FileNotFoundError(f"Font file not found: {font_path}")
 		try:
-			font = ImageFont.truetype(font_path, height)
+			font = load_font(font_path, height)
 		except OSError as exc:
 			raise OSError(f"Cannot open font file: {font_path}") from exc
 		fallback_font = None
@@ -326,10 +437,10 @@ def build_jobs_combined(jobs, out_dir: str, auto_split: bool, dump_ranges: bool)
 			if not os.path.isfile(fallback_path):
 				raise FileNotFoundError(f"Fallback font file not found: {fallback_path}")
 			try:
-				fallback_font = ImageFont.truetype(fallback_path, height)
+				fallback_font = load_font(fallback_path, height)
 			except OSError as exc:
 				raise OSError(f"Cannot open fallback font file: {fallback_path}") from exc
-		ranges = parse_ranges(job["ranges"])
+		ranges = job_ranges(job)
 		job_entries.append((font, fallback_font, ranges))
 
 	max_glyph_height = 0
@@ -345,11 +456,11 @@ def build_jobs_combined(jobs, out_dir: str, auto_split: bool, dump_ranges: bool)
 		for job in jobs:
 			font_path = job["font"]
 			fallback_path = job.get("fallback")
-			font = ImageFont.truetype(font_path, height)
+			font = load_font(font_path, height)
 			fallback_font = None
 			if fallback_path:
-				fallback_font = ImageFont.truetype(fallback_path, height)
-			ranges = parse_ranges(job["ranges"])
+				fallback_font = load_font(fallback_path, height)
+			ranges = job_ranges(job)
 			job_entries.append((font, fallback_font, ranges))
 
 	combined_ranges = []
@@ -372,57 +483,46 @@ def build_jobs_combined(jobs, out_dir: str, auto_split: bool, dump_ranges: bool)
 		for start, end in ranges:
 			combined_ranges.append((start, end, font, fallback_font))
 
-	header = struct.pack("<HHHH", 0x0100, len(combined_ranges), height, 4)
-	range_entries = []
+	# Preserve job priority for overlaps, then sort by code point for binary search.
+	glyph_sources = {}
+	for start, end, font, fallback_font in combined_ranges:
+		for cp in range(start, end + 1):
+			if has_glyph(font, fallback_font, cp):
+				glyph_sources.setdefault(cp, (font, fallback_font))
+
 	glyph_infos = []
 	data_blob = bytearray()
-
-	glyph_info_size = 12
-	range_entry_size = 12
-	header_size = 8
-
-	info_offset = header_size + len(combined_ranges) * range_entry_size
-
-	missing = 0
 	printed = 0
-
-	for start, end, font, fallback_font in combined_ranges:
-		count = end - start + 1
-		range_entries.append((start, count, info_offset))
-		for cp in range(start, end + 1):
-			gw, ox, oy, adv, data = render_glyph(font, fallback_font, cp, height)
-			if len(data) == 0:
-				missing += 1
-			else:
-				printed += 1
-			data_offset = len(data_blob)
-			data_size = len(data)
-			glyph_infos.append(struct.pack("<HBBBBIH", cp & 0xFFFF, gw, ox, oy, adv, data_offset, data_size))
-			data_blob.extend(data)
-		info_offset += count * glyph_info_size
+	for cp in sorted(glyph_sources):
+		font, fallback_font = glyph_sources[cp]
+		gw, ox, oy, adv, data = render_glyph(font, fallback_font, cp, height)
+		if not data:
+			continue
+		glyph_infos.append(struct.pack("<HIBBBB", cp, len(data_blob), gw, ox, oy, adv))
+		data_blob.extend(data)
+		printed += 1
+	header = struct.pack("<HHHH", 0x0200, len(glyph_infos), height, 4)
 
 	fdx_path = os.path.join(out_dir, f"{name}.fdx")
 	fnt_path = os.path.join(out_dir, f"{name}.fnt")
 
 	with open(fdx_path, "wb") as fdx:
 		fdx.write(header)
-		for start, count, offset in range_entries:
-			fdx.write(struct.pack("<III", start, count, offset))
 		for gi in glyph_infos:
 			fdx.write(gi)
+		fdx.write(struct.pack("<I", len(data_blob)))
 
 	with open(fnt_path, "wb") as fnt:
 		fnt.write(data_blob)
 
 	print(f"FDX: {fdx_path}")
 	print(f"FNT: {fnt_path}")
-	print(f"Glyphs: total={len(glyph_infos)} rendered={printed} empty={missing}")
+	print(f"Glyphs: {printed}")
 	print(f"FNT bytes: {len(data_blob)}")
 	if dump_ranges:
 		print("Ranges list:")
-		for start, count, _ in range_entries:
-			end = start + count - 1
-			print(f"  {start:04X}-{end:04X} ({count})")
+		for start, end, _, _ in combined_ranges:
+			print(f"  {start:04X}-{end:04X} ({end - start + 1})")
 
 
 def main():
@@ -435,12 +535,15 @@ def main():
 	parser.add_argument("--out", default=DEFAULT_OUT_DIR, help="Output directory")
 	parser.add_argument("--auto-split", action="store_true", help="Auto split ranges by existing glyphs")
 	parser.add_argument("--dump-ranges", action="store_true", help="Print final ranges list")
-	parser.add_argument("--use-jobs", action="store_true", help="Use FONT_JOBS list")
+	parser.add_argument("--use-jobs", action="store_true", help="Generate the default 40/60/80/100 font set")
 	args = parser.parse_args()
 
 	if args.use_jobs or not (args.font and args.name and args.ranges and args.height):
-		os.makedirs(DEFAULT_OUT_DIR, exist_ok=True)
-		build_jobs_combined(FONT_JOBS, DEFAULT_OUT_DIR, args.auto_split, args.dump_ranges)
+		os.makedirs(args.out, exist_ok=True)
+		for height in DEFAULT_FONT_SIZES:
+			print(f"\n=== Building default_font_{height} ===")
+			# Batch fonts always omit code points that neither source font can draw.
+			build_jobs_combined(make_font_jobs(height), args.out, True, args.dump_ranges)
 		return
 
 	os.makedirs(args.out, exist_ok=True)

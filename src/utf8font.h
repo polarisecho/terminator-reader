@@ -8,25 +8,18 @@ class FASTEPD;
 
 struct FontIndexHeader {
 	uint16_t version;        
-	uint16_t range_count;   //分段数量
+	uint16_t glyph_count;
 	uint16_t glyph_height;  //高度（排版用）
 	uint16_t bpp;
 };
 
-struct RangeEntry {
-	uint32_t start_codepoint;
-	uint32_t count;
-	uint32_t info_offset;
-};
-
 struct __attribute__((packed)) GlyphInfo {
 	uint16_t codepoint;         // Unicode 码点
+	uint32_t data_offset;       // 字形位图数据在 .fnt 中的偏移
 	uint8_t glyph_width;        // 字形位图的宽度（像素）
 	uint8_t glyph_offset_width; // 字形位图的水平偏移（相对于字符起点，单位像素）
 	uint8_t glyph_offset_height;
 	uint8_t advance_width;      //到下一个字符的水平 advance（单位像素）
-	uint32_t data_offset;       // 字形位图数据在   .fnt 中的偏移
-	uint16_t data_size;
 };
 
 bool utf8font_init(const char* idx_path, const char* fnt_path);

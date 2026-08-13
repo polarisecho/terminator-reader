@@ -6,6 +6,7 @@
 #include "img.h"
 #include "reader_storage.h"
 #include "sysmode.h"
+#include "thumbnail_cache.h"
 #include "utf8font.h"
 
 #include <Arduino.h>
@@ -251,7 +252,6 @@ void render_menu() {
 }
 
 void render_thumbnail() {
-    if (!g_thumbnail_path[0]) return;
     const int frame_x = thumbnail_frame_left();
     const int frame_y = thumbnail_frame_top();
     const int frame_w = thumbnail_frame_width();
@@ -262,30 +262,51 @@ void render_thumbnail() {
     const int box_h = frame_h - 2 * kThumbnailFrame;
     if (box_w <= 0 || box_h <= 0) return;
 
-    const int old_rotation = img_get_rotation();
-    img_set_rotation(90);
-    // Use the normal nonlinear image gray mapping for stronger perceived
-    // contrast on the large e-paper panel.
-    img_set_force_linear_gray(false);
-    // Covers are normally larger than this box. Disabling the small-image
-    // fullscreen fallback also prevents its whole-screen upscale pass.
-    img_set_force_fullscreen(false);
-    img_set_target_rect(box_x, top, box_w, box_h);
-    const char* ext = strrchr(g_thumbnail_path, '.');
-    const bool ok = ext && strcasecmp(ext, ".png") == 0
-        ? img_show_png_cached(*g_disp, g_thumbnail_path)
-        : img_show_jpg_cached(*g_disp, g_thumbnail_path);
-    img_clear_target_rect();
-    img_set_force_fullscreen(true);
-    img_set_force_linear_gray(false);
-    img_set_rotation(old_rotation);
+    bool ok = false;
+    if (g_thumbnail_path[0]) {
+        const int old_rotation = img_get_rotation();
+        img_set_rotation(90);
+        // Use the normal nonlinear image gray mapping for stronger perceived
+        // contrast on the large e-paper panel.
+        img_set_force_linear_gray(false);
+        // Covers are normally larger than this box. Disabling the small-image
+        // fullscreen fallback also prevents its whole-screen upscale pass.
+        img_set_force_fullscreen(false);
+        img_set_target_rect(box_x, top, box_w, box_h);
+        const char* ext = strrchr(g_thumbnail_path, '.');
+        ok = ext && strcasecmp(ext, ".png") == 0
+            ? img_show_png_cached(*g_disp, g_thumbnail_path)
+            : img_show_jpg_cached(*g_disp, g_thumbnail_path);
+        img_clear_target_rect();
+        img_set_force_fullscreen(true);
+        img_set_force_linear_gray(false);
+        img_set_rotation(old_rotation);
+        if (!ok) thumbnail_failure_store(g_book_id, "render");
+    }
+    if (!ok) {
+        char label[272];
+        strncpy(label, g_name, sizeof(label) - 1);
+        label[sizeof(label) - 1] = 0;
+        char* extension = strrchr(label, '.');
+        if (extension)
+            strcpy(extension, is_epub() ? ".EPUB" : ".TXT");
+        else {
+            const size_t used = strlen(label);
+            snprintf(label + used, sizeof(label) - used, ".%s",
+                     is_epub() ? "EPUB" : "TXT");
+        }
+        const int max_lines = max(1, min(6, (box_h - 40) / g_line_h));
+        const int text_y = top + max(20, (box_h - max_lines * g_line_h) / 2);
+        draw_wrapped_text(label, box_x + 20, text_y, box_x + box_w - 20,
+                          max_lines);
+    }
     for (int inset = 0; inset < kThumbnailFrame; ++inset)
         g_disp->drawRect(frame_x + inset, frame_y + inset,
                          frame_w - inset * 2, frame_h - inset * 2,
                          BBEP_BLACK);
     Serial.printf("file-set: thumbnail render path=%s status=%s frame=%d,%d "
                   "%dx%d image-box=%dx%d\n", g_thumbnail_path,
-                  ok ? "ok" : "fail", frame_x, frame_y, frame_w, frame_h,
+                  ok ? "ok" : "name", frame_x, frame_y, frame_w, frame_h,
                   box_w, box_h);
 }
 
@@ -473,6 +494,7 @@ bool ensure_dir(const char* path) {
 bool prepare_thumbnail() {
     g_thumbnail_path[0] = 0;
     if (!is_epub() || !g_book_id[0]) return false;
+    if (thumbnail_failure_cached(g_book_id)) return false;
     if (!ensure_dir("/sdcard/temp") ||
         !ensure_dir("/sdcard/temp/reader")) return false;
     char cache_dir[544];
@@ -505,6 +527,7 @@ bool prepare_thumbnail() {
     g_thumbnail_path[0] = 0;
     const bool ok = epub_cover_extract(g_path, stem, g_thumbnail_path,
                                        sizeof(g_thumbnail_path));
+    if (!ok) thumbnail_failure_store(g_book_id, "extract");
     Serial.printf("file-set: thumbnail source extract status=%s\n",
                   ok ? "ok" : "fail");
     return ok;

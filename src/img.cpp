@@ -45,6 +45,8 @@ void img_clear_target_rect() {
 }
 
 namespace {
+
+int g_last_image_error = 0;
 // Keep glyphs hot for the common cache-hit path. Only return their PSRAM when
 // an image allocation actually fails, then retry once.
 static void* image_ps_malloc(size_t bytes, const char* tag) {
@@ -540,13 +542,16 @@ static int png_draw(PNGDRAW* pDraw) {
 
 bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
   g_last_render_rect.valid = false;
+  g_last_image_error = JPEG_SUCCESS;
   if (!path || !path[0]) {
+    g_last_image_error = JPEG_INVALID_FILE;
     Serial.println("img: invalid path");
     return false;
   }
 
   FILE* f = fopen(path, "rb");
   if (!f) {
+    g_last_image_error = JPEG_INVALID_FILE;
     Serial.printf("img: open failed %s\n", path);
     return false;
   }
@@ -554,6 +559,7 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
   long size = ftell(f);
   fseek(f, 0, SEEK_SET);
   if (size <= 0) {
+    g_last_image_error = JPEG_INVALID_FILE;
     Serial.println("img: file size invalid");
     fclose(f);
     return false;
@@ -564,13 +570,15 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
     utf8font_trim_glyph_cache();
     jpg = new JPEGDEC();
     if (!jpg) {
+      g_last_image_error = JPEG_ERROR_MEMORY;
       Serial.println("img: jpeg alloc failed");
       fclose(f);
       return false;
     }
   }
   if (!jpg->open(f, (int)size, jpeg_close, jpeg_read, jpeg_seek, jpeg_draw)) {
-    Serial.printf("img: jpeg open failed err=%d\n", jpg->getLastError());
+    g_last_image_error = jpg->getLastError();
+    Serial.printf("img: jpeg open failed err=%d\n", g_last_image_error);
     delete jpg;
     fclose(f);
     return false;
@@ -579,6 +587,7 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
   int iw = jpg->getWidth();
   int ih = jpg->getHeight();
   if (iw <= 0 || ih <= 0) {
+    g_last_image_error = JPEG_INVALID_FILE;
     Serial.println("img: jpeg size invalid");
     jpg->close();
     delete jpg;
@@ -588,6 +597,7 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
   RenderGeometry g;
   if (!compute_geometry(iw, ih, disp.width(), disp.height(),
                         disp.getRotation(), &g)) {
+    g_last_image_error = JPEG_INVALID_PARAMETER;
     jpg->close();
     delete jpg;
     return false;
@@ -637,6 +647,7 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
   int16_t* map_rx = build_axis_map(drw, g.dst_w);
   int16_t* map_ry = build_axis_map(drh, g.dst_h);
   if (!map_rx || !map_ry) {
+    g_last_image_error = JPEG_ERROR_MEMORY;
     Serial.println("img: jpeg scale-map alloc failed");
     free(map_rx);
     free(map_ry);
@@ -669,8 +680,9 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
   free(map_rx);
   free(map_ry);
   if (rc == 0) {
+    g_last_image_error = jpg->getLastError();
     Serial.printf("img: decode fail rc=%d err=%d w=%d h=%d bpp=%d\n",
-                  rc, jpg->getLastError(), iw, ih, jpg->getBpp());
+                  rc, g_last_image_error, iw, ih, jpg->getBpp());
     jpg->close();
     delete jpg;
     return false;
@@ -687,7 +699,9 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
 
 bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   g_last_render_rect.valid = false;
+  g_last_image_error = PNG_SUCCESS;
   if (!path || !path[0]) {
+    g_last_image_error = PNG_INVALID_FILE;
     Serial.println("img: invalid path");
     return false;
   }
@@ -697,6 +711,7 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   // PNGIMAGE 结构体很大（�?24KB ucPixels + 33KB ucZLIB），�?PSRAM 分配
   void* png_mem = image_ps_malloc(sizeof(PNG), "PNG decoder");
   if (!png_mem) {
+    g_last_image_error = PNG_MEM_ERROR;
     Serial.println("img: png alloc failed");
     return false;
   }
@@ -704,6 +719,7 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
 
   int open_rc = png->open(path, png_open, png_close, png_read, png_seek, png_draw);
   if (open_rc != PNG_SUCCESS) {
+    g_last_image_error = png->getLastError();
     Serial.printf("img: png open failed rc=%d err=%d\n", open_rc, png->getLastError());
     png->~PNG();
     free(png);
@@ -713,6 +729,8 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   int iw = png->getWidth();
   int ih = png->getHeight();
   if (iw <= 0 || ih <= 0) {
+    g_last_image_error = png->getLastError();
+    if (g_last_image_error == PNG_SUCCESS) g_last_image_error = PNG_INVALID_FILE;
     Serial.printf("img: png size invalid %dx%d err=%d\n", iw, ih, png->getLastError());
     png->close();
     png->~PNG();
@@ -721,6 +739,7 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   }
   // PNG_TOO_BIG 检查（iPitch >= PNG_MAX_BUFFERED_PIXELS�?
   if (png->getLastError() == PNG_TOO_BIG) {
+    g_last_image_error = PNG_TOO_BIG;
     Serial.printf("img: png TOO_BIG %dx%d bpp=%d (increase PNG_MAX_BUFFERED_PIXELS)\n",
                   iw, ih, png->getBpp());
     png->close();
@@ -732,6 +751,7 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   RenderGeometry g;
   if (!compute_geometry(iw, ih, disp.width(), disp.height(),
                         disp.getRotation(), &g)) {
+    g_last_image_error = PNG_INVALID_PARAMETER;
     png->close();
     png->~PNG();
     free(png);
@@ -743,6 +763,7 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   int32_t* src_rx = build_dest_map(g.rw, g.dst_w);
   int32_t* src_ry = build_dest_map(g.rh, g.dst_h);
   if (!map_rx || !map_ry || !src_rx || !src_ry) {
+    g_last_image_error = PNG_MEM_ERROR;
     Serial.println("img: png scale-map alloc failed");
     free(map_rx);
     free(map_ry);
@@ -764,6 +785,7 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   uint16_t* line = (uint16_t*)image_ps_malloc((size_t)iw * sizeof(uint16_t),
                                               "PNG scanline");
   if (!line) {
+    g_last_image_error = PNG_MEM_ERROR;
     Serial.println("img: png line alloc failed");
     free(map_rx);
     free(map_ry);
@@ -794,6 +816,8 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   int rc = png->decode(&ctx, PNG_FAST_PALETTE); // no CRC; fast RGB565 palette
   uint32_t decode_ms = millis() - decode_t0;
   if (rc != PNG_SUCCESS) {
+    g_last_image_error = png->getLastError();
+    if (g_last_image_error == PNG_SUCCESS) g_last_image_error = rc;
     Serial.printf("img: png decode error %d err=%d\n", rc, png->getLastError());
   }
 
@@ -1142,6 +1166,75 @@ static bool make_cache_path(const char* src, char* out, size_t out_sz) {
     return n > 0 && (size_t)n < out_sz;
 }
 
+static bool mkdir_p(const char* path);
+
+#pragma pack(push, 1)
+struct ImageFailureMarker {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t error;
+    uint64_t source_size;
+    int64_t source_mtime;
+};
+#pragma pack(pop)
+
+static constexpr uint32_t IMAGE_FAILURE_MAGIC = 0x31465249U; // "IRF1"
+
+static bool make_failure_path(const char* img_path, char* out,
+                              size_t out_size) {
+    char cache_path[512];
+    if (!make_cache_path(img_path, cache_path, sizeof(cache_path))) return false;
+    const int n = snprintf(out, out_size, "%s.failed", cache_path);
+    return n > 0 && static_cast<size_t>(n) < out_size;
+}
+
+static bool load_failure_marker(const char* img_path, const struct stat& source,
+                                int* error) {
+    char path[544];
+    if (!make_failure_path(img_path, path, sizeof(path))) return false;
+    FILE* file = fopen(path, "rb");
+    if (!file) return false;
+    ImageFailureMarker marker = {};
+    const bool read_ok = fread(&marker, 1, sizeof(marker), file) == sizeof(marker);
+    fclose(file);
+    const bool valid = read_ok && marker.magic == IMAGE_FAILURE_MAGIC &&
+        marker.version == 1 && marker.source_size == (uint64_t)source.st_size &&
+        marker.source_mtime == (int64_t)source.st_mtime;
+    if (!valid) {
+        remove(path);
+        return false;
+    }
+    if (error) *error = marker.error;
+    Serial.printf("img: negative cache HIT err=%u %s\n",
+                  (unsigned)marker.error, img_path);
+    return true;
+}
+
+static bool store_failure_marker(const char* img_path,
+                                 const struct stat& source, int error) {
+    char path[544];
+    if (!make_failure_path(img_path, path, sizeof(path))) return false;
+    char dir[544];
+    strncpy(dir, path, sizeof(dir) - 1);
+    dir[sizeof(dir) - 1] = 0;
+    char* slash = strrchr(dir, '/');
+    if (!slash) return false;
+    *slash = 0;
+    if (!mkdir_p(dir)) return false;
+    FILE* file = fopen(path, "wb");
+    if (!file) return false;
+    const ImageFailureMarker marker = {
+        IMAGE_FAILURE_MAGIC, 1,
+        static_cast<uint16_t>(error > 0 ? error : 1),
+        static_cast<uint64_t>(source.st_size),
+        static_cast<int64_t>(source.st_mtime)};
+    const bool ok = fwrite(&marker, 1, sizeof(marker), file) == sizeof(marker);
+    fclose(file);
+    Serial.printf("img: negative cache WRITE err=%u status=%s %s\n",
+                  (unsigned)marker.error, ok ? "ok" : "fail", img_path);
+    return ok;
+}
+
 bool img_restore_cached_rotation(FASTEPD& disp, const char* img_path) {
     if (!img_path || !img_path[0]) return false;
 
@@ -1207,8 +1300,16 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
                              bool (*render_fn)(FASTEPD&, const char*)) {
     if (!img_path || !img_path[0]) return false;
 
+    g_last_image_error = 0;
+
     struct stat source_st = {};
     bool have_source_stat = stat(img_path, &source_st) == 0;
+    int cached_error = 0;
+    if (have_source_stat && load_failure_marker(img_path, source_st,
+                                                &cached_error)) {
+        g_last_image_error = cached_error;
+        return false;
+    }
 
     char cpath[512];
     if (!make_cache_path(img_path, cpath, sizeof(cpath))) return false;
@@ -1270,7 +1371,12 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
 
     // ── 2. 渲染 ──
     uint32_t t1 = millis();
-    if (!render_fn(disp, img_path)) return false;
+    if (!render_fn(disp, img_path)) {
+        if (g_last_image_error <= 0) g_last_image_error = 1;
+        if (have_source_stat)
+            store_failure_marker(img_path, source_st, g_last_image_error);
+        return false;
+    }
     upscale_native_rect(scr, native_w, native_h, &g_last_render_rect);
     uint32_t t_render = millis() - t1;
 
@@ -1336,4 +1442,26 @@ bool img_show_jpg_cached(FASTEPD& disp, const char* jpg_path) {
 
 bool img_show_png_cached(FASTEPD& disp, const char* png_path) {
     return show_cached_impl(disp, png_path, img_draw_png_4bpp_from_sd);
+}
+
+int img_get_last_error() { return g_last_image_error; }
+
+void img_draw_error_placeholder(FASTEPD& disp, const char* img_path,
+                                int error) {
+    disp.setMode(BB_MODE_4BPP);
+    disp.fillScreen(0x0F);
+    const int width = disp.width();
+    const int height = disp.height();
+    const FontIndexHeader* font = utf8font_header();
+    const int line_h = font ? max(1, static_cast<int>(font->glyph_height)) : 80;
+    char code[32];
+    snprintf(code, sizeof(code), "ERR=%d", error > 0 ? error : 1);
+    const int code_w = utf8font_measure_text(code);
+    utf8font_drawSingleLine_buf(code, max(20, (width - code_w) / 2),
+                                height / 2 - line_h * 2, width - 20, line_h,
+                                disp.currentBuffer(), width, height);
+    const char* name = img_path ? strrchr(img_path, '/') : nullptr;
+    name = name ? name + 1 : (img_path && img_path[0] ? img_path : "IMAGE");
+    utf8font_drawSentance_buf(name, 80, height / 2, width - 160, line_h,
+                              disp.currentBuffer(), width, height);
 }

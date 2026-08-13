@@ -133,14 +133,17 @@ static bool render_current_image() {
     g_disp->clearWhite(false);
     g_disp->setMode(BB_MODE_4BPP);
     g_disp->fillScreen(0x0F);
-    const bool ok = g_image_type == IMAGE_TYPE_JPG
+    const bool decoded = g_image_type == IMAGE_TYPE_JPG
         ? img_show_jpg_cached(*g_disp, g_image_path)
         : img_show_png_cached(*g_disp, g_image_path);
-    if (ok) {
-        g_disp->fullUpdate(CLEAR_NONE, false);
-        g_disp->backupPlane();
+    if (!decoded) {
+        const int error = img_get_last_error();
+        img_draw_error_placeholder(*g_disp, g_image_path, error);
+        Serial.printf("IMG: placeholder err=%d %s\n", error, g_image_path);
     }
-    return ok;
+    g_disp->fullUpdate(CLEAR_NONE, false);
+    g_disp->backupPlane();
+    return true;
 }
 
 static bool open_image(const char* path, ImageType type) {

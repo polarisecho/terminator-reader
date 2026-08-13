@@ -40,3 +40,12 @@ bool img_show_jpg_cached(FASTEPD& disp, const char* jpg_path);
 
 // ── PNG 缓存显示（同 JPG 规则） ──
 bool img_show_png_cached(FASTEPD& disp, const char* png_path);
+
+// Error from the most recent image decode, including a cached failure. JPEG
+// values are JPEGDEC codes; PNG values are PNGdec codes.
+int img_get_last_error();
+
+// Draw a full-page fallback containing ERR=<code> and the source basename.
+// The caller remains responsible for issuing the panel update.
+void img_draw_error_placeholder(FASTEPD& disp, const char* img_path,
+                                int error);

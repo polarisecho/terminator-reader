@@ -120,7 +120,7 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
     LED_ON;
     sys_try_init_sd();
     
-    epaper.initPanel(BB_PANEL_EPDIY_V7_16);
+    epaper.initPanel(BB_PANEL_EPDIY_V7_16_UARTOUT);
     epaper.setPanelSize(BBEP_DISPLAY_ED1150C1);
     epaper.setUpdateCallback(t2_btn_capture_update);
 
