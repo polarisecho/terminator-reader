@@ -55,6 +55,8 @@ static char      g_storage_id[17] = {0};
 static FILE*     g_txt_file = nullptr;
 static ReaderTxtExternalPageFn g_external_page = nullptr;
 static ReaderTxtExternalRenderFn g_external_render = nullptr;
+static const ReaderTextStyleSpan* g_style_spans = nullptr;
+static int g_style_span_count = 0;
 
 // 阅读计时
 static uint32_t g_reading_total_sec = 0;
@@ -129,6 +131,7 @@ static bool pre_render_should_abort() {
         return false;
     }
     t2_btn_capture_record_current();
+    utf8font_select_font(UTF8FONT_BODY);
     return true;
 }
 
@@ -177,7 +180,13 @@ static void mkdir_p(const char* path) {
 static uint32_t index_layout_signature() {
     const uint32_t values[] = {
         (uint32_t)g_x, (uint32_t)g_y, (uint32_t)g_max_w,
-        (uint32_t)g_line_h, (uint32_t)READER_LINE_SPACING,
+        (uint32_t)g_line_h,
+        (uint32_t)utf8font_font_height(UTF8FONT_BODY),
+        (uint32_t)utf8font_font_height(UTF8FONT_HEADING),
+        READER_LINE_HEIGHT_NUMERATOR,
+        READER_LINE_HEIGHT_DENOMINATOR,
+        READER_PARAGRAPH_HEIGHT_NUMERATOR,
+        READER_PARAGRAPH_HEIGHT_DENOMINATOR,
         (uint32_t)READER_INDENT,
     };
     uint32_t hash = 2166136261U;
@@ -185,6 +194,17 @@ static uint32_t index_layout_signature() {
         for (int shift = 0; shift < 32; shift += 8) {
             hash ^= (uint8_t)(value >> shift);
             hash *= 16777619U;
+        }
+    }
+    for (int i = 0; i < g_style_span_count; ++i) {
+        const uint32_t style_values[] = {
+            g_style_spans[i].start_offset, g_style_spans[i].end_offset,
+            g_style_spans[i].font_id};
+        for (uint32_t value : style_values) {
+            for (int shift = 0; shift < 32; shift += 8) {
+                hash ^= (uint8_t)(value >> shift);
+                hash *= 16777619U;
+            }
         }
     }
     return hash;
@@ -305,8 +325,39 @@ static bool is_line_start_forbidden(uint16_t cp) {
 //  排版建索引
 // ═══════════════════════════════════
 
-static inline int line_step() { return g_line_h + READER_LINE_SPACING; }
-static inline int paragraph_spacing() { return g_line_h * 2 / 3; }
+static uint8_t font_for_offset(uint32_t offset) {
+    int low = 0;
+    int high = g_style_span_count - 1;
+    while (low <= high) {
+        const int mid = low + (high - low) / 2;
+        const ReaderTextStyleSpan& span = g_style_spans[mid];
+        if (offset < span.start_offset) high = mid - 1;
+        else if (offset >= span.end_offset) low = mid + 1;
+        else return span.font_id;
+    }
+    return UTF8FONT_BODY;
+}
+
+static void select_font_for_offset(uint32_t offset) {
+    const uint8_t wanted = font_for_offset(offset);
+    if (!utf8font_select_font(wanted))
+        utf8font_select_font(UTF8FONT_BODY);
+}
+
+static inline int current_font_height() {
+    const FontIndexHeader* header = utf8font_header();
+    return header ? max(1, (int)header->glyph_height) : max(1, g_line_h);
+}
+
+// These are top-to-top advances, not additional blank spacing.
+static inline int line_step() {
+    return current_font_height() * READER_LINE_HEIGHT_NUMERATOR /
+           READER_LINE_HEIGHT_DENOMINATOR;
+}
+static inline int paragraph_step() {
+    return current_font_height() * READER_PARAGRAPH_HEIGHT_NUMERATOR /
+           READER_PARAGRAPH_HEIGHT_DENOMINATOR;
+}
 
 static constexpr int NOTE_TEXT_INSET_X = 20;
 static constexpr int NOTE_PADDING_TOP = 14;
@@ -320,6 +371,7 @@ static inline int note_text_width() {
 }
 
 static int note_line_count(const char* text, size_t size) {
+    utf8font_select_font(UTF8FONT_BODY);
     int lines = 1;
     const int left = note_text_left();
     const int right = left + note_text_width();
@@ -341,6 +393,7 @@ static int note_line_count(const char* text, size_t size) {
 
 static void draw_note_text(const char* text, size_t size, int y,
                            uint8_t* screen, int screen_w, int screen_h) {
+    utf8font_select_font(UTF8FONT_BODY);
     const int left = note_text_left();
     const int right = left + note_text_width();
     int x = left;
@@ -366,6 +419,7 @@ static bool build_page_index() {
     FILE* f = fopen(g_txt_path, "rb");
     if (!f) return false;
 
+    utf8font_select_font(UTF8FONT_BODY);
     int cap = 256, cnt = 0;
     uint32_t* offs = (uint32_t*)ps_malloc(cap * sizeof(uint32_t));
     if (!offs) { fclose(f); return false; }
@@ -393,6 +447,8 @@ static bool build_page_index() {
         size_t i = 0;
         while (i < n) {
             if ((uint8_t)buf[i] == 0x1d) {
+                utf8font_select_font(UTF8FONT_BODY);
+                step = line_step();
                 if (i + 3 > n) {
                     memmove(buf, buf + i, n - i);
                     remain = n - i;
@@ -447,6 +503,8 @@ static bool build_page_index() {
 
             uint16_t cp = decode_utf8_to_codepoint(&buf[i], len);
             i += len;
+            select_font_for_offset(fpos);
+            step = line_step();
             // fpos 暂不推进，保持指向当前字开头
 
             if (cp == '\f') {
@@ -470,10 +528,9 @@ static bool build_page_index() {
             }
 
             if (cp == '\n') {
-                cur_y += paragraph_spacing();
                 indent_next = true;
                 cur_x = g_x;
-                cur_y += step;
+                cur_y += paragraph_step();
                 fpos += len;  // \n 之后才推进，页断点指向下一字
                 if (cur_y + step > content_bottom) {
                     new_page_indent:
@@ -492,7 +549,14 @@ static bool build_page_index() {
             }
             if (cp == '\r') { fpos += len; continue; }
 
-            if (indent_next) {
+            const bool heading_font =
+                utf8font_current_font() == UTF8FONT_HEADING;
+            if (heading_font &&
+                (indent_next || (!page_has_content &&
+                                 cur_x == g_x + READER_INDENT))) {
+                cur_x = g_x;
+                indent_next = false;
+            } else if (indent_next) {
                 cur_x = g_x + READER_INDENT;
                 indent_next = false;
             }
@@ -525,6 +589,7 @@ static bool build_page_index() {
         }
     }
     fclose(f);
+    utf8font_select_font(UTF8FONT_BODY);
 
     g_page_offsets = offs;
     g_total_pages = cnt;
@@ -560,6 +625,12 @@ void reader_txt_set_storage_id(const char* book_id) {
     if (!book_id) book_id = "";
     strncpy(g_storage_id, book_id, sizeof(g_storage_id) - 1);
     g_storage_id[sizeof(g_storage_id) - 1] = 0;
+}
+
+void reader_txt_set_style_spans(const ReaderTextStyleSpan* spans, int count) {
+    g_style_spans = spans;
+    g_style_span_count = spans && count > 0 ? count : 0;
+    utf8font_select_font(UTF8FONT_BODY);
 }
 
 bool reader_txt_open(const char* txt_path) {
@@ -876,6 +947,7 @@ void reader_txt_render() {
     if (!g_disp || !g_txt_file || !g_page_offsets) return;
     if (g_cur_page >= (int)g_total_pages) return;
 
+    utf8font_select_font(UTF8FONT_BODY);
     g_disp->setMode(BB_MODE_4BPP);
     uint8_t* buf = g_disp->currentBuffer();
     int scr_w = g_disp->width();
@@ -910,6 +982,8 @@ void reader_txt_render() {
             if ((++capture_divider & 63U) == 0) t2_btn_capture_poll();
             if (pre_render_should_abort()) return;
             if ((uint8_t)rbuf[i] == 0x1d) {
+                utf8font_select_font(UTF8FONT_BODY);
+                step = line_step();
                 if (i + 3 > n) {
                     memmove(rbuf, rbuf + i, n - i);
                     remain = n - i;
@@ -965,8 +1039,13 @@ void reader_txt_render() {
                 break;
             }
 
+            const uint32_t character_offset =
+                (uint32_t)ftell(g_txt_file) - (uint32_t)n + (uint32_t)i;
             uint16_t cp = decode_utf8_to_codepoint(&rbuf[i], len);
             i += len;
+
+            select_font_for_offset(character_offset);
+            step = line_step();
 
             if (cp == '\f') {
                 page_full = true;
@@ -974,16 +1053,22 @@ void reader_txt_render() {
             }
 
             if (cp == '\n') {
-                cur_y += paragraph_spacing();
                 indent_next = true;
                 cur_x = g_x;
-                cur_y += step;
+                cur_y += paragraph_step();
                 if (cur_y + step > content_bottom) page_full = true;
                 continue;
             }
             if (cp == '\r') continue;
 
-            if (indent_next) {
+            const bool heading_font =
+                utf8font_current_font() == UTF8FONT_HEADING;
+            if (heading_font &&
+                (indent_next || (!page_has_content &&
+                                 cur_x == g_x + READER_INDENT))) {
+                cur_x = g_x;
+                indent_next = false;
+            } else if (indent_next) {
                 cur_x = g_x + READER_INDENT;
                 indent_next = false;
             }
@@ -1007,6 +1092,7 @@ void reader_txt_render() {
     }
 
     // ── 底部居中页码 ──
+    utf8font_select_font(UTF8FONT_BODY);
     char pn[32];
     snprintf(pn, sizeof(pn), "%d / %d", g_cur_page + 1 + g_page_number_offset,
              (int)g_total_pages + g_page_number_offset);

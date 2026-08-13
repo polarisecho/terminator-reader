@@ -67,6 +67,12 @@ static bool sys_try_init_sd() {
     if (!utf8font_init("/sdcard/font/default_font_80.fdx",
                        "/sdcard/font/default_font_80.fnt")) {
         Serial.println("SD: mounted, font init failed");
+    } else if (!utf8font_load_font(UTF8FONT_HEADING,
+                                   "/sdcard/font/default_font_100.fdx",
+                                   "/sdcard/font/default_font_100.fnt")) {
+        // Reading remains available with the body font. EPUB headings fall
+        // back to 80px until the optional 100px files are present.
+        Serial.println("SD: heading font init failed; using body font");
     }
     Serial.println("SD: ready");
     return true;

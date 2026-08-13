@@ -25,6 +25,20 @@ struct __attribute__((packed)) GlyphInfo {
 bool utf8font_init(const char* idx_path, const char* fnt_path);
 void utf8font_deinit();
 
+enum Utf8FontId : uint8_t {
+    UTF8FONT_BODY = 0,
+    UTF8FONT_HEADING = 1,
+};
+
+// Load an additional size while keeping the body font active. Glyph caches
+// are keyed by font id, so the same codepoint can safely exist at both sizes.
+bool utf8font_load_font(uint8_t font_id, const char* idx_path,
+                        const char* fnt_path);
+bool utf8font_select_font(uint8_t font_id);
+uint8_t utf8font_current_font();
+bool utf8font_font_loaded(uint8_t font_id);
+int utf8font_font_height(uint8_t font_id);
+
 // Release decoded glyph bitmaps while keeping the in-memory .fdx index and the
 // font data handle.  Image view uses this to make room for decoders without
 // paying the cost of reloading the font index when returning to the file list.

@@ -8,20 +8,30 @@
 #include "esp_heap_caps.h"
 #include "FastEPD.h"
 
-static uint8_t* g_font_index = nullptr;
-static size_t g_font_index_size = 0;
-static FILE* g_font_data = nullptr;
+struct FontSlot {
+    uint8_t* index;
+    size_t index_size;
+    FILE* data;
+    char path[128];
+};
+
+static FontSlot g_fonts[2] = {};
+static uint8_t g_active_font = UTF8FONT_BODY;
+#define g_font_index      (g_fonts[g_active_font].index)
+#define g_font_index_size (g_fonts[g_active_font].index_size)
+#define g_font_data       (g_fonts[g_active_font].data)
+#define g_font_path       (g_fonts[g_active_font].path)
 static void (*g_set_pixel)(int px, int py, uint8_t color) = nullptr;
 static utf8font_get_mode_fn g_get_mode = nullptr;
 static int g_rotation = 0;
 static int g_native_width = 0;
 static int g_native_height = 0;
-static char g_font_path[128] = {0};
 
 // ── 字形缓存（按字节预算的 LRU 双向链表） ──
 #define GLYPH_CACHE_MAX_BYTES (512 * 1024)  // 512KB 上限
 
 typedef struct GlyphCacheEntry {
+    uint8_t font_id;
     uint16_t cp;
     uint16_t data_size;
     uint8_t* data;                  // ps_malloc 的字形位图
@@ -65,7 +75,7 @@ static void cache_evict(size_t max_bytes) {
 
 static uint8_t* glyph_cache_get(uint16_t cp, uint16_t* out_size) {
     for (GlyphCacheEntry* e = g_cache_head; e; e = e->next) {
-        if (e->cp == cp && e->data) {
+        if (e->font_id == g_active_font && e->cp == cp && e->data) {
             cache_move_to_head(e);
             *out_size = e->data_size;
             return e->data;
@@ -77,7 +87,7 @@ static uint8_t* glyph_cache_get(uint16_t cp, uint16_t* out_size) {
 static void glyph_cache_put(uint16_t cp, uint8_t* data, uint16_t size) {
     // 如果已存在同码点，先删旧
     for (GlyphCacheEntry* e = g_cache_head; e; e = e->next) {
-        if (e->cp == cp && e->data) {
+        if (e->font_id == g_active_font && e->cp == cp && e->data) {
             g_cache_bytes -= e->data_size;
             free(e->data);
             e->data = data;
@@ -91,6 +101,7 @@ static void glyph_cache_put(uint16_t cp, uint8_t* data, uint16_t size) {
     // 新建节点（节点本身用 malloc，字形位图已在 PSRAM）
     GlyphCacheEntry* e = (GlyphCacheEntry*)malloc(sizeof(GlyphCacheEntry));
     if (!e) { free(data); return; }
+    e->font_id = g_active_font;
     e->cp = cp;
     e->data_size = size;
     e->data = data;
@@ -104,7 +115,7 @@ static void glyph_cache_put(uint16_t cp, uint8_t* data, uint16_t size) {
 }
 
 // 从 SD 读取 .fdx 索引到 PSRAM，后续所有查表都只用内存
-static bool load_font_index_internal(const char* idx_path) {
+static bool load_font_index_internal(uint8_t font_id, const char* idx_path) {
     FILE* f = fopen(idx_path, "rb");
     if (!f) {
         Serial.printf("无法打开索引文件: %s\n", idx_path);
@@ -131,50 +142,81 @@ static bool load_font_index_internal(const char* idx_path) {
         return false;
     }
 
-    g_font_index = buffer;
-    g_font_index_size = file_size;
-    Serial.printf("字库索引已加载到 PSRAM，大小: %d 字节\n", file_size);
+    g_fonts[font_id].index = buffer;
+    g_fonts[font_id].index_size = file_size;
+    Serial.printf("字库索引已加载到 PSRAM，font=%u 大小: %u 字节\n",
+                  (unsigned)font_id, (unsigned)file_size);
     return true;
 }
 
 // 初始化字库：加载索引(.fdx)到 PSRAM，并打开字形数据文件(.fnt)
 bool utf8font_init(const char* idx_path, const char* fnt_path) {
     utf8font_deinit();
-    if (!load_font_index_internal(idx_path)) {
-        return false;
-    }
-    strncpy(g_font_path, fnt_path, sizeof(g_font_path) - 1);
-    g_font_path[sizeof(g_font_path) - 1] = 0;
-    g_font_data = fopen(g_font_path, "rb");
-    if (!g_font_data) {
+    return utf8font_load_font(UTF8FONT_BODY, idx_path, fnt_path);
+}
+
+bool utf8font_load_font(uint8_t font_id, const char* idx_path,
+                        const char* fnt_path) {
+    if (font_id >= 2 || !idx_path || !fnt_path) return false;
+    FontSlot& slot = g_fonts[font_id];
+    if (slot.data) fclose(slot.data);
+    free(slot.index);
+    memset(&slot, 0, sizeof(slot));
+    if (!load_font_index_internal(font_id, idx_path)) return false;
+    strncpy(slot.path, fnt_path, sizeof(slot.path) - 1);
+    slot.data = fopen(slot.path, "rb");
+    if (!slot.data) {
         Serial.printf("无法打开字形数据文件: %s\n", fnt_path);
-        utf8font_deinit();
+        free(slot.index);
+        memset(&slot, 0, sizeof(slot));
         return false;
     }
+    const uint8_t previous = g_active_font;
+    g_active_font = font_id;
     const FontIndexHeader* hdr = utf8font_header();
-    if (!hdr || hdr->version != 0x0200) {
-        Serial.println("字库索引版本不匹配");
-        utf8font_deinit();
+    const bool valid = hdr && hdr->version == 0x0200;
+    g_active_font = previous;
+    if (!valid) {
+        Serial.printf("字库索引版本不匹配 font=%u\n", (unsigned)font_id);
+        fclose(slot.data);
+        free(slot.index);
+        memset(&slot, 0, sizeof(slot));
         return false;
     }
     return true;
+}
+
+bool utf8font_select_font(uint8_t font_id) {
+    if (font_id >= 2 || !g_fonts[font_id].index || !g_fonts[font_id].data)
+        return false;
+    g_active_font = font_id;
+    return true;
+}
+
+uint8_t utf8font_current_font() { return g_active_font; }
+
+bool utf8font_font_loaded(uint8_t font_id) {
+    return font_id < 2 && g_fonts[font_id].index && g_fonts[font_id].data;
+}
+
+int utf8font_font_height(uint8_t font_id) {
+    if (!utf8font_font_loaded(font_id)) return 0;
+    const FontIndexHeader* hdr =
+        (const FontIndexHeader*)g_fonts[font_id].index;
+    return hdr ? hdr->glyph_height : 0;
 }
 
 static void glyph_cache_clear();  // 前向声明
 
 // 释放字库资源
 void utf8font_deinit() {
-    if (g_font_data) {
-        fclose(g_font_data);
-        g_font_data = nullptr;
+    for (FontSlot& slot : g_fonts) {
+        if (slot.data) fclose(slot.data);
+        free(slot.index);
+        memset(&slot, 0, sizeof(slot));
     }
-    if (g_font_index) {
-        free(g_font_index);
-        g_font_index = nullptr;
-        g_font_index_size = 0;
-    }
+    g_active_font = UTF8FONT_BODY;
     glyph_cache_clear();
-    g_font_path[0] = 0;
 }
 
 

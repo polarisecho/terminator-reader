@@ -73,6 +73,13 @@ struct ImagePageEntry {
     char path[384];
 };
 
+struct StyleFileHeader {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t reserved;
+    uint32_t count;
+};
+
 struct TocBuildEntry {
     TocEntry entry;
     char* resource;
@@ -130,6 +137,7 @@ char g_cache_text_path[512] = {};
 char g_chapter_path[512] = {};
 char g_toc_path[512] = {};
 char g_image_path[512] = {};
+char g_style_path[512] = {};
 char g_cover_path[512] = {};
 char g_storage_id[17] = {};
 uint32_t* g_chapter_offsets = nullptr;
@@ -141,12 +149,51 @@ int g_toc_count = 0;
 ImagePageEntry* g_image_entries = nullptr;
 int* g_image_pages = nullptr;
 int g_image_count = 0;
+ReaderTextStyleSpan* g_style_entries = nullptr;
+int g_style_count = 0;
+
+ReaderTextStyleSpan* g_build_styles = nullptr;
+int g_build_style_count = 0;
+int g_build_style_capacity = 0;
+uint32_t g_style_output_base = 0;
+uint32_t g_heading_start = UINT32_MAX;
 bool g_on_cover = false;
 FASTEPD* g_epub_disp = nullptr;
 
 void* epub_alloc(size_t size) {
     void* p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     return p ? p : malloc(size);
+}
+
+constexpr uint32_t EPUB_STYLE_MAGIC = 0x31595453U; // "STY1"
+
+void clear_build_styles() {
+    free(g_build_styles);
+    g_build_styles = nullptr;
+    g_build_style_count = 0;
+    g_build_style_capacity = 0;
+    g_heading_start = UINT32_MAX;
+}
+
+bool append_heading_span(uint32_t start, uint32_t end) {
+    if (end <= start) return true;
+    if (g_build_style_count == g_build_style_capacity) {
+        const int next = g_build_style_capacity ? g_build_style_capacity * 2 : 64;
+        ReaderTextStyleSpan* grown = g_build_styles
+            ? (ReaderTextStyleSpan*)ps_realloc(
+                  g_build_styles, next * sizeof(ReaderTextStyleSpan))
+            : (ReaderTextStyleSpan*)epub_alloc(
+                  next * sizeof(ReaderTextStyleSpan));
+        if (!grown) return false;
+        g_build_styles = grown;
+        g_build_style_capacity = next;
+    }
+    ReaderTextStyleSpan& span = g_build_styles[g_build_style_count++];
+    span.start_offset = start;
+    span.end_offset = end;
+    span.font_id = UTF8FONT_HEADING;
+    memset(span.reserved, 0, sizeof(span.reserved));
+    return true;
 }
 
 char* epub_strdup(const char* text) {
@@ -811,7 +858,18 @@ void handle_tag(TextWriter* writer, char* tag, int* skip_depth) {
         }
         return;
     }
+    const bool heading = name[0] == 'h' && name[1] >= '1' &&
+                         name[1] <= '6' && name[2] == 0;
     if (*skip_depth == 0 && is_block_tag(name)) writer_newline(writer);
+    if (*skip_depth == 0 && heading) {
+        const uint32_t position = g_style_output_base + writer_position(writer);
+        if (!closing && !self_closing) {
+            if (g_heading_start == UINT32_MAX) g_heading_start = position;
+        } else if (g_heading_start != UINT32_MAX) {
+            append_heading_span(g_heading_start, position);
+            g_heading_start = UINT32_MAX;
+        }
+    }
     if (!closing && *skip_depth == 0 && toc_anchor[0])
         map_toc_anchor(writer, toc_anchor);
 }
@@ -1407,6 +1465,7 @@ bool append_xhtml_text(const char* input_path, FILE* output) {
     g_last_note_scan_ms = millis() - note_start;
     g_last_note_defs = g_note_count;
     g_footnote_depth = 0;
+    g_heading_start = UINT32_MAX;
     const uint32_t stream_start = millis();
     FILE* input = fopen(input_path, "rb");
     if (!input) {
@@ -1479,6 +1538,11 @@ bool append_xhtml_text(const char* input_path, FILE* output) {
     writer_newline(&writer);
     writer_newline(&writer);
     writer_flush(&writer);
+    if (g_heading_start != UINT32_MAX) {
+        append_heading_span(g_heading_start,
+                            g_style_output_base + writer_position(&writer));
+        g_heading_start = UINT32_MAX;
+    }
     free(writer.buffer);
     fclose(input);
     clear_note_defs(g_notes, g_note_count);
@@ -1598,6 +1662,42 @@ bool load_images(const char* path) {
     if (!ok) { free(entries); return false; }
     g_image_entries = entries;
     g_image_count = (int)header.count;
+    return true;
+}
+
+bool write_styles(const char* path) {
+    FILE* file = fopen(path, "wb");
+    if (!file) return false;
+    const StyleFileHeader header = {
+        EPUB_STYLE_MAGIC, EPUB_CACHE_VERSION, 0,
+        (uint32_t)g_build_style_count};
+    const bool ok = fwrite(&header, 1, sizeof(header), file) == sizeof(header) &&
+        (g_build_style_count == 0 ||
+         fwrite(g_build_styles, sizeof(ReaderTextStyleSpan),
+                g_build_style_count, file) == (size_t)g_build_style_count);
+    fclose(file);
+    return ok;
+}
+
+bool load_styles(const char* path) {
+    FILE* file = fopen(path, "rb");
+    if (!file) return false;
+    StyleFileHeader header = {};
+    bool ok = fread(&header, 1, sizeof(header), file) == sizeof(header) &&
+              header.magic == EPUB_STYLE_MAGIC &&
+              header.version == EPUB_CACHE_VERSION && header.count <= 16384;
+    ReaderTextStyleSpan* entries = nullptr;
+    if (ok && header.count) {
+        entries = (ReaderTextStyleSpan*)epub_alloc(
+            header.count * sizeof(ReaderTextStyleSpan));
+        ok = entries &&
+             fread(entries, sizeof(ReaderTextStyleSpan), header.count, file) ==
+                 header.count;
+    }
+    fclose(file);
+    if (!ok) { free(entries); return false; }
+    g_style_entries = entries;
+    g_style_count = (int)header.count;
     return true;
 }
 
@@ -1808,9 +1908,10 @@ void log_cached_note_summary(const char* meta_path) {
 bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
                            const char* text_path, const char* meta_path,
                            const char* chapter_path, const char* toc_path,
-                           const char* image_path,
+                           const char* image_path, const char* style_path,
                            const struct stat& source) {
     const uint32_t build_start = millis();
+    clear_build_styles();
     char container_path[512], opf_path[512], chapter_temp[512], chapter_text[512], text_temp[512];
     snprintf(chapter_temp, sizeof(chapter_temp), "%s/chapter.tmp", cache_dir);
     snprintf(chapter_text, sizeof(chapter_text), "%s/chapter.txt.tmp", cache_dir);
@@ -1945,6 +2046,10 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
                 const uint32_t extract_ms = millis() - step_start;
 
                 bool flattened = false;
+                const int style_count_before = g_build_style_count;
+                const long output_position = ftell(output);
+                g_style_output_base = (uint32_t)max(0L, output_position) +
+                                      (chapters > 0 ? 1U : 0U);
                 struct stat flat_stat = {};
                 step_start = millis();
                 if (extracted) {
@@ -2087,6 +2192,7 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
                         }
                     }
                 }
+                if (!appended) g_build_style_count = style_count_before;
                 const uint32_t append_ms = millis() - step_start;
                 Serial.printf(
                     "EPUB: timing chapter extract=%lums flatten=%lums "
@@ -2131,6 +2237,7 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
         free(chapter_offsets);
         free(image_entries);
         clear_build_toc();
+        clear_build_styles();
         Serial.println(fatal_file_limit
             ? "EPUB: cache build aborted by open-file limit"
             : "EPUB: no readable spine chapters");
@@ -2143,6 +2250,7 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
         !write_chapters(chapter_path, chapter_offsets, chapters) ||
         !write_toc(toc_path) ||
         !write_images(image_path, image_entries, image_count) ||
+        !write_styles(style_path) ||
         !write_cache_meta(meta_path, source, note_defs_total, note_refs_total,
                           note_matches_total)) {
         remove(text_temp);
@@ -2151,14 +2259,18 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
         remove(chapter_path);
         remove(toc_path);
         remove(image_path);
+        remove(style_path);
         free(chapter_offsets);
         free(image_entries);
         clear_build_toc();
+        clear_build_styles();
         return false;
     }
     free(chapter_offsets);
     free(image_entries);
     clear_build_toc();
+    Serial.printf("EPUB: cached heading spans=%d\n", g_build_style_count);
+    clear_build_styles();
     Serial.printf("EPUB: timing cache-finalize=%lums\n",
                   (unsigned long)(millis() - phase_start));
     Serial.printf("EPUB: notes total defs=%d refs=%d matched=%d missing=%d\n",
@@ -2204,6 +2316,7 @@ bool reader_epub_open(const char* epub_path) {
     snprintf(g_chapter_path, sizeof(g_chapter_path), "%s/chapters.bin", cache_dir);
     snprintf(g_toc_path, sizeof(g_toc_path), "%s/toc.bin", cache_dir);
     snprintf(g_image_path, sizeof(g_image_path), "%s/images.bin", cache_dir);
+    snprintf(g_style_path, sizeof(g_style_path), "%s/styles.bin", cache_dir);
     snprintf(index_path, sizeof(index_path),
              "/sdcard/temp/reader/%s/pages.idx", g_storage_id);
     if (!mkdir_p(cache_dir)) return false;
@@ -2215,7 +2328,8 @@ bool reader_epub_open(const char* epub_path) {
                        cached_text.st_size > 0 &&
                        stat(g_chapter_path, &cached_text) == 0 &&
                        stat(g_toc_path, &cached_text) == 0 &&
-                       stat(g_image_path, &cached_text) == 0;
+                       stat(g_image_path, &cached_text) == 0 &&
+                       stat(g_style_path, &cached_text) == 0;
     Serial.printf("EPUB: timing cache-check=%lums valid=%d\n",
                   (unsigned long)(millis() - cache_check_start), valid ? 1 : 0);
     if (!valid) {
@@ -2225,7 +2339,7 @@ bool reader_epub_open(const char* epub_path) {
         if (stat(epub_path, &source) != 0 ||
             !build_epub_text_cache(epub_path, cache_dir, g_cache_text_path,
                                    meta_path, g_chapter_path, g_toc_path,
-                                   g_image_path,
+                                   g_image_path, g_style_path,
                                    source)) {
             g_cache_text_path[0] = 0;
             return false;
@@ -2246,7 +2360,12 @@ bool reader_epub_open(const char* epub_path) {
     }
     reader_txt_set_page_number_offset(g_cover_path[0] ? 1 : 0);
     if (!load_chapters(g_chapter_path) || !load_toc(g_toc_path) ||
-        !load_images(g_image_path) ||
+        !load_images(g_image_path) || !load_styles(g_style_path)) {
+        reader_epub_close();
+        return false;
+    }
+    reader_txt_set_style_spans(g_style_entries, g_style_count);
+    if (
         !reader_txt_open(g_cache_text_path)) {
         reader_epub_close();
         return false;
@@ -2294,6 +2413,7 @@ bool reader_epub_open(const char* epub_path) {
 
 void reader_epub_close() {
     reader_txt_set_external_page_callbacks(nullptr, nullptr);
+    reader_txt_set_style_spans(nullptr, 0);
     reader_txt_close();
     free(g_chapter_offsets);
     free(g_chapter_pages);
@@ -2301,6 +2421,7 @@ void reader_epub_close() {
     free(g_toc_pages);
     free(g_image_entries);
     free(g_image_pages);
+    free(g_style_entries);
     g_chapter_offsets = nullptr;
     g_chapter_pages = nullptr;
     g_chapter_count = 0;
@@ -2310,11 +2431,14 @@ void reader_epub_close() {
     g_image_entries = nullptr;
     g_image_pages = nullptr;
     g_image_count = 0;
+    g_style_entries = nullptr;
+    g_style_count = 0;
     g_on_cover = false;
     g_cache_text_path[0] = 0;
     g_chapter_path[0] = 0;
     g_toc_path[0] = 0;
     g_image_path[0] = 0;
+    g_style_path[0] = 0;
     g_cover_path[0] = 0;
 }
 

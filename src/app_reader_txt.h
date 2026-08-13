@@ -10,7 +10,10 @@ class FASTEPD;
 #define READER_MARGIN_TOP     120
 #define READER_MARGIN_RIGHT   120
 #define READER_MARGIN_BOTTOM  140
-#define READER_LINE_SPACING   50    // 额外行距（像素，叠加在 line_h 上）
+#define READER_LINE_HEIGHT_NUMERATOR          3
+#define READER_LINE_HEIGHT_DENOMINATOR        2
+#define READER_PARAGRAPH_HEIGHT_NUMERATOR     5
+#define READER_PARAGRAPH_HEIGHT_DENOMINATOR   2
 #define READER_INDENT         100   // 段落首行缩进（像素）
 // 定义此项则每次打开 txt 都重建索引（调试用，正式发布注释掉）
 // #define READER_FORCE_REBUILD
@@ -20,6 +23,17 @@ class FASTEPD;
 void reader_txt_init(FASTEPD& disp, int x, int y, int max_w, int line_h);
 void reader_txt_set_page_number_offset(int offset);
 void reader_txt_set_storage_id(const char* book_id);
+
+struct ReaderTextStyleSpan {
+    uint32_t start_offset;
+    uint32_t end_offset;
+    uint8_t font_id;
+    uint8_t reserved[3];
+};
+
+// Spans are owned by the document backend and must remain valid while the TXT
+// paginator is open. Passing nullptr/0 restores body-only layout.
+void reader_txt_set_style_spans(const ReaderTextStyleSpan* spans, int count);
 // Appends a chapter title to the footer of the next foreground render only.
 // Pre-rendered pages do not consume this label.
 void reader_txt_set_footer_chapter_once(const char* title);
