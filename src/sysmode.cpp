@@ -19,6 +19,9 @@ static PCF8563_Class* g_sys_rtc = nullptr;
 static bool g_sd_ready = false;
 static bool g_sd_mount_attempted = false;
 static bool g_init_button_down = false;
+static uint8_t g_button_stable = 0x0F;
+static uint8_t g_button_candidate = 0x0F;
+static uint8_t g_button_same = 0;
 
 static int sys_get_mode() { return g_sys_epd ? g_sys_epd->getMode() : BB_MODE_1BPP; }
 
@@ -72,20 +75,35 @@ static bool sys_try_init_sd() {
 SysMode sysmode_get() { return g_sys_mode; }
 void sysmode_set(SysMode mode) { g_sys_mode = mode; }
 
+void sysmode_sync_button_state(uint8_t state) {
+    state &= 0x0F;
+    g_button_stable = state;
+    g_button_candidate = state;
+    g_button_same = 2;
+}
+
 void sysmode_handle_btn() {
-    uint8_t btn = t2_btnReadAll();
-    if ((btn & 0x0f) != 0x0f) power_note_activity();
+    const uint8_t raw = t2_btnReadAll() & 0x0F;
+    if (raw != g_button_candidate) {
+        g_button_candidate = raw;
+        g_button_same = 1;
+    } else if (g_button_same < 2) {
+        ++g_button_same;
+        if (g_button_same >= 2) g_button_stable = raw;
+    }
+    const uint8_t btn = g_button_stable;
+    if (raw != 0x0F) power_note_activity();
     switch (g_sys_mode) {
         case SYSMODE_INIT: {
-            // Trigger once per physical press. Any combination of the four
-            // buttons retries SD detection while the no-card page is shown.
+            // Trigger once on release. Any combination of the four buttons
+            // retries SD detection while the no-card page is shown.
             const bool button_down = (btn & 0x0f) != 0x0f;
-            if (!button_down) {
-                g_init_button_down = false;
+            if (button_down) {
+                g_init_button_down = true;
                 break;
             }
-            if (g_init_button_down) break;
-            g_init_button_down = true;
+            if (!g_init_button_down) break;
+            g_init_button_down = false;
 
             if (!g_sd_ready) {
                 LED_ON;

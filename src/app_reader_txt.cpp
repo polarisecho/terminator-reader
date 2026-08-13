@@ -114,6 +114,24 @@ static bool g_in_pre_render = false;  // 区分预渲染和正常渲染
 
 static void IRAM_ATTR btn_isr() { g_pre_abort = true; }
 
+static bool pre_render_should_abort() {
+    if (!g_in_pre_render || !g_pre_abort) return false;
+
+    // PCA9535 INT reports a change on the whole expander input bank, not
+    // necessarily one of the four reader buttons. Confirm the physical keys
+    // before discarding an expensive pre-render. A queued release also counts
+    // in case a very quick press has already ended.
+    t2_btn_capture_poll();
+    const uint8_t keys = t2_btnReadAll() & 0x0F;
+    const bool real_button = keys != 0x0F || t2_btn_capture_pending();
+    if (!real_button) {
+        g_pre_abort = false;
+        return false;
+    }
+    t2_btn_capture_record_current();
+    return true;
+}
+
 // 前向声明
 static void pre_render_next_page();
 
@@ -733,7 +751,9 @@ static void turn_page(int new_page) {
 
     const bool skip_pre_render = g_skip_pre_render_once;
     g_skip_pre_render_once = false;
-    if (!skip_pre_render && !t2_btn_capture_pending()) pre_render_next_page();
+    if (!skip_pre_render && !app_is_shift() &&
+        !t2_btn_capture_pending())
+        pre_render_next_page();
 }
 
 void reader_txt_next_page() {
@@ -794,7 +814,7 @@ bool reader_txt_jump_offset(uint32_t offset) {
 }
 
 void reader_txt_pre_render() {
-    if (!t2_btn_capture_pending()) pre_render_next_page();
+    if (!app_is_shift() && !t2_btn_capture_pending()) pre_render_next_page();
 }
 
 void reader_txt_invalidate_pre_render() {
@@ -845,7 +865,7 @@ void reader_txt_show_current() {
     g_disp->backupPlane();
     t2_btn_capture_end();
     // 恢复后重新预渲染下一页
-    if (!t2_btn_capture_pending()) pre_render_next_page();
+    if (!app_is_shift() && !t2_btn_capture_pending()) pre_render_next_page();
 }
 
 // ═══════════════════════════════════
@@ -879,10 +899,7 @@ void reader_txt_render() {
     uint16_t capture_divider = 0;
 
     while (!page_full && cur_y + step <= content_bottom) {
-        if (g_in_pre_render && g_pre_abort) {
-            t2_btn_capture_record_current();
-            return;
-        }
+        if (pre_render_should_abort()) return;
         size_t n = fread(rbuf + remain, 1, sizeof(rbuf) - remain, g_txt_file);
         if (n == 0) break;
         n += remain;
@@ -891,10 +908,7 @@ void reader_txt_render() {
         size_t i = 0;
         while (i < n && !page_full && cur_y + step <= content_bottom) {
             if ((++capture_divider & 63U) == 0) t2_btn_capture_poll();
-            if (g_in_pre_render && g_pre_abort) {
-                t2_btn_capture_record_current();
-                return;
-            }
+            if (pre_render_should_abort()) return;
             if ((uint8_t)rbuf[i] == 0x1d) {
                 if (i + 3 > n) {
                     memmove(rbuf, rbuf + i, n - i);

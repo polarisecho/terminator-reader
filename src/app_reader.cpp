@@ -211,8 +211,8 @@ bool app_is_shift()     { return g_shift; }
 void app_toggle_shift() { g_shift = !g_shift; }
 
 // ── 边沿检测 ──
-static inline bool btn_pressed(uint8_t mask, uint8_t cur, uint8_t prev) {
-    return ((prev & mask) != 0) && ((cur & mask) == 0);
+static inline bool btn_released(uint8_t mask, uint8_t cur, uint8_t prev) {
+    return ((prev & mask) == 0) && ((cur & mask) != 0);
 }
 
 static void handle_txt_set_action(TxtSetAction act) {
@@ -296,10 +296,12 @@ void app_handle_btn(uint8_t btn_state) {
     uint8_t cur = btn_state & 0x0F;
     uint8_t prev = g_btn_prev;
     g_btn_prev = cur;
-    if (cur == 0x0F) return;
+    // With release-triggered input, the all-released state may contain the
+    // action edge. Ignore it only when it was already released last sample.
+    if (cur == 0x0F && prev == 0x0F) return;
 
     // ── 圆形 SHIFT/BACK 键 ──
-    if (btn_pressed(BTN_BACK, cur, prev)) {
+    if (btn_released(BTN_BACK, cur, prev)) {
         if (g_mode == APP_MODE_LAUNCHER) return;
         if (g_mode == APP_MODE_IMAGE) {
             clear_current_image();
@@ -344,7 +346,7 @@ void app_handle_btn(uint8_t btn_state) {
 
     // ── 以下按钮受 shift 影响 ──
 
-    if (btn_pressed(BTN_UP, cur, prev)) {
+    if (btn_released(BTN_UP, cur, prev)) {
         Serial.printf("BTN UP  mode=%d shift=%d\n", g_mode, g_shift);
         switch (g_mode) {
             case APP_MODE_LAUNCHER:
@@ -384,7 +386,7 @@ void app_handle_btn(uint8_t btn_state) {
         }
     }
 
-    if (btn_pressed(BTN_DOWN, cur, prev)) {
+    if (btn_released(BTN_DOWN, cur, prev)) {
         Serial.printf("BTN DOWN mode=%d shift=%d\n", g_mode, g_shift);
         switch (g_mode) {
             case APP_MODE_LAUNCHER:
@@ -424,7 +426,7 @@ void app_handle_btn(uint8_t btn_state) {
         }
     }
 
-    if (btn_pressed(BTN_OK, cur, prev)) {
+    if (btn_released(BTN_OK, cur, prev)) {
         Serial.printf("BTN OK  mode=%d shift=%d\n", g_mode, g_shift);
         switch (g_mode) {
             case APP_MODE_LAUNCHER:
@@ -631,7 +633,11 @@ void app_process_captured_buttons() {
         if (delta == 0) break;
 
         power_note_activity();
-        g_btn_prev = t2_btnReadAll() & 0x0F; // do not replay a still-held key
+        const uint8_t physical = t2_btnReadAll() & 0x0F;
+        // This release was already recorded by the slow-update capture path.
+        // Synchronize both edge trackers so the main loop cannot replay it.
+        g_btn_prev = physical;
+        sysmode_sync_button_state(physical);
         Serial.printf("BTN queued: up=%u down=%u delta=%d mode=%d\n",
                       (unsigned)up, (unsigned)down, delta, (int)g_mode);
 

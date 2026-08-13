@@ -23,6 +23,10 @@ void sysmode_set(SysMode mode);
 // 统一按钮处理（内部调用 t2_btnReadAll，按模式分发，刷新内置）
 void sysmode_handle_btn();
 
+// Synchronize the main-loop debouncer after a button event collected during
+// a slow display update has been consumed by the application.
+void sysmode_sync_button_state(uint8_t state);
+
 // ── 电池电压（IO4 = ADC1_CH3，分压 2/3，返回毫伏） ──
 int sysmode_read_battery_mv();
 

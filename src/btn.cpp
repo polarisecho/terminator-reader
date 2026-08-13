@@ -16,11 +16,13 @@ static uint8_t g_capture_same = 0;
 static uint16_t g_capture_up = 0;
 static uint16_t g_capture_down = 0;
 
-static void capture_pressed_edges(uint8_t old_state, uint8_t new_state)
+// UI actions are release-triggered. A press may interrupt background work
+// immediately, but it is queued only after the same key is released.
+static void capture_released_edges(uint8_t old_state, uint8_t new_state)
 {
-    const uint8_t pressed = old_state & (uint8_t)~new_state & 0x0F;
-    if ((pressed & 0x04) && g_capture_up != UINT16_MAX) ++g_capture_up;
-    if ((pressed & 0x01) && g_capture_down != UINT16_MAX) ++g_capture_down;
+    const uint8_t released = (uint8_t)~old_state & new_state & 0x0F;
+    if ((released & 0x04) && g_capture_up != UINT16_MAX) ++g_capture_up;
+    if ((released & 0x01) && g_capture_down != UINT16_MAX) ++g_capture_down;
 }
 
 
@@ -74,7 +76,7 @@ void t2_btn_capture_poll()
     }
     if (g_capture_same < 2) ++g_capture_same;
     if (g_capture_same >= 2 && raw != g_capture_stable) {
-        capture_pressed_edges(g_capture_stable, raw);
+        capture_released_edges(g_capture_stable, raw);
         g_capture_stable = raw;
     }
 }
@@ -83,7 +85,7 @@ void t2_btn_capture_record_current()
 {
     if (!g_capture_active) return;
     const uint8_t raw = t2_btnReadAll();
-    capture_pressed_edges(g_capture_stable, raw);
+    capture_released_edges(g_capture_stable, raw);
     g_capture_stable = raw;
     g_capture_candidate = raw;
     g_capture_same = 0;
