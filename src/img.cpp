@@ -11,6 +11,7 @@
 #include "esp_heap_caps.h"
 #include "FastEPD.h"
 #include "utf8font.h"
+#include "loading_ui.h"
 
 
 // ── 图片渲染旋转接口（见 img.h�?──
@@ -314,6 +315,7 @@ static void put_pixel_native(uint8_t* buf, int scr_w, int scr_h, int rotation,
 }
 
 static int jpeg_draw(JPEGDRAW* pDraw) {
+  loading_ui_poll();
   JpegDrawContext* ctx = static_cast<JpegDrawContext*>(pDraw->pUser);
   if (!ctx || !ctx->buffer) return 0;
   int start_x = pDraw->x, start_y = pDraw->y;
@@ -493,6 +495,7 @@ static void png_close(void* pHandle) {
 }
 
 static int png_draw(PNGDRAW* pDraw) {
+  loading_ui_poll();
   PngDrawContext* ctx = static_cast<PngDrawContext*>(pDraw->pUser);
   if (!ctx || !ctx->png || !ctx->buffer || !ctx->line) return 0;
   int sy = pDraw->y;
@@ -1013,6 +1016,7 @@ static bool upscale_native_rect(uint8_t* canvas, int canvas_w, int canvas_h,
     const int target_x = (canvas_w - target_w) / 2;
     const int target_y = (canvas_h - target_h) / 2;
     for (int y = 0; y < target_h; ++y) {
+        if ((y & 31) == 0) loading_ui_poll();
         const int sy = (int)((int64_t)y * rect->h / target_h);
         const uint8_t* source_row = source + (size_t)sy * source_pitch;
         uint8_t* target_row = canvas + (size_t)(target_y + y) * canvas_pitch;
@@ -1068,6 +1072,7 @@ static bool write_native_rect(FILE* f, const uint8_t* screen, int native_w,
         const uint8_t* src = screen + rect.y * screen_pitch;
         size_t remaining = (size_t)row_bytes * rect.h;
         while (remaining && ok) {
+            loading_ui_poll();
             size_t chunk = remaining < io_size ? remaining : io_size;
             memcpy(io, src, chunk);
             ok = fwrite(io, 1, chunk, f) == chunk;
@@ -1078,6 +1083,7 @@ static bool write_native_rect(FILE* f, const uint8_t* screen, int native_w,
         size_t rows_per_chunk = io_size / (size_t)row_bytes;
         int y = 0;
         while (y < rect.h && ok) {
+            loading_ui_poll();
             int rows = rect.h - y;
             if ((size_t)rows > rows_per_chunk) rows = (int)rows_per_chunk;
             for (int r = 0; r < rows; ++r) {
@@ -1111,6 +1117,7 @@ static bool read_native_rect(FILE* f, uint8_t* screen, int native_w,
         uint8_t* dst = screen + rect.y * screen_pitch;
         size_t remaining = payload_bytes;
         while (remaining && ok) {
+            loading_ui_poll();
             size_t chunk = remaining < io_size ? remaining : io_size;
             uint32_t t = micros();
             ok = fread(io, 1, chunk, f) == chunk;
@@ -1127,6 +1134,7 @@ static bool read_native_rect(FILE* f, uint8_t* screen, int native_w,
         size_t rows_per_chunk = io_size / (size_t)row_bytes;
         int y = 0;
         while (y < rect.h && ok) {
+            loading_ui_poll();
             int rows = rect.h - y;
             if ((size_t)rows > rows_per_chunk) rows = (int)rows_per_chunk;
             size_t bytes = (size_t)rows * row_bytes;
@@ -1370,6 +1378,12 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
     }
 
     // ── 2. 渲染 ──
+    // Embedded thumbnails are part of a larger page already being composed;
+    // a full loading page would discard the menu around them. Their outer
+    // bookshelf batch owns the cover-index UI when applicable.
+    if (!g_target_rect_enabled && have_source_stat &&
+        source_st.st_size > 1024 * 1024)
+        loading_ui_promote(LOADING_UI_IMAGE_CACHE, img_path);
     uint32_t t1 = millis();
     if (!render_fn(disp, img_path)) {
         if (g_last_image_error <= 0) g_last_image_error = 1;
@@ -1437,11 +1451,19 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
 }
 
 bool img_show_jpg_cached(FASTEPD& disp, const char* jpg_path) {
-    return show_cached_impl(disp, jpg_path, img_draw_jpeg_4bpp_from_sd);
+    loading_ui_begin();
+    const bool ok = show_cached_impl(disp, jpg_path,
+                                     img_draw_jpeg_4bpp_from_sd);
+    loading_ui_end();
+    return ok;
 }
 
 bool img_show_png_cached(FASTEPD& disp, const char* png_path) {
-    return show_cached_impl(disp, png_path, img_draw_png_4bpp_from_sd);
+    loading_ui_begin();
+    const bool ok = show_cached_impl(disp, png_path,
+                                     img_draw_png_4bpp_from_sd);
+    loading_ui_end();
+    return ok;
 }
 
 int img_get_last_error() { return g_last_image_error; }

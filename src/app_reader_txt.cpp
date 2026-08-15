@@ -5,6 +5,9 @@
 #include "sysmode.h"
 #include "power.h"
 #include "btn.h"
+#include "loading_ui.h"
+#include "reader_document.h"
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -58,8 +61,6 @@ static ReaderTxtExternalRenderFn g_external_render = nullptr;
 static const ReaderTextStyleSpan* g_style_spans = nullptr;
 static int g_style_span_count = 0;
 
-// 阅读计时
-static uint32_t g_reading_total_sec = 0;
 static uint32_t g_last_turn_ms = 0;
 static bool g_footer_show_rtc = false;
 static char g_footer_chapter_once[256] = {};
@@ -188,6 +189,7 @@ static uint32_t index_layout_signature() {
         READER_PARAGRAPH_HEIGHT_NUMERATOR,
         READER_PARAGRAPH_HEIGHT_DENOMINATOR,
         (uint32_t)READER_INDENT,
+        0x494e0001U, // paragraph layout control-record format
     };
     uint32_t hash = 2166136261U;
     for (uint32_t value : values) {
@@ -364,6 +366,60 @@ static constexpr int NOTE_PADDING_TOP = 14;
 static constexpr int NOTE_PADDING_BOTTOM = 18;
 static constexpr int NOTE_BOX_GAP = 24;
 
+static constexpr uint8_t LAYOUT_RECORD = 0x1c;
+static constexpr size_t LAYOUT_RECORD_SIZE = 7;
+
+struct ParagraphLayout {
+    int first_indent;
+    int left_indent;
+};
+
+static bool parse_layout_record(const char* data, size_t available,
+                                ParagraphLayout* layout) {
+    if (!data || available < LAYOUT_RECORD_SIZE ||
+        (uint8_t)data[0] != LAYOUT_RECORD || data[1] != 'I' ||
+        data[2] != 'N') return false;
+    const int16_t first = (int16_t)((uint8_t)data[3] |
+                                    ((uint16_t)(uint8_t)data[4] << 8));
+    const int16_t left = (int16_t)((uint8_t)data[5] |
+                                   ((uint16_t)(uint8_t)data[6] << 8));
+    if (layout) {
+        layout->first_indent = first;
+        layout->left_indent = max(0, (int)left);
+    }
+    return true;
+}
+
+static ParagraphLayout layout_before_offset(uint32_t offset) {
+    ParagraphLayout result = {READER_INDENT, 0};
+    if (!g_txt_file || offset == 0) return result;
+    const long restore = ftell(g_txt_file);
+    static uint8_t* scan = nullptr;
+    if (!scan) scan = (uint8_t*)ps_malloc(4096);
+    if (!scan) return result;
+    constexpr uint32_t scan_size = 4096;
+    uint32_t end = offset;
+    while (end > 0) {
+        const uint32_t begin = end > scan_size ? end - scan_size : 0;
+        const size_t size = end - begin;
+        if (fseek(g_txt_file, begin, SEEK_SET) != 0 ||
+            fread(scan, 1, size, g_txt_file) != size) break;
+        for (size_t i = size; i-- > 0;) {
+            if (i + LAYOUT_RECORD_SIZE <= size &&
+                parse_layout_record((const char*)scan + i,
+                                    size - i, &result)) {
+                if (restore >= 0) fseek(g_txt_file, restore, SEEK_SET);
+                return result;
+            }
+        }
+        // Overlap records split across adjacent scan blocks.
+        if (begin == 0) break;
+        end = begin + LAYOUT_RECORD_SIZE - 1;
+    }
+    if (restore >= 0) fseek(g_txt_file, restore, SEEK_SET);
+    return result;
+}
+
 static inline int note_text_left() { return g_x + NOTE_TEXT_INSET_X; }
 static inline int note_text_width() {
     const int width = g_max_w - NOTE_TEXT_INSET_X * 2;
@@ -432,6 +488,7 @@ static bool build_page_index() {
     int bottom = g_disp->height() - READER_MARGIN_BOTTOM;
     int content_bottom = bottom;
     bool page_has_content = false;
+    ParagraphLayout paragraph = {READER_INDENT, 0};
     uint32_t note_records = 0;
     uint32_t note_next_page = 0;
     bool indent_next = false;
@@ -439,6 +496,7 @@ static bool build_page_index() {
     size_t remain = 0;
 
     while (true) {
+        loading_ui_poll();
         size_t n = fread(buf + remain, 1, sizeof(buf) - remain, f);
         if (n == 0) break;
         n += remain;
@@ -446,6 +504,22 @@ static bool build_page_index() {
 
         size_t i = 0;
         while (i < n) {
+            if ((uint8_t)buf[i] == LAYOUT_RECORD &&
+                n - i < LAYOUT_RECORD_SIZE) {
+                memmove(buf, buf + i, n - i);
+                remain = n - i;
+                break;
+            }
+            ParagraphLayout next_layout = {};
+            if (parse_layout_record(buf + i, n - i, &next_layout)) {
+                paragraph = next_layout;
+                cur_x = g_x + paragraph.left_indent +
+                        paragraph.first_indent;
+                indent_next = false;
+                i += LAYOUT_RECORD_SIZE;
+                fpos += LAYOUT_RECORD_SIZE;
+                continue;
+            }
             if ((uint8_t)buf[i] == 0x1d) {
                 utf8font_select_font(UTF8FONT_BODY);
                 step = line_step();
@@ -479,7 +553,7 @@ static bool build_page_index() {
                         offs = grown;
                     }
                     offs[cnt++] = record_offset;
-                    cur_x = g_x;
+                    cur_x = g_x + paragraph.left_indent;
                     cur_y = g_y + note_height + NOTE_BOX_GAP;
                     content_bottom = bottom;
                     page_has_content = true;
@@ -519,7 +593,8 @@ static bool build_page_index() {
                 const uint32_t next = fpos | PAGE_FLAG_INDENT;
                 if ((offs[cnt - 1] & ~PAGE_FLAG_INDENT) != fpos)
                     offs[cnt++] = next;
-                cur_x = g_x + READER_INDENT;
+                cur_x = g_x + paragraph.left_indent +
+                        paragraph.first_indent;
                 cur_y = g_y;
                 content_bottom = bottom;
                 page_has_content = false;
@@ -529,7 +604,7 @@ static bool build_page_index() {
 
             if (cp == '\n') {
                 indent_next = true;
-                cur_x = g_x;
+                cur_x = g_x + paragraph.left_indent;
                 cur_y += paragraph_step();
                 fpos += len;  // \n 之后才推进，页断点指向下一字
                 if (cur_y + step > content_bottom) {
@@ -553,11 +628,13 @@ static bool build_page_index() {
                 utf8font_current_font() == UTF8FONT_HEADING;
             if (heading_font &&
                 (indent_next || (!page_has_content &&
-                                 cur_x == g_x + READER_INDENT))) {
-                cur_x = g_x;
+                                 cur_x == g_x + paragraph.left_indent +
+                                          paragraph.first_indent))) {
+                cur_x = g_x + paragraph.left_indent;
                 indent_next = false;
             } else if (indent_next) {
-                cur_x = g_x + READER_INDENT;
+                cur_x = g_x + paragraph.left_indent +
+                        paragraph.first_indent;
                 indent_next = false;
             }
 
@@ -566,7 +643,7 @@ static bool build_page_index() {
 
             if (cur_x + adv > g_x + g_max_w && cur_x > g_x) {
                 if (!is_line_start_forbidden(cp)) {
-                    cur_x = g_x;
+                    cur_x = g_x + paragraph.left_indent;
                     cur_y += step;
                     if (cur_y + step > content_bottom) {
                         // fpos 指向当前字开头，正是下页第一字（换行断页，不缩进）
@@ -579,7 +656,7 @@ static bool build_page_index() {
                         cur_y = g_y;
                         content_bottom = bottom;
                         page_has_content = false;
-                        indent_next = true;
+                        indent_next = false;
                     }
                 }
             }
@@ -614,7 +691,6 @@ void reader_txt_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
     g_max_w = max_w;
     g_line_h = line_h;
     g_page_number_offset = 0;
-    g_reading_total_sec = 0;
     g_last_turn_ms = millis();
     g_pre_abort = false;
     pinMode(PCA9535_INT, INPUT_PULLUP);
@@ -644,6 +720,9 @@ bool reader_txt_open(const char* txt_path) {
         Serial.println("reader: missing path-independent storage id");
         return false;
     }
+    struct stat index_stat = {};
+    const bool index_existed = stat(g_idx_path, &index_stat) == 0 &&
+                               S_ISREG(index_stat.st_mode);
 
     // 尝试加载已有索引
 #ifdef READER_FORCE_REBUILD
@@ -670,6 +749,8 @@ bool reader_txt_open(const char* txt_path) {
                   (unsigned long)(millis() - load_start));
 #endif
     // 建索引
+    loading_ui_promote(index_existed ? LOADING_UI_INDEX_UPGRADE
+                                     : LOADING_UI_BOOK_INDEX);
     g_txt_file = fopen(g_txt_path, "rb");
     if (!g_txt_file) {
         Serial.printf("reader: 无法打开 %s\n", g_txt_path);
@@ -719,6 +800,30 @@ void reader_txt_close() {
     reset_bookmarks();
 }
 
+bool reader_txt_rebuild_index() {
+    if (!g_txt_path[0] || !g_idx_path[0] || !g_page_offsets ||
+        g_total_pages == 0) return false;
+
+    const uint32_t offset = reader_txt_current_offset();
+    char text_path[sizeof(g_txt_path)] = {};
+    char index_path[sizeof(g_idx_path)] = {};
+    strncpy(text_path, g_txt_path, sizeof(text_path) - 1);
+    strncpy(index_path, g_idx_path, sizeof(index_path) - 1);
+
+    reader_txt_close();
+    if (remove(index_path) != 0 && errno != ENOENT) {
+        Serial.printf("reader: cannot remove index %s errno=%d\n",
+                      index_path, errno);
+        return false;
+    }
+    if (!reader_txt_open(text_path)) return false;
+    const bool restored = reader_txt_restore_offset(offset);
+    Serial.printf("reader: rebuilt index offset=%u page=%d restored=%d\n",
+                  (unsigned)offset, reader_txt_current_page(),
+                  restored ? 1 : 0);
+    return restored;
+}
+
 void reader_txt_set_page_number_offset(int offset) {
     g_page_number_offset = offset < 0 ? 0 : offset;
 }
@@ -739,6 +844,7 @@ void reader_txt_skip_pre_render_once() {
 // ═══════════════════════════════════
 
 static int g_pre_rendered_page = -1;  // pCurrent 里是第几页
+static void draw_footer_time(bool advance_rotation, bool footer_warning);
 
 void reader_txt_set_external_page_callbacks(ReaderTxtExternalPageFn is_external,
                                             ReaderTxtExternalRenderFn render) {
@@ -806,8 +912,13 @@ static void turn_page(int new_page) {
     t2_btn_capture_begin();
 
     const bool pre_render_hit = (g_pre_rendered_page == new_page);
+    const bool external = is_external_page(new_page);
     if (pre_render_hit) {
-        // 命中！直接刷
+        // Keep the pre-rendered footer unchanged. Avoiding an RTC read and a
+        // footer redraw here keeps the cache-hit page turn as short as possible.
+    } else if (external) {
+        g_disp->fillScreen(0x0f);
+        render_page_content(new_page);
     } else {
         g_disp->clearWhite(false);
         render_page_content(new_page);
@@ -816,8 +927,12 @@ static void turn_page(int new_page) {
     // A cache miss has already performed the complete black/white clear in
     // clearWhite(). Do not repeat CLEAR_FAST before sending the final page.
     // A cache hit has not cleared the physical panel, so it still needs it.
-    g_disp->fullUpdate(pre_render_hit ? CLEAR_FAST : CLEAR_NONE, false);
+    const bool had_loading_overlay = loading_ui_take_shown();
+    const int clear_mode = (had_loading_overlay || external)
+        ? CLEAR_SLOW : (pre_render_hit ? CLEAR_FAST : CLEAR_NONE);
+    g_disp->fullUpdate(clear_mode, false);
     g_disp->backupPlane();
+    if (pre_render_hit) g_footer_show_rtc = !g_footer_show_rtc;
     t2_btn_capture_end();
 
     const bool skip_pre_render = g_skip_pre_render_once;
@@ -898,7 +1013,9 @@ void reader_txt_save_page() {
 
 int reader_txt_current_page() { return g_cur_page; }
 int reader_txt_total_pages()  { return (int)g_total_pages; }
-uint32_t reader_txt_reading_time_sec() { return g_reading_total_sec; }
+uint32_t reader_txt_reading_time_sec() {
+    return reader_document_reading_time_sec();
+}
 
 int reader_txt_bookmark_page(int slot) {
     if (slot < 0 || slot >= READER_BOOKMARK_COUNT) return -1;
@@ -930,9 +1047,14 @@ void reader_txt_show_current() {
     if (!g_disp || !g_txt_file || !g_page_offsets) return;
     t2_btn_capture_begin();
     g_disp->setMode(BB_MODE_4BPP);
-    g_disp->clearWhite(false);
+    const bool external = is_external_page(g_cur_page);
+    if (external) g_disp->fillScreen(0x0f);
+    else g_disp->clearWhite(false);
     render_page_content(g_cur_page);
-    g_disp->fullUpdate(false, false);
+    const bool had_loading_overlay = loading_ui_take_shown();
+    g_disp->fullUpdate(had_loading_overlay || external
+                           ? CLEAR_SLOW : CLEAR_NONE,
+                       false);
     g_disp->backupPlane();
     t2_btn_capture_end();
     // 恢复后重新预渲染下一页
@@ -960,9 +1082,11 @@ void reader_txt_render() {
     uint32_t raw = g_page_offsets[g_cur_page];
     bool page_indent = (raw & PAGE_FLAG_INDENT) != 0;
     uint32_t off = raw & ~PAGE_FLAG_INDENT;
+    ParagraphLayout paragraph = layout_before_offset(off);
     fseek(g_txt_file, off, SEEK_SET);
 
-    int cur_x = page_indent ? g_x + READER_INDENT : g_x;
+    int cur_x = g_x + paragraph.left_indent +
+                (page_indent ? paragraph.first_indent : 0);
     int cur_y = g_y;
     bool indent_next = false;
     bool page_full = false;
@@ -970,8 +1094,27 @@ void reader_txt_render() {
     size_t remain = 0;
     uint16_t capture_divider = 0;
 
+    struct PendingBottomNote {
+        char* text;
+        size_t size;
+        int height;
+    };
+    static constexpr int MAX_BOTTOM_NOTES = 32;
+    PendingBottomNote bottom_notes[MAX_BOTTOM_NOTES] = {};
+    int bottom_note_count = 0;
+    auto free_bottom_notes = [&]() {
+        for (int n = 0; n < bottom_note_count; ++n) {
+            free(bottom_notes[n].text);
+            bottom_notes[n].text = nullptr;
+        }
+        bottom_note_count = 0;
+    };
+
     while (!page_full && cur_y + step <= content_bottom) {
-        if (pre_render_should_abort()) return;
+        if (pre_render_should_abort()) {
+            free_bottom_notes();
+            return;
+        }
         size_t n = fread(rbuf + remain, 1, sizeof(rbuf) - remain, g_txt_file);
         if (n == 0) break;
         n += remain;
@@ -980,7 +1123,25 @@ void reader_txt_render() {
         size_t i = 0;
         while (i < n && !page_full && cur_y + step <= content_bottom) {
             if ((++capture_divider & 63U) == 0) t2_btn_capture_poll();
-            if (pre_render_should_abort()) return;
+            if (pre_render_should_abort()) {
+                free_bottom_notes();
+                return;
+            }
+            if ((uint8_t)rbuf[i] == LAYOUT_RECORD &&
+                n - i < LAYOUT_RECORD_SIZE) {
+                memmove(rbuf, rbuf + i, n - i);
+                remain = n - i;
+                break;
+            }
+            ParagraphLayout next_layout = {};
+            if (parse_layout_record(rbuf + i, n - i, &next_layout)) {
+                paragraph = next_layout;
+                cur_x = g_x + paragraph.left_indent +
+                        paragraph.first_indent;
+                indent_next = false;
+                i += LAYOUT_RECORD_SIZE;
+                continue;
+            }
             if ((uint8_t)rbuf[i] == 0x1d) {
                 utf8font_select_font(UTF8FONT_BODY);
                 step = line_step();
@@ -1019,11 +1180,19 @@ void reader_txt_render() {
                     page_has_content = true;
                 } else {
                     content_bottom -= note_reserve;
-                    g_disp->drawRect(g_x, content_bottom, g_max_w,
-                                     note_height, 0);
-                    draw_note_text(rbuf + i + 3, note_size,
-                                   content_bottom + NOTE_PADDING_TOP,
-                                   buf, scr_w, scr_h);
+                    char* copy = bottom_note_count < MAX_BOTTOM_NOTES
+                        ? static_cast<char*>(ps_malloc(note_size + 1))
+                        : nullptr;
+                    if (copy) {
+                        memcpy(copy, rbuf + i + 3, note_size);
+                        copy[note_size] = 0;
+                        bottom_notes[bottom_note_count++] = {
+                            copy, note_size, note_height};
+                    } else {
+                        Serial.printf(
+                            "reader: note queue full/allocation failed page=%d\n",
+                            g_cur_page + 1);
+                    }
                     if (!g_in_pre_render)
                         Serial.printf("reader: note page=%d placement=page-bottom bytes=%u\n",
                                       g_cur_page + 1, (unsigned)note_size);
@@ -1054,7 +1223,7 @@ void reader_txt_render() {
 
             if (cp == '\n') {
                 indent_next = true;
-                cur_x = g_x;
+                cur_x = g_x + paragraph.left_indent;
                 cur_y += paragraph_step();
                 if (cur_y + step > content_bottom) page_full = true;
                 continue;
@@ -1065,11 +1234,13 @@ void reader_txt_render() {
                 utf8font_current_font() == UTF8FONT_HEADING;
             if (heading_font &&
                 (indent_next || (!page_has_content &&
-                                 cur_x == g_x + READER_INDENT))) {
-                cur_x = g_x;
+                                 cur_x == g_x + paragraph.left_indent +
+                                          paragraph.first_indent))) {
+                cur_x = g_x + paragraph.left_indent;
                 indent_next = false;
             } else if (indent_next) {
-                cur_x = g_x + READER_INDENT;
+                cur_x = g_x + paragraph.left_indent +
+                        paragraph.first_indent;
                 indent_next = false;
             }
 
@@ -1078,7 +1249,7 @@ void reader_txt_render() {
 
             if (cur_x + adv > g_x + g_max_w && cur_x > g_x) {
                 if (!is_line_start_forbidden(cp)) {
-                    cur_x = g_x;              // 新行从左边界开始
+                    cur_x = g_x + paragraph.left_indent;
                     cur_y += step;
                     if (cur_y + step > content_bottom) { page_full = true; continue; }
                     // 继续画这个字
@@ -1092,6 +1263,18 @@ void reader_txt_render() {
     }
 
     // ── 底部居中页码 ──
+    // content_bottom now points at the top of the complete reserved note
+    // area. Drawing in source order keeps earlier references above later ones.
+    int note_y = content_bottom;
+    for (int n = 0; n < bottom_note_count; ++n) {
+        const PendingBottomNote& note = bottom_notes[n];
+        g_disp->drawRect(g_x, note_y, g_max_w, note.height, 0);
+        draw_note_text(note.text, note.size, note_y + NOTE_PADDING_TOP,
+                       buf, scr_w, scr_h);
+        note_y += note.height + NOTE_BOX_GAP;
+    }
+    free_bottom_notes();
+
     utf8font_select_font(UTF8FONT_BODY);
     char pn[32];
     snprintf(pn, sizeof(pn), "%d / %d", g_cur_page + 1 + g_page_number_offset,
@@ -1147,19 +1330,29 @@ void reader_txt_render() {
     sysmode_draw_footer_text(*g_disp, footer_warning, vs, 5, foot_y, 500,
                              g_line_h);
 
+    draw_footer_time(!g_in_pre_render, footer_warning);
+
+    if (!g_in_pre_render) g_footer_chapter_once[0] = 0;
+
+}
+
+static void draw_footer_time(bool advance_rotation, bool footer_warning) {
+    if (!g_disp) return;
+    const int scr_w = g_disp->width();
+    const int scr_h = g_disp->height();
+    int foot_y = scr_h - g_line_h - 2;
+    if (foot_y < g_y) foot_y = g_y;
+
     char ts[16];
     if (g_footer_show_rtc) {
         sysmode_format_rtc_time(ts, sizeof(ts));
     } else {
-        const uint32_t sec = g_reading_total_sec;
+        const uint32_t sec = reader_document_reading_time_sec();
         snprintf(ts, sizeof(ts), "%uh%um", (unsigned)(sec / 3600),
                  (unsigned)((sec % 3600) / 60));
     }
-    g_footer_show_rtc = !g_footer_show_rtc;
-    int tw = utf8font_measure_text(ts);
+    if (advance_rotation) g_footer_show_rtc = !g_footer_show_rtc;
+    const int tw = utf8font_measure_text(ts);
     sysmode_draw_footer_text(*g_disp, footer_warning, ts, scr_w - tw - 5,
                              foot_y, scr_w - 5, g_line_h);
-
-    if (!g_in_pre_render) g_footer_chapter_once[0] = 0;
-
 }

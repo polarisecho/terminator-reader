@@ -1,5 +1,6 @@
 #include "sysmode.h"
 #include "btn.h"
+#include "loading_ui.h"
 #include "app_reader.h"
 #include "FastEPD.h"
 #include "utf8font.h"
@@ -112,9 +113,9 @@ void sysmode_handle_btn() {
             g_init_button_down = false;
 
             if (!g_sd_ready) {
-                LED_ON;
+                loading_ui_begin();
                 const bool ready = sys_try_init_sd();
-                LED_OFF;
+                loading_ui_end();
                 if (!ready) break;
             }
 
@@ -141,12 +142,13 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
     Serial.printf("Boot: %lums reset_reason=%d\n",
                   millis(), (int)esp_reset_reason());
     t2_btn_init();
-    LED_ON;
+    loading_ui_begin();
     sys_try_init_sd();
     
-    epaper.initPanel(BB_PANEL_EPDIY_V7_16_UARTOUT);
+    epaper.initPanel(BB_PANEL_EPDIY_V7_16);
     epaper.setPanelSize(BBEP_DISPLAY_ED1150C1);
     epaper.setUpdateCallback(t2_btn_capture_update);
+    loading_ui_init(epaper);
 
     epaper.setRotation(90);
     utf8font_set_display_rotation(90, 2760, 2070);
@@ -183,7 +185,7 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
     }
 
     epaper.fullUpdate(false, false);
-    LED_OFF;
+    loading_ui_end();
 }
 
 // ═══════════════════════════════════════════

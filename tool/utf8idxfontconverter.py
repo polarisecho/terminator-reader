@@ -67,6 +67,13 @@ FONT_JOBS = [
 	},
 	{
 		"name": "default_font_50",
+		"ranges": "0300-036F,2150-215F",
+		"font": "cour.ttf",
+		"fallback": "cour.ttf",
+		"height": 80,
+	},
+	{
+		"name": "default_font_50",
 		"ranges": "3040-309F,30A0-30FF",
 		"font": "fzyx.otf",
 		"fallback": "systb.otf",
@@ -150,7 +157,12 @@ def load_codepoint_ranges(path: str):
 		codepoints = []
 		for line in source:
 			line = line.split("#", 1)[0]
-			codepoints.extend(int(token, 16) for token in line.split())
+			for token in line.split():
+				if "-" in token:
+					start, end = (int(part, 16) for part in token.split("-", 1))
+					codepoints.extend(range(start, end + 1))
+				else:
+					codepoints.append(int(token, 16))
 	return codepoints_to_ranges(codepoints)
 
 

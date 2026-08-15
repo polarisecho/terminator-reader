@@ -34,14 +34,15 @@
 #define BB_NOT_USED 0xff
 #define BBEP_TRANSPARENT 255
 
-// 5 possible clearing options before an update
+// Clearing options before an update
 enum {
    CLEAR_NONE = 0, // don't clear
-   CLEAR_FAST, // 8 passes black/white
-   CLEAR_SLOW, // 10 passes black/white/black/white
+   CLEAR_FAST, // 2 darken + 8 lighten passes
+   CLEAR_SLOW, // 4 darken + 8 lighten + 4 darken + 8 lighten passes
    CLEAR_WHITE, // 8 passes to white
    CLEAR_EXTRA_WHITE, // 12 passes to white
    CLEAR_BLACK, // 8 passes to black
+   CLEAR_EX_FAST, // 4 passes to white; fastest anti-ghosting clear
 };
 // 5 possible font sizes: 8x8, 16x32, 6x8, 12x16 (stretched from 6x8 with smoothing), 16x16 (stretched from 8x8) 
 enum {

@@ -49,6 +49,7 @@ void reader_txt_set_external_page_callbacks(ReaderTxtExternalPageFn is_external,
 // 打开文本文件（首次自动建立可删除的 /sdcard/temp/reader/<id>/pages.idx）
 bool reader_txt_open(const char* txt_path);
 void reader_txt_close();
+bool reader_txt_rebuild_index();
 
 // 翻页
 void reader_txt_next_page();

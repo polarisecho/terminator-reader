@@ -11,6 +11,7 @@
 #include "sysmode.h"
 #include "img.h"
 #include "btn.h"
+#include "loading_ui.h"
 #include "FastEPD.h"
 #include "power.h"
 #include <Arduino.h>
@@ -45,6 +46,19 @@ static void close_file_set(bool reload_directory) {
         menu_reader_refresh();
     }
     g_btn_prev = t2_btnReadAll() & 0x0F;
+}
+
+static void promote_new_book_index(const char* path) {
+    uint64_t numeric_id = 0;
+    char book_id[17] = {};
+    if (!reader_storage_book_id(path, &numeric_id, book_id)) return;
+    char index_path[128];
+    snprintf(index_path, sizeof(index_path),
+             "/sdcard/temp/reader/%s/pages.idx", book_id);
+    struct stat st = {};
+    const bool missing = stat(index_path, &st) != 0 || !S_ISREG(st.st_mode);
+    if (missing)
+        loading_ui_promote(LOADING_UI_BOOK_INDEX, path);
 }
 
 static void handle_file_set_result(FileSetResult result) {
@@ -130,7 +144,6 @@ static bool render_current_image() {
         return false;
     }
 
-    g_disp->clearWhite(false);
     g_disp->setMode(BB_MODE_4BPP);
     g_disp->fillScreen(0x0F);
     const bool decoded = g_image_type == IMAGE_TYPE_JPG
@@ -141,7 +154,11 @@ static bool render_current_image() {
         img_draw_error_placeholder(*g_disp, g_image_path, error);
         Serial.printf("IMG: placeholder err=%d %s\n", error, g_image_path);
     }
-    g_disp->fullUpdate(CLEAR_NONE, false);
+    loading_ui_take_shown();
+    // Image pages use the same final slow transition whether the pixels came
+    // from cache or were just generated; an uncached image may have overlaid
+    // its loading notice on the previous interface.
+    g_disp->fullUpdate(CLEAR_SLOW, false);
     g_disp->backupPlane();
     return true;
 }
@@ -232,6 +249,33 @@ static void handle_txt_set_action(TxtSetAction act) {
             reader_document_set_reading_active(true);
             g_btn_prev = t2_btnReadAll() & 0x0F;
             break;
+        case TXT_SET_REBUILD: {
+            loading_ui_set_default_name(reader_document_name());
+            loading_ui_begin();
+            loading_ui_promote(LOADING_UI_BOOK_INDEX,
+                               reader_document_name());
+            const bool rebuilt = reader_document_rebuild_index();
+            if (rebuilt) {
+                reader_txt_set_close();
+                app_set_mode(APP_MODE_READER);
+                g_disp->setMode(BB_MODE_4BPP);
+                if (loading_ui_was_shown()) g_disp->fillScreen(0x0f);
+                else g_disp->clearWhite(false);
+                reader_document_render();
+                const bool had_loading_overlay = loading_ui_take_shown();
+                g_disp->fullUpdate(had_loading_overlay ? CLEAR_SLOW
+                                                       : CLEAR_NONE,
+                                   false);
+                g_disp->backupPlane();
+                reader_document_set_reading_active(true);
+                reader_document_pre_render();
+            } else {
+                reader_txt_set_refresh();
+            }
+            loading_ui_end();
+            g_btn_prev = t2_btnReadAll() & 0x0F;
+            break;
+        }
         case TXT_SET_EXIT:
             reader_txt_set_close();
             reader_document_close();
@@ -262,22 +306,24 @@ static bool open_reader_document(const char* full_path,
         READER_DEFAULT_LINE_HEIGHT,
     };
     t2_btn_capture_begin();
-    g_disp->clearWhite(false);
+    loading_ui_set_default_name(full_path);
+    loading_ui_begin();
+    promote_new_book_index(full_path);
     const uint32_t started = millis();
     if (!reader_document_open(*g_disp, full_path, doc_type, viewport)) {
+        loading_ui_end();
         t2_btn_capture_end();
         reader_document_close();
         app_set_mode(return_mode);
         return false;
     }
-    uint64_t numeric_id = 0;
-    char book_id[17] = {};
-    if (reader_storage_book_id(full_path, &numeric_id, book_id) &&
-        !reader_storage_mark_opened(book_id, sysmode_rtc_timestamp()))
-        Serial.printf("bookshelf: cannot mark opened id=%s\n", book_id);
+    if (loading_ui_was_shown()) g_disp->fillScreen(0x0f);
+    else g_disp->clearWhite(false);
     reader_document_render();
-    g_disp->fullUpdate(false, false);
+    const bool had_loading_overlay = loading_ui_take_shown();
+    g_disp->fullUpdate(had_loading_overlay ? CLEAR_SLOW : CLEAR_NONE, false);
     g_disp->backupPlane();
+    loading_ui_end();
     t2_btn_capture_end();
     reader_document_set_reading_active(true);
     Serial.printf("DOC: bookshelf visible-total=%lums\n",
@@ -573,23 +619,29 @@ void app_handle_btn(uint8_t btn_state) {
                                 READER_DEFAULT_LINE_HEIGHT,
                             };
                             t2_btn_capture_begin();
-                            g_disp->clearWhite(false);
+                            loading_ui_set_default_name(full);
+                            loading_ui_begin();
+                            promote_new_book_index(full);
                             const uint32_t doc_start = millis();
                             if (reader_document_open(*g_disp, full, doc_type, viewport)) {
-                                uint64_t numeric_id = 0;
-                                char book_id[17] = {};
-                                if (reader_storage_book_id(full, &numeric_id,
-                                                           book_id))
-                                    reader_storage_mark_opened(
-                                        book_id, sysmode_rtc_timestamp());
                                 const uint32_t open_ms = millis() - doc_start;
                                 const uint32_t render_start = millis();
+                                if (loading_ui_was_shown())
+                                    g_disp->fillScreen(0x0f);
+                                else
+                                    g_disp->clearWhite(false);
                                 reader_document_render();
                                 const uint32_t render_ms = millis() - render_start;
                                 const uint32_t update_start = millis();
-                                g_disp->fullUpdate(false, false);
+                                const bool had_loading_overlay =
+                                    loading_ui_take_shown();
+                                g_disp->fullUpdate(
+                                    had_loading_overlay ? CLEAR_SLOW
+                                                        : CLEAR_NONE,
+                                    false);
                                 const uint32_t update_ms = millis() - update_start;
                                 g_disp->backupPlane();
+                                loading_ui_end();
                                 Serial.printf(
                                     "DOC: timing open=%lums render=%lums "
                                     "display-update=%lums visible-total=%lums\n",
@@ -603,6 +655,7 @@ void app_handle_btn(uint8_t btn_state) {
                                     reader_document_pre_render();
                                 }
                             } else {
+                                loading_ui_end();
                                 t2_btn_capture_end();
                                 Serial.printf("DOC: open failed type=%d %s\n",
                                               (int)doc_type, full);

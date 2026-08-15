@@ -3,6 +3,7 @@
 #include "app_reader_txt.h"
 #include "epub_zip.h"
 #include "img.h"
+#include "loading_ui.h"
 #include "FastEPD.h"
 #include "utf8font.h"
 
@@ -18,7 +19,7 @@
 namespace {
 
 constexpr uint32_t EPUB_CACHE_MAGIC = 0x31435045U; // "EPC1"
-constexpr uint16_t EPUB_CACHE_VERSION = 1;
+constexpr uint16_t EPUB_CACHE_VERSION = 6;
 constexpr uint32_t EPUB_CHAPTER_MAGIC = 0x31504843U; // "CHP1"
 constexpr uint32_t EPUB_TOC_MAGIC = 0x31434f54U; // "TOC1"
 constexpr uint32_t EPUB_IMAGE_MAGIC = 0x31474d49U; // "IMG1"
@@ -92,11 +93,34 @@ struct TextWriter {
     FILE* file;
     bool have_text;
     bool pending_space;
+    bool pending_segment_break;
     uint8_t trailing_newlines;
     uint8_t* buffer;
     size_t buffer_used;
     size_t buffer_capacity;
     bool write_failed;
+    uint32_t last_codepoint;
+    uint32_t utf8_codepoint;
+    uint8_t utf8_remaining;
+};
+
+struct CssRule {
+    char selector[128];
+    int16_t text_indent;
+    int16_t margin_left;
+    int16_t padding_left;
+    uint16_t specificity;
+    uint16_t order;
+    uint8_t properties;
+    uint32_t stylesheet_hash;
+};
+
+struct BlockContext {
+    char tag[20];
+    char classes[160];
+    char id[96];
+    int first_indent;
+    int left_indent;
 };
 
 struct NoteDef {
@@ -139,6 +163,8 @@ char g_toc_path[512] = {};
 char g_image_path[512] = {};
 char g_style_path[512] = {};
 char g_cover_path[512] = {};
+char g_epub_source_path[512] = {};
+bool g_force_cache_rebuild = false;
 char g_storage_id[17] = {};
 uint32_t* g_chapter_offsets = nullptr;
 int* g_chapter_pages = nullptr;
@@ -159,6 +185,15 @@ uint32_t g_style_output_base = 0;
 uint32_t g_heading_start = UINT32_MAX;
 bool g_on_cover = false;
 FASTEPD* g_epub_disp = nullptr;
+CssRule* g_css_rules = nullptr;
+int g_css_rule_count = 0;
+int g_css_rule_capacity = 0;
+uint32_t g_parsing_stylesheet_hash = 0;
+uint32_t g_active_stylesheet_hashes[16] = {};
+int g_active_stylesheet_count = 0;
+BlockContext* g_block_stack = nullptr;
+int g_block_capacity = 0;
+int g_block_depth = 0;
 
 void* epub_alloc(size_t size) {
     void* p = heap_caps_malloc(size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -327,6 +362,273 @@ bool resolve_resource_path(const char* opf_path, const char* href,
     return used != 0;
 }
 
+enum : uint8_t {
+    CSS_TEXT_INDENT = 1,
+    CSS_MARGIN_LEFT = 2,
+    CSS_PADDING_LEFT = 4,
+};
+
+void clear_css_rules() {
+    free(g_css_rules);
+    g_css_rules = nullptr;
+    g_css_rule_count = g_css_rule_capacity = 0;
+    g_parsing_stylesheet_hash = 0;
+    g_active_stylesheet_count = 0;
+    free(g_block_stack);
+    g_block_stack = nullptr;
+    g_block_capacity = 0;
+    g_block_depth = 0;
+}
+
+uint32_t css_path_hash(const char* path) {
+    uint32_t hash = 2166136261U;
+    for (const unsigned char* p = (const unsigned char*)path; p && *p; ++p) {
+        const unsigned char ch = (unsigned char)tolower(*p);
+        hash = (hash ^ ch) * 16777619U;
+    }
+    return hash ? hash : 1U;
+}
+
+bool css_stylesheet_active(uint32_t hash) {
+    for (int i = 0; i < g_active_stylesheet_count; ++i)
+        if (g_active_stylesheet_hashes[i] == hash) return true;
+    return false;
+}
+
+int css_length_px(const char* value, bool* ok) {
+    if (ok) *ok = false;
+    if (!value) return 0;
+    while (isspace((unsigned char)*value)) ++value;
+    char* end = nullptr;
+    const float number = strtof(value, &end);
+    if (end == value) return 0;
+    while (isspace((unsigned char)*end)) ++end;
+    float pixels = number;
+    if (strncasecmp(end, "em", 2) == 0 ||
+        strncasecmp(end, "rem", 3) == 0)
+        pixels = number * 80.0f;
+    else if (strncasecmp(end, "pt", 2) == 0)
+        pixels = number * 96.0f / 72.0f;
+    else if (*end == '%')
+        pixels = number * (float)(g_epub_disp
+            ? max(1, g_epub_disp->width() - 240) : 1800) / 100.0f;
+    else if (*end && strncasecmp(end, "px", 2) != 0)
+        return 0;
+    if (pixels > 1500.0f) pixels = 1500.0f;
+    if (pixels < -1500.0f) pixels = -1500.0f;
+    if (ok) *ok = true;
+    return (int)(pixels >= 0 ? pixels + 0.5f : pixels - 0.5f);
+}
+
+int css_shorthand_left(char* value, bool* ok) {
+    char* tokens[4] = {};
+    int count = 0;
+    char* save = nullptr;
+    for (char* token = strtok_r(value, " \t\r\n", &save);
+         token && count < 4;
+         token = strtok_r(nullptr, " \t\r\n", &save))
+        tokens[count++] = token;
+    if (!count) { if (ok) *ok = false; return 0; }
+    const int left_index = count == 1 ? 0 : (count == 4 ? 3 : 1);
+    return css_length_px(tokens[left_index], ok);
+}
+
+void parse_css_declarations(const char* begin, const char* end,
+                            CssRule* rule) {
+    const char* p = begin;
+    while (p < end) {
+        while (p < end && (isspace((unsigned char)*p) || *p == ';')) ++p;
+        const char* colon = p;
+        while (colon < end && *colon != ':' && *colon != ';') ++colon;
+        if (colon >= end || *colon != ':') { p = colon + (colon < end); continue; }
+        const char* value = colon + 1;
+        const char* value_end = value;
+        while (value_end < end && *value_end != ';') ++value_end;
+        char property[40] = {};
+        size_t pn = min((size_t)(colon - p), sizeof(property) - 1);
+        memcpy(property, p, pn);
+        while (pn && isspace((unsigned char)property[pn - 1])) --pn;
+        property[pn] = 0;
+        for (size_t i = 0; i < pn; ++i)
+            property[i] = (char)tolower((unsigned char)property[i]);
+        char text[80] = {};
+        size_t vn = min((size_t)(value_end - value), sizeof(text) - 1);
+        memcpy(text, value, vn);
+        text[vn] = 0;
+        char* important = strcasestr(text, "!important");
+        if (important) *important = 0;
+        bool ok = false;
+        const bool shorthand = strcmp(property, "margin") == 0 ||
+                               strcmp(property, "padding") == 0;
+        const int px = shorthand ? css_shorthand_left(text, &ok)
+                                 : css_length_px(text, &ok);
+        if (ok && strcmp(property, "text-indent") == 0) {
+            rule->text_indent = (int16_t)px;
+            rule->properties |= CSS_TEXT_INDENT;
+        } else if (ok && strcmp(property, "margin-left") == 0) {
+            rule->margin_left = (int16_t)px;
+            rule->properties |= CSS_MARGIN_LEFT;
+        } else if (ok && strcmp(property, "padding-left") == 0) {
+            rule->padding_left = (int16_t)px;
+            rule->properties |= CSS_PADDING_LEFT;
+        } else if (ok && strcmp(property, "margin") == 0) {
+            rule->margin_left = (int16_t)px;
+            rule->properties |= CSS_MARGIN_LEFT;
+        } else if (ok && strcmp(property, "padding") == 0) {
+            rule->padding_left = (int16_t)px;
+            rule->properties |= CSS_PADDING_LEFT;
+        }
+        p = value_end + (value_end < end);
+    }
+}
+
+uint16_t css_specificity(const char* selector) {
+    uint16_t value = 0;
+    bool in_name = false;
+    for (const char* p = selector; *p; ++p) {
+        if (*p == '#') { value += 100; in_name = false; }
+        else if (*p == '.' || *p == '[' || *p == ':') {
+            value += 10; in_name = false;
+        } else if (isalpha((unsigned char)*p) && !in_name) {
+            value += 1; in_name = true;
+        } else if (isspace((unsigned char)*p) || *p == '>') in_name = false;
+    }
+    return value;
+}
+
+void add_css_rule(const char* selector_begin, const char* selector_end,
+                  const char* declarations, const char* declarations_end) {
+    // Drop leading @charset/@import statements that precede the first real
+    // selector in a stylesheet.
+    const char* after_statement = selector_begin;
+    for (const char* p = selector_begin; p < selector_end; ++p)
+        if (*p == ';') after_statement = p + 1;
+    selector_begin = after_statement;
+    while (selector_begin < selector_end &&
+           isspace((unsigned char)*selector_begin)) ++selector_begin;
+    while (selector_end > selector_begin &&
+           isspace((unsigned char)selector_end[-1])) --selector_end;
+    if (selector_begin == selector_end) return;
+    if (g_css_rule_count == g_css_rule_capacity) {
+        const int next = g_css_rule_capacity ? g_css_rule_capacity * 2 : 64;
+        CssRule* grown = g_css_rules
+            ? (CssRule*)ps_realloc(g_css_rules, next * sizeof(CssRule))
+            : (CssRule*)epub_alloc(next * sizeof(CssRule));
+        if (!grown) return;
+        g_css_rules = grown;
+        g_css_rule_capacity = next;
+    }
+    CssRule rule = {};
+    const size_t n = min((size_t)(selector_end - selector_begin),
+                         sizeof(rule.selector) - 1);
+    memcpy(rule.selector, selector_begin, n);
+    rule.selector[n] = 0;
+    rule.specificity = css_specificity(rule.selector);
+    rule.order = (uint16_t)min(g_css_rule_count, 65535);
+    rule.stylesheet_hash = g_parsing_stylesheet_hash;
+    parse_css_declarations(declarations, declarations_end, &rule);
+    if (rule.properties) g_css_rules[g_css_rule_count++] = rule;
+}
+
+void parse_css_text(char* css) {
+    if (!css) return;
+    // Remove comments in place before finding rule braces.
+    for (char* p = strstr(css, "/*"); p;) {
+        char* end = strstr(p + 2, "*/");
+        if (!end) { *p = 0; break; }
+        memset(p, ' ', (size_t)(end + 2 - p));
+        p = strstr(end + 2, "/*");
+    }
+    char* p = css;
+    while ((p = strchr(p, '{')) != nullptr) {
+        char* close = strchr(p + 1, '}');
+        if (!close) break;
+        char* selector = p;
+        while (selector > css && selector[-1] != '}') --selector;
+        for (char* part = selector; part < p;) {
+            char* comma = part;
+            while (comma < p && *comma != ',') ++comma;
+            add_css_rule(part, comma, p + 1, close);
+            part = comma < p ? comma + 1 : p;
+        }
+        p = close + 1;
+    }
+}
+
+bool class_has(const char* classes, const char* wanted, size_t length) {
+    for (const char* p = classes; p && *p;) {
+        while (isspace((unsigned char)*p)) ++p;
+        const char* end = p;
+        while (*end && !isspace((unsigned char)*end)) ++end;
+        if ((size_t)(end - p) == length &&
+            strncasecmp(p, wanted, length) == 0) return true;
+        p = end;
+    }
+    return false;
+}
+
+bool simple_selector_matches(const char* selector, const char* end,
+                              const char* tag, const char* classes,
+                              const char* id) {
+    // Attribute selectors need the complete element attribute set. Treating
+    // an unsupported selector such as *[style="text-align: center;"] as a
+    // universal selector incorrectly overrides every normal paragraph.
+    if (memchr(selector, '[', (size_t)(end - selector)) != nullptr)
+        return false;
+    const char* p = selector;
+    if (p < end && *p != '.' && *p != '#' && *p != '*' && *p != ':') {
+        const char* name_end = p;
+        while (name_end < end && *name_end != '.' && *name_end != '#' &&
+               *name_end != ':') ++name_end;
+        if (strlen(tag) != (size_t)(name_end - p) ||
+            strncasecmp(tag, p, name_end - p) != 0) return false;
+        p = name_end;
+    } else if (p < end && *p == '*') ++p;
+    while (p < end) {
+        if (*p == ':') break; // pseudo-class does not change the block style here
+        const char kind = *p++;
+        const char* value = p;
+        while (p < end && *p != '.' && *p != '#' && *p != ':') ++p;
+        const size_t n = p - value;
+        if (kind == '.' && !class_has(classes, value, n)) return false;
+        if (kind == '#' &&
+            (strlen(id) != n || strncasecmp(id, value, n) != 0)) return false;
+    }
+    return true;
+}
+
+bool css_selector_matches(const char* selector, const char* tag,
+                          const char* classes, const char* id) {
+    char copy[128];
+    strncpy(copy, selector, sizeof(copy) - 1);
+    copy[sizeof(copy) - 1] = 0;
+    for (char* p = copy; *p; ++p) if (*p == '>') *p = ' ';
+    char* tokens[12];
+    int count = 0;
+    char* save = nullptr;
+    for (char* token = strtok_r(copy, " \t\r\n", &save); token && count < 12;
+         token = strtok_r(nullptr, " \t\r\n", &save))
+        tokens[count++] = token;
+    if (!count || !simple_selector_matches(tokens[count - 1],
+                                            tokens[count - 1] + strlen(tokens[count - 1]),
+                                            tag, classes, id)) return false;
+    int ancestor = g_block_depth - 1;
+    for (int token = count - 2; token >= 0; --token) {
+        bool found = false;
+        while (ancestor >= 0) {
+            const BlockContext& block = g_block_stack[ancestor--];
+            if (simple_selector_matches(tokens[token],
+                                        tokens[token] + strlen(tokens[token]),
+                                        block.tag, block.classes, block.id)) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
 bool parse_container_path(const char* xml, char* output, size_t output_size) {
     char encoded[512];
     // Some generators use <ocf:rootfile> instead of an unprefixed rootfile.
@@ -388,6 +690,71 @@ const ManifestItem* find_manifest_item(const ManifestItem* items, int count,
         if (strcmp(items[i].id, id) == 0) return &items[i];
     }
     return nullptr;
+}
+
+void collect_stylesheets(EpubZipArchive& zip, const char* opf_path,
+                         const ManifestItem* items, int count) {
+    clear_css_rules();
+    g_block_capacity = 32;
+    g_block_stack = (BlockContext*)epub_alloc(
+        g_block_capacity * sizeof(BlockContext));
+    if (!g_block_stack) g_block_capacity = 0;
+    for (int i = 0; i < count; ++i) {
+        const bool css = strcasestr(items[i].media_type, "text/css") != nullptr ||
+                         strcasestr(items[i].href, ".css") != nullptr;
+        if (!css) continue;
+        char path[512] = {};
+        char* text = nullptr;
+        size_t size = 0;
+        if (resolve_resource_path(opf_path, items[i].href, path,
+                                  sizeof(path)) &&
+            zip.read_text(path, &text, &size, 1024U * 1024U)) {
+            g_parsing_stylesheet_hash = css_path_hash(path);
+            parse_css_text(text);
+            free(text);
+        }
+        loading_ui_poll();
+    }
+    Serial.printf("EPUB: CSS rules=%d\n", g_css_rule_count);
+}
+
+void select_xhtml_stylesheets(const char* input_path) {
+    g_active_stylesheet_count = 0;
+    FILE* file = fopen(input_path, "rb");
+    if (!file) return;
+    char* head = (char*)epub_alloc(64U * 1024U + 1);
+    if (!head) {
+        fclose(file);
+        return;
+    }
+    const size_t size = fread(head, 1, 64U * 1024U, file);
+    fclose(file);
+    head[size] = 0;
+
+    const char* p = head;
+    while (g_active_stylesheet_count < 16 &&
+           (p = strcasestr(p, "<link")) != nullptr) {
+        const char* tag_end = strchr(p, '>');
+        if (!tag_end) break;
+        char href[384] = {};
+        if (extract_attribute(p, tag_end, "href", href, sizeof(href))) {
+            char path[512] = {};
+            if (resolve_resource_path(g_current_xhtml_path, href, path,
+                                      sizeof(path))) {
+                const uint32_t hash = css_path_hash(path);
+                bool duplicate = false;
+                for (int i = 0; i < g_active_stylesheet_count; ++i)
+                    if (g_active_stylesheet_hashes[i] == hash) {
+                        duplicate = true;
+                        break;
+                    }
+                if (!duplicate)
+                    g_active_stylesheet_hashes[g_active_stylesheet_count++] = hash;
+            }
+        }
+        p = tag_end + 1;
+    }
+    free(head);
 }
 
 void clear_build_toc() {
@@ -662,32 +1029,173 @@ void writer_raw_bytes(TextWriter* writer, const char* bytes, size_t size) {
     }
 }
 
+void writer_layout(TextWriter* writer, int first_indent, int left_indent) {
+    first_indent = max(-1500, min(1500, first_indent));
+    left_indent = max(0, min(1500, left_indent));
+    const int16_t first = (int16_t)first_indent;
+    const int16_t left = (int16_t)left_indent;
+    const uint8_t record[7] = {
+        0x1c, 'I', 'N',
+        (uint8_t)(first & 0xff), (uint8_t)((uint16_t)first >> 8),
+        (uint8_t)(left & 0xff), (uint8_t)((uint16_t)left >> 8)};
+    writer->pending_space = false;
+    writer->pending_segment_break = false;
+    writer_raw_bytes(writer, (const char*)record, sizeof(record));
+}
+
+BlockContext compute_block_context(const char* tag, const char* classes,
+                                   const char* id, const char* inline_style) {
+    BlockContext block = {};
+    strncpy(block.tag, tag ? tag : "", sizeof(block.tag) - 1);
+    strncpy(block.classes, classes ? classes : "", sizeof(block.classes) - 1);
+    strncpy(block.id, id ? id : "", sizeof(block.id) - 1);
+    const BlockContext* parent = g_block_depth > 0
+        ? &g_block_stack[g_block_depth - 1] : nullptr;
+    block.first_indent = parent ? parent->first_indent : READER_INDENT;
+    block.left_indent = parent ? parent->left_indent : 0;
+
+    int values[3] = {};
+    int best_specificity[3] = {-1, -1, -1};
+    int best_order[3] = {-1, -1, -1};
+    const uint8_t properties[3] = {
+        CSS_TEXT_INDENT, CSS_MARGIN_LEFT, CSS_PADDING_LEFT};
+    for (int i = 0; i < g_css_rule_count; ++i) {
+        const CssRule& rule = g_css_rules[i];
+        if (!css_stylesheet_active(rule.stylesheet_hash)) continue;
+        if (!css_selector_matches(rule.selector, block.tag, block.classes,
+                                  block.id)) continue;
+        const int candidates[3] = {
+            rule.text_indent, rule.margin_left, rule.padding_left};
+        for (int p = 0; p < 3; ++p) {
+            if (!(rule.properties & properties[p])) continue;
+            if ((int)rule.specificity > best_specificity[p] ||
+                ((int)rule.specificity == best_specificity[p] &&
+                 (int)rule.order >= best_order[p])) {
+                values[p] = candidates[p];
+                best_specificity[p] = rule.specificity;
+                best_order[p] = rule.order;
+            }
+        }
+    }
+    bool inline_has_text_indent = false;
+    if (inline_style && inline_style[0]) {
+        CssRule inline_rule = {};
+        parse_css_declarations(inline_style,
+                               inline_style + strlen(inline_style),
+                               &inline_rule);
+        if (inline_rule.properties & CSS_TEXT_INDENT) {
+            inline_has_text_indent = true;
+            values[0] = inline_rule.text_indent;
+            best_specificity[0] = 1000;
+        }
+        if (inline_rule.properties & CSS_MARGIN_LEFT) {
+            values[1] = inline_rule.margin_left;
+            best_specificity[1] = 1000;
+        }
+        if (inline_rule.properties & CSS_PADDING_LEFT) {
+            values[2] = inline_rule.padding_left;
+            best_specificity[2] = 1000;
+        }
+    }
+    if (best_specificity[0] >= 0) block.first_indent = values[0];
+    else if ((tag[0] == 'h' && tag[1] >= '1' && tag[1] <= '6') ||
+             strcmp(tag, "pre") == 0)
+        block.first_indent = 0;
+    // Preserve the useful intent of common *[style="text-align: center"]
+    // stylesheet rules without allowing their unsupported attribute selector
+    // to match unrelated elements.
+    if (inline_style && strcasestr(inline_style, "text-align") &&
+        strcasestr(inline_style, "center") &&
+        !inline_has_text_indent)
+        block.first_indent = 0;
+    block.left_indent = max(0, block.left_indent +
+                                (best_specificity[1] >= 0 ? values[1] : 0) +
+                                (best_specificity[2] >= 0 ? values[2] : 0));
+    return block;
+}
+
 void writer_newline(TextWriter* writer) {
     writer->pending_space = false;
+    writer->pending_segment_break = false;
     if (!writer->have_text || writer->trailing_newlines >= 1) return;
     writer_raw_bytes(writer, "\n", 1);
     ++writer->trailing_newlines;
 }
 
-void writer_bytes(TextWriter* writer, const char* bytes, size_t size) {
+bool cjk_text_codepoint(uint32_t cp) {
+    return (cp >= 0x2e80 && cp <= 0x30ff) ||
+           (cp >= 0x3400 && cp <= 0x9fff) ||
+           (cp >= 0xf900 && cp <= 0xfaff) ||
+           (cp >= 0xff00 && cp <= 0xffef);
+}
+
+bool no_space_before_codepoint(uint32_t cp) {
+    if (cp == ',' || cp == '.' || cp == ';' || cp == ':' || cp == '!' ||
+        cp == '?' || cp == ')' || cp == ']' || cp == '}') return true;
+    return (cp >= 0x3001 && cp <= 0x3002) ||
+           (cp >= 0x3009 && cp <= 0x301f) ||
+           cp == 0xff01 || cp == 0xff09 || cp == 0xff0c || cp == 0xff0e ||
+           cp == 0xff1a || cp == 0xff1b || cp == 0xff1f;
+}
+
+void writer_text_bytes(TextWriter* writer, const char* bytes, size_t size,
+                       uint32_t codepoint) {
     if (!size) return;
     if (writer->pending_space && writer->have_text &&
         writer->trailing_newlines == 0) {
-        writer_raw_bytes(writer, " ", 1);
+        const bool formatting_gap = writer->pending_segment_break &&
+            ((cjk_text_codepoint(writer->last_codepoint) &&
+              cjk_text_codepoint(codepoint)) ||
+             no_space_before_codepoint(codepoint));
+        if (!formatting_gap) writer_raw_bytes(writer, " ", 1);
     }
     writer->pending_space = false;
+    writer->pending_segment_break = false;
     writer_raw_bytes(writer, bytes, size);
     writer->have_text = true;
     writer->trailing_newlines = 0;
+    writer->last_codepoint = codepoint;
 }
 
+void writer_codepoint(TextWriter* writer, uint32_t cp);
+
 void writer_character(TextWriter* writer, char c) {
-    if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+    const uint8_t byte = (uint8_t)c;
+    if (byte < 0x80 && (c == ' ' || c == '\t' || c == '\r' || c == '\n')) {
         writer->pending_space = writer->have_text &&
-                                writer->trailing_newlines == 0;
+                                 writer->trailing_newlines == 0;
+        if (c == '\r' || c == '\n') writer->pending_segment_break = true;
         return;
     }
-    writer_bytes(writer, &c, 1);
+    if (byte < 0x80) {
+        writer->utf8_remaining = 0;
+        writer_codepoint(writer, byte);
+        return;
+    }
+    if (writer->utf8_remaining == 0) {
+        if ((byte & 0xe0) == 0xc0) {
+            writer->utf8_codepoint = byte & 0x1f;
+            writer->utf8_remaining = 1;
+        } else if ((byte & 0xf0) == 0xe0) {
+            writer->utf8_codepoint = byte & 0x0f;
+            writer->utf8_remaining = 2;
+        } else if ((byte & 0xf8) == 0xf0) {
+            writer->utf8_codepoint = byte & 0x07;
+            writer->utf8_remaining = 3;
+        } else {
+            writer_codepoint(writer, 0xfffd);
+        }
+        return;
+    }
+    if ((byte & 0xc0) != 0x80) {
+        writer->utf8_remaining = 0;
+        writer_codepoint(writer, 0xfffd);
+        writer_character(writer, c);
+        return;
+    }
+    writer->utf8_codepoint = (writer->utf8_codepoint << 6) | (byte & 0x3f);
+    if (--writer->utf8_remaining == 0)
+        writer_codepoint(writer, writer->utf8_codepoint);
 }
 
 void writer_codepoint(TextWriter* writer, uint32_t cp) {
@@ -708,12 +1216,13 @@ void writer_codepoint(TextWriter* writer, uint32_t cp) {
         utf8[size++] = (char)(0x80 | ((cp >> 6) & 0x3f));
         utf8[size++] = (char)(0x80 | (cp & 0x3f));
     }
-    writer_bytes(writer, utf8, size);
+    writer_text_bytes(writer, utf8, size, cp);
 }
 
 void writer_note(TextWriter* writer, const NoteDef* note) {
     if (!note || note->length == 0) return;
     writer->pending_space = false;
+    writer->pending_segment_break = false;
     const uint8_t header[3] = {0x1d, (uint8_t)(note->length & 0xff),
                               (uint8_t)(note->length >> 8)};
     writer_raw_bytes(writer, (const char*)header, sizeof(header));
@@ -736,7 +1245,10 @@ void emit_entity(TextWriter* writer, const char* entity) {
     else if (strcmp(entity, "gt") == 0) writer_character(writer, '>');
     else if (strcmp(entity, "quot") == 0) writer_character(writer, '"');
     else if (strcmp(entity, "apos") == 0) writer_character(writer, '\'');
-    else if (strcmp(entity, "nbsp") == 0) writer->pending_space = true;
+    else if (strcmp(entity, "nbsp") == 0) {
+        writer->pending_space = true;
+        writer->pending_segment_break = false;
+    }
     else if (entity[0] == '#') {
         char* end = nullptr;
         const int base = (entity[1] == 'x' || entity[1] == 'X') ? 16 : 10;
@@ -749,8 +1261,13 @@ void emit_entity(TextWriter* writer, const char* entity) {
 
 bool is_block_tag(const char* name) {
     return strcmp(name, "p") == 0 || strcmp(name, "div") == 0 ||
+           strcmp(name, "body") == 0 || strcmp(name, "main") == 0 ||
            strcmp(name, "section") == 0 || strcmp(name, "article") == 0 ||
            strcmp(name, "li") == 0 || strcmp(name, "blockquote") == 0 ||
+           strcmp(name, "ul") == 0 || strcmp(name, "ol") == 0 ||
+           strcmp(name, "dl") == 0 || strcmp(name, "dt") == 0 ||
+           strcmp(name, "dd") == 0 || strcmp(name, "figure") == 0 ||
+           strcmp(name, "figcaption") == 0 ||
            strcmp(name, "pre") == 0 || strcmp(name, "tr") == 0 ||
            strcmp(name, "hr") == 0 || strcmp(name, "br") == 0 ||
            (name[0] == 'h' && name[1] >= '1' && name[1] <= '6' &&
@@ -860,7 +1377,37 @@ void handle_tag(TextWriter* writer, char* tag, int* skip_depth) {
     }
     const bool heading = name[0] == 'h' && name[1] >= '1' &&
                          name[1] <= '6' && name[2] == 0;
-    if (*skip_depth == 0 && is_block_tag(name)) writer_newline(writer);
+    if (*skip_depth == 0 && is_block_tag(name)) {
+        writer_newline(writer);
+        if (!closing && (strcmp(name, "br") == 0 ||
+                         strcmp(name, "hr") == 0)) {
+            const int left = g_block_depth > 0
+                ? g_block_stack[g_block_depth - 1].left_indent : 0;
+            writer_layout(writer, 0, left);
+        } else if (!closing && !self_closing) {
+            char classes[160] = {};
+            char element_id[96] = {};
+            char inline_style[256] = {};
+            extract_attribute(tag, tag_end, "class", classes,
+                              sizeof(classes));
+            extract_attribute(tag, tag_end, "id", element_id,
+                              sizeof(element_id));
+            extract_attribute(tag, tag_end, "style", inline_style,
+                              sizeof(inline_style));
+            const BlockContext block = compute_block_context(
+                name, classes, element_id, inline_style);
+            if (g_block_stack && g_block_depth < g_block_capacity) {
+                g_block_stack[g_block_depth++] = block;
+                writer_layout(writer, block.first_indent,
+                              block.left_indent);
+            }
+        } else if (closing && g_block_depth > 0) {
+            int match = g_block_depth - 1;
+            while (match >= 0 && strcmp(g_block_stack[match].tag, name) != 0)
+                --match;
+            if (match >= 0) g_block_depth = match;
+        }
+    }
     if (*skip_depth == 0 && heading) {
         const uint32_t position = g_style_output_base + writer_position(writer);
         if (!closing && !self_closing) {
@@ -1064,6 +1611,69 @@ bool value_has_token_ci(const char* value, const char* token) {
         p = end;
     }
     return false;
+}
+
+bool looks_like_navigation_document(const char* input_path) {
+    struct stat st = {};
+    if (!input_path || stat(input_path, &st) != 0 || st.st_size <= 0 ||
+        st.st_size > (long)EPUB_XHTML_LIMIT) return false;
+
+    FILE* file = fopen(input_path, "rb");
+    if (!file) return false;
+    const size_t size = (size_t)st.st_size;
+    char* html = (char*)epub_alloc(size + 1);
+    if (!html) {
+        fclose(file);
+        return false;
+    }
+    const size_t read = fread(html, 1, size, file);
+    fclose(file);
+    html[read] = 0;
+
+    bool semantic_toc = false;
+    const char* nav = html;
+    while ((nav = strcasestr(nav, "<nav")) != nullptr) {
+        const char* tag_end = strchr(nav, '>');
+        if (!tag_end) break;
+        char type[128] = {}, role[128] = {};
+        if ((extract_attribute(nav, tag_end, "epub:type", type,
+                               sizeof(type)) && value_has_token_ci(type, "toc")) ||
+            (extract_attribute(nav, tag_end, "role", role, sizeof(role)) &&
+             value_has_token_ci(role, "doc-toc"))) {
+            semantic_toc = true;
+            break;
+        }
+        nav = tag_end + 1;
+    }
+
+    int links = 0;
+    const char* p = html;
+    while ((p = strcasestr(p, "<a")) != nullptr) {
+        const char after = p[2];
+        if (!(isspace((unsigned char)after) || after == '>')) {
+            p += 2;
+            continue;
+        }
+        const char* tag_end = strchr(p, '>');
+        if (!tag_end) break;
+        char href[384] = {};
+        if (extract_attribute(p, tag_end, "href", href, sizeof(href)) &&
+            href[0] && href[0] != '#') ++links;
+        p = tag_end + 1;
+    }
+
+    const char* body = strcasestr(html, "<body");
+    const char* lead = body ? strchr(body, '>') : html;
+    if (lead) ++lead;
+    else lead = html;
+    const char* lead_end = lead + min((size_t)4096, strlen(lead));
+    const bool labelled_toc = range_contains_ci(lead, lead_end,
+                                                 "table of contents") ||
+        range_contains_ci(lead, lead_end, "contents") ||
+        range_contains_ci(lead, lead_end, u8"目录");
+    const bool result = semantic_toc || (labelled_toc && links >= 6);
+    free(html);
+    return result;
 }
 
 bool note_semantic_token(const char* value) {
@@ -1460,6 +2070,7 @@ bool append_xhtml_text(const char* input_path, FILE* output) {
     g_last_note_matches = 0;
     g_last_note_scan_ms = 0;
     g_last_xhtml_stream_ms = 0;
+    select_xhtml_stylesheets(input_path);
     const uint32_t note_start = millis();
     collect_notes(input_path);
     g_last_note_scan_ms = millis() - note_start;
@@ -1474,7 +2085,8 @@ bool append_xhtml_text(const char* input_path, FILE* output) {
         g_note_count = 0;
         return false;
     }
-    TextWriter writer = {output, false, false, 0, nullptr, 0, 0, false};
+    TextWriter writer = {};
+    writer.file = output;
     writer.buffer_capacity = 4096;
     writer.buffer = (uint8_t*)epub_alloc(writer.buffer_capacity);
     if (!writer.buffer) writer.buffer_capacity = 0;
@@ -1489,6 +2101,7 @@ bool append_xhtml_text(const char* input_path, FILE* output) {
 
     size_t count;
     while ((count = fread(buffer, 1, sizeof(buffer), input)) != 0) {
+        loading_ui_poll();
         for (size_t i = 0; i < count; ++i) {
             const char c = (char)buffer[i];
             if (in_tag) {
@@ -1559,6 +2172,7 @@ bool copy_file_to_stream(const char* path, FILE* output) {
     bool ok = true;
     size_t count;
     while ((count = fread(buffer, 1, sizeof(buffer), input)) != 0) {
+        loading_ui_poll();
         if (fwrite(buffer, 1, count, output) != count) { ok = false; break; }
     }
     if (ferror(input)) ok = false;
@@ -1850,9 +2464,11 @@ bool draw_epub_image_page(int page) {
 
 void show_cover() {
     if (!g_epub_disp) return;
-    g_epub_disp->clearWhite(false);
+    g_epub_disp->setMode(BB_MODE_4BPP);
+    g_epub_disp->fillScreen(0x0F);
     if (!draw_cover()) return;
-    g_epub_disp->fullUpdate(CLEAR_NONE, false);
+    loading_ui_take_shown();
+    g_epub_disp->fullUpdate(CLEAR_SLOW, false);
     g_epub_disp->backupPlane();
 }
 
@@ -1912,6 +2528,7 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
                            const struct stat& source) {
     const uint32_t build_start = millis();
     clear_build_styles();
+    clear_css_rules();
     char container_path[512], opf_path[512], chapter_temp[512], chapter_text[512], text_temp[512];
     snprintf(chapter_temp, sizeof(chapter_temp), "%s/chapter.tmp", cache_dir);
     snprintf(chapter_text, sizeof(chapter_text), "%s/chapter.txt.tmp", cache_dir);
@@ -1965,6 +2582,7 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
     Serial.printf("EPUB: timing opf-manifest=%lums bytes=%u items=%d\n",
                   (unsigned long)(millis() - phase_start),
                   (unsigned)opf_size, manifest_count);
+    collect_stylesheets(zip, container_path, manifest, manifest_count);
 
     phase_start = millis();
     char cover_resource[512] = {};
@@ -2011,6 +2629,7 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
     const char* p = opf;
     bool fatal_file_limit = false;
     while ((p = strstr(p, "<itemref")) != nullptr) {
+        loading_ui_poll();
         const char* end = strchr(p, '>');
         if (!end) break;
         char idref[96];
@@ -2023,6 +2642,12 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
                  strstr(item->href, ".xhtml") != nullptr);
             if (xhtml && resolve_resource_path(container_path, item->href,
                                                opf_path, sizeof(opf_path))) {
+                if (value_has_token_ci(item->properties, "nav")) {
+                    Serial.printf("EPUB: navigation chapter skipped %s\n",
+                                  opf_path);
+                    p = end + 1;
+                    continue;
+                }
                 if (cross_note_page(opf_path)) {
                     Serial.printf("EPUB: note chapter folded %s\n", opf_path);
                     p = end + 1;
@@ -2045,6 +2670,14 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
                 }
                 const uint32_t extract_ms = millis() - step_start;
 
+                if (extracted && looks_like_navigation_document(chapter_temp)) {
+                    Serial.printf("EPUB: visible TOC chapter skipped %s\n",
+                                  opf_path);
+                    remove(chapter_temp);
+                    p = end + 1;
+                    continue;
+                }
+
                 bool flattened = false;
                 const int style_count_before = g_build_style_count;
                 const long output_position = ftell(output);
@@ -2053,6 +2686,7 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
                 struct stat flat_stat = {};
                 step_start = millis();
                 if (extracted) {
+                    g_block_depth = 0;
                     FILE* flat = fopen(chapter_text, "wb");
                     if (flat) {
                         if (chapter_io_buffer)
@@ -2230,6 +2864,7 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
     free(manifest);
     free(opf);
     zip.close();
+    clear_css_rules();
     clear_cross_notes();
 
     if (fatal_file_limit || chapters == 0) {
@@ -2299,6 +2934,8 @@ void reader_epub_set_storage_id(const char* book_id) {
 
 bool reader_epub_open(const char* epub_path) {
     const uint32_t open_start = millis();
+    const bool force_cache_rebuild = g_force_cache_rebuild;
+    g_force_cache_rebuild = false;
     reader_epub_close();
     struct stat source = {};
     if (!epub_path || stat(epub_path, &source) != 0) return false;
@@ -2323,7 +2960,8 @@ bool reader_epub_open(const char* epub_path) {
 
     struct stat cached_text = {};
     const uint32_t cache_check_start = millis();
-    const bool valid = cache_is_valid(meta_path, source) &&
+    const bool valid = !force_cache_rebuild &&
+                       cache_is_valid(meta_path, source) &&
                        stat(g_cache_text_path, &cached_text) == 0 &&
                        cached_text.st_size > 0 &&
                        stat(g_chapter_path, &cached_text) == 0 &&
@@ -2335,6 +2973,9 @@ bool reader_epub_open(const char* epub_path) {
     if (!valid) {
         // The TXT paginator has its own persistent index. Invalidate it whenever
         // the flattened EPUB text is rebuilt so stale byte offsets cannot leak.
+        struct stat old_index = {};
+        if (stat(index_path, &old_index) == 0 && S_ISREG(old_index.st_mode))
+            loading_ui_promote(LOADING_UI_INDEX_UPGRADE, epub_path);
         remove(index_path);
         if (stat(epub_path, &source) != 0 ||
             !build_epub_text_cache(epub_path, cache_dir, g_cache_text_path,
@@ -2403,6 +3044,8 @@ bool reader_epub_open(const char* epub_path) {
     // A new book opens on its cover. Persistent restoration happens in the
     // document layer after the disposable caches have been loaded.
     g_on_cover = g_cover_path[0] && reader_txt_current_page() == 0;
+    strncpy(g_epub_source_path, epub_path, sizeof(g_epub_source_path) - 1);
+    g_epub_source_path[sizeof(g_epub_source_path) - 1] = 0;
     Serial.printf("EPUB: mapped %d chapters, toc=%d, images=%d, cover=%s\n",
                   g_chapter_count, g_toc_count, g_image_count,
                   g_cover_path[0] ? "yes" : "no");
@@ -2440,6 +3083,27 @@ void reader_epub_close() {
     g_image_path[0] = 0;
     g_style_path[0] = 0;
     g_cover_path[0] = 0;
+    g_epub_source_path[0] = 0;
+}
+
+bool reader_epub_rebuild_index() {
+    if (!g_epub_source_path[0]) return false;
+    const uint32_t offset = reader_epub_current_offset();
+    const uint32_t flags = reader_epub_position_flags();
+    char source_path[sizeof(g_epub_source_path)] = {};
+    strncpy(source_path, g_epub_source_path, sizeof(source_path) - 1);
+
+    g_force_cache_rebuild = true;
+    reader_epub_close();
+    if (!reader_epub_open(source_path)) {
+        g_force_cache_rebuild = false;
+        return false;
+    }
+    const bool restored = reader_epub_restore_location(offset, flags);
+    Serial.printf("EPUB: rebuilt index offset=%u flags=%u page=%d restored=%d\n",
+                  (unsigned)offset, (unsigned)flags,
+                  reader_epub_current_page(), restored ? 1 : 0);
+    return restored;
 }
 
 void reader_epub_next_page() {

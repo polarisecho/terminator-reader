@@ -1,4 +1,5 @@
 #include "epub_zip.h"
+#include "loading_ui.h"
 
 #include <Arduino.h>
 #include <esp_heap_caps.h>
@@ -102,6 +103,7 @@ bool EpubZipArchive::find(const char* name, EpubZipEntry* out_entry) {
     uint8_t hdr[46];
     char filename[512];
     for (uint16_t i = 0; i < entry_count_; ++i) {
+        if ((i & 31U) == 0) loading_ui_poll();
         if (fread(hdr, 1, sizeof(hdr), file_) != sizeof(hdr) ||
             read_u32(hdr) != ZIP_CENTRAL_SIG) return false;
 
@@ -166,6 +168,7 @@ bool EpubZipArchive::copy_entry(const EpubZipEntry& entry, FILE* output,
         size_t memory_pos = 0;
         bool ok = true;
         while (remaining) {
+            loading_ui_poll();
             const size_t amount = remaining < ZIP_IO_CHUNK
                 ? remaining : ZIP_IO_CHUNK;
             uint8_t* dst = output ? io : memory + memory_pos;
@@ -207,6 +210,7 @@ bool EpubZipArchive::copy_entry(const EpubZipEntry& entry, FILE* output,
     size_t produced_total = 0;
     tinfl_status last_status = TINFL_STATUS_NEEDS_MORE_INPUT;
     while (ok) {
+        loading_ui_poll();
         if (input_pos == input_size && compressed_left) {
             const size_t amount = compressed_left < ZIP_IO_CHUNK
                 ? compressed_left : ZIP_IO_CHUNK;

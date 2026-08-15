@@ -760,9 +760,7 @@ TxtSetAction reader_txt_set_enter() {
             else Serial.println("txt_set: 当前文档没有 EPUB 目录");
             return TXT_SET_NONE;
         case TXT_SET_REBUILD:
-            // TODO: 重建索引
-            Serial.println("txt_set: 重建索引（未实现）");
-            return TXT_SET_NONE;
+            return TXT_SET_REBUILD;
         default:
             return TXT_SET_NONE;
     }

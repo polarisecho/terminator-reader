@@ -1,4 +1,5 @@
 #include "reader_storage.h"
+#include "loading_ui.h"
 
 #include <Arduino.h>
 #include <stdio.h>
@@ -168,6 +169,7 @@ bool reader_storage_book_id(const char* source_path, uint64_t* out_id,
         if (remaining > HASH_WINDOW) remaining = HASH_WINDOW;
         hash = hash64_update(hash, &start, sizeof(start));
         while (remaining > 0) {
+            loading_ui_poll();
             const size_t want = remaining > 16U * 1024U
                 ? 16U * 1024U : static_cast<size_t>(remaining);
             const size_t got = fread(buffer, 1, want, file);

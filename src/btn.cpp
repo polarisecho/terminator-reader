@@ -2,6 +2,7 @@
 #include <Wire.h>
 #include "FastEPD.h"
 #include "btn.h"
+#include "loading_ui.h"
 
 static const int SDA_PIN = 40;
 static const int SCL_PIN = 39;
@@ -114,6 +115,7 @@ void t2_btn_capture_update(void* user)
 {
     (void)user;
     t2_btn_capture_poll();
+    loading_ui_poll();
 }
 
 bool t2_sd_card_present()

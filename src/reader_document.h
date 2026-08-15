@@ -66,8 +66,10 @@ void reader_document_render();
 void reader_document_show_current();
 void reader_document_pre_render();
 void reader_document_save_progress();
-// Active reading time stops after ten minutes without a page/navigation
-// action. poll() performs the timeout save and is safe to call every loop.
+// Rebuild disposable layout/index data and restore by the current page's
+// source-text offset, never by its old page number.
+bool reader_document_rebuild_index();
+// poll() remains a cheap compatibility hook; RTC is read only on demand.
 void reader_document_set_reading_active(bool active);
 void reader_document_poll();
 

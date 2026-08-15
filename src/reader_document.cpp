@@ -3,6 +3,7 @@
 #include "app_reader_epub.h"
 #include "app_reader_txt.h"
 #include "reader_storage.h"
+#include "sysmode.h"
 #include "FastEPD.h"
 
 #include <Arduino.h>
@@ -14,7 +15,6 @@ namespace {
 constexpr uint32_t POSITION_FLAG_COVER = 1U;
 constexpr uint32_t BOOKMARK_EMPTY = 0xffffffffU;
 constexpr uint32_t SAVE_AFTER_PAGE_CHANGES = 5;
-constexpr uint32_t READING_IDLE_TIMEOUT_MS = 10U * 60U * 1000U;
 
 struct ReaderBackend {
     void (*init)(FASTEPD&, int, int, int, int);
@@ -43,6 +43,7 @@ struct ReaderBackend {
     bool (*restore_location)(uint32_t, uint32_t);
     bool (*jump_location)(uint32_t, uint32_t);
     int (*page_for_location)(uint32_t, uint32_t);
+    bool (*rebuild_index)();
 };
 
 int no_chapters() { return 0; }
@@ -90,6 +91,7 @@ const ReaderBackend kTxtBackend = {
     txt_restore_location,
     txt_jump_location,
     txt_page_for_location,
+    reader_txt_rebuild_index,
 };
 
 const ReaderBackend kEpubBackend = {
@@ -119,6 +121,7 @@ const ReaderBackend kEpubBackend = {
     reader_epub_restore_location,
     reader_epub_jump_location,
     reader_epub_page_for_location,
+    reader_epub_rebuild_index,
 };
 
 const ReaderBackend* g_backend = nullptr;
@@ -129,9 +132,10 @@ ReaderPersistentState g_state = {};
 uint64_t g_total_reading_seconds = 0;
 
 bool g_reading_active = false;
-uint32_t g_timer_last_tick_ms = 0;
-uint32_t g_last_activity_ms = 0;
-uint64_t g_pending_reading_ms = 0;
+uint64_t g_open_reading_seconds = 0;
+uint64_t g_session_started_rtc = 0;
+uint64_t g_session_excluded_seconds = 0;
+uint64_t g_inactive_started_rtc = 0;
 uint32_t g_page_changes_since_save = 0;
 
 const ReaderBackend* backend_for(ReaderDocumentType type) {
@@ -151,36 +155,50 @@ void reset_state(uint64_t book_id) {
     }
 }
 
-// Accounts only the first ten minutes after the last navigation action.
-// Returns true exactly when the active interval reaches its timeout.
-bool account_reading_time(uint32_t now) {
-    if (!g_reading_active) return false;
-    const uint32_t elapsed = now - g_timer_last_tick_ms;
-    const uint32_t idle_at_tick = g_timer_last_tick_ms - g_last_activity_ms;
-    uint32_t valid = elapsed;
-    if (idle_at_tick >= READING_IDLE_TIMEOUT_MS) {
-        valid = 0;
-    } else if (valid > READING_IDLE_TIMEOUT_MS - idle_at_tick) {
-        valid = READING_IDLE_TIMEOUT_MS - idle_at_tick;
+uint64_t reading_clock_seconds() {
+    return sysmode_rtc_timestamp();
+}
+
+uint64_t session_reading_seconds(uint64_t now) {
+    if (g_session_started_rtc == 0 || now < g_session_started_rtc)
+        return g_open_reading_seconds;
+
+    uint64_t excluded = g_session_excluded_seconds;
+    if (!g_reading_active && g_inactive_started_rtc != 0 &&
+        now > g_inactive_started_rtc) {
+        excluded += now - g_inactive_started_rtc;
     }
-    g_pending_reading_ms += valid;
-    g_timer_last_tick_ms = now;
-    if ((uint32_t)(now - g_last_activity_ms) >= READING_IDLE_TIMEOUT_MS) {
-        g_reading_active = false;
-        return true;
+
+    const uint64_t elapsed = now - g_session_started_rtc;
+    if (excluded > elapsed) excluded = elapsed;
+    return g_open_reading_seconds + elapsed - excluded;
+}
+
+void resume_reading_at(uint64_t now) {
+    if (g_session_started_rtc == 0) {
+        g_session_started_rtc = now;
+        g_reading_active = true;
+        return;
     }
-    return false;
+    if (!g_reading_active && g_inactive_started_rtc != 0 &&
+        now > g_inactive_started_rtc) {
+        g_session_excluded_seconds += now - g_inactive_started_rtc;
+    }
+    g_inactive_started_rtc = 0;
+    g_reading_active = true;
 }
 
 bool save_state_internal(const char* reason) {
     if (!g_backend || !g_book_id[0]) return false;
-    account_reading_time(millis());
+    const uint64_t reading_seconds =
+        session_reading_seconds(reading_clock_seconds());
 
     ReaderPersistentState next = g_state;
     next.position_offset = g_backend->current_offset();
     next.position_flags = g_backend->position_flags();
-    const uint64_t added_seconds = g_pending_reading_ms / 1000U;
-    next.reading_seconds += added_seconds;
+    // Always overwrite from the open-session RTC baseline. Repeated five-page
+    // saves never add rounded slices to the value saved by the previous slice.
+    next.reading_seconds = reading_seconds;
     if (!reader_storage_state_save(g_book_id, next)) {
         Serial.printf("reader-state: save failed reason=%s id=%s\n",
                       reason, g_book_id);
@@ -188,9 +206,10 @@ bool save_state_internal(const char* reason) {
     }
 
     g_state = next;
-    g_pending_reading_ms %= 1000U;
-    g_total_reading_seconds += added_seconds;
-    if (!reader_storage_total_time_save(g_total_reading_seconds)) {
+    const uint64_t session_added = reading_seconds >= g_open_reading_seconds
+        ? reading_seconds - g_open_reading_seconds : 0;
+    if (!reader_storage_total_time_save(g_total_reading_seconds +
+                                        session_added)) {
         Serial.println("reader-state: global time save failed");
     }
     g_page_changes_since_save = 0;
@@ -199,12 +218,7 @@ bool save_state_internal(const char* reason) {
 
 void note_navigation(int changed_pages) {
     if (!g_backend || changed_pages <= 0) return;
-    const uint32_t now = millis();
-    const bool timed_out = account_reading_time(now);
-    if (timed_out) save_state_internal("idle-10m");
-    g_reading_active = true;
-    g_timer_last_tick_ms = now;
-    g_last_activity_ms = now;
+    if (!g_reading_active) resume_reading_at(reading_clock_seconds());
     g_page_changes_since_save += (uint32_t)changed_pages;
     if (g_page_changes_since_save >= SAVE_AFTER_PAGE_CHANGES)
         save_state_internal("5-page-turns");
@@ -276,26 +290,34 @@ bool reader_document_open(FASTEPD& disp, const char* path,
                       (unsigned long long)saved.reading_seconds);
     }
     g_total_reading_seconds = reader_storage_total_time_load();
-    g_pending_reading_ms = 0;
+    g_open_reading_seconds = g_state.reading_seconds;
+    g_session_started_rtc = 0;
+    g_session_excluded_seconds = 0;
+    g_inactive_started_rtc = 0;
     g_page_changes_since_save = 0;
-    const uint32_t now = millis();
     // Parsing and the first display update are not reading time. The app shell
     // starts the active interval once the first page is physically visible.
     g_reading_active = false;
-    g_timer_last_tick_ms = now;
-    g_last_activity_ms = now;
     return true;
 }
 
 void reader_document_close() {
-    if (g_backend) save_state_internal("close");
+    if (g_backend) {
+        save_state_internal("close");
+        if (g_book_id[0] &&
+            !reader_storage_mark_opened(g_book_id, reading_clock_seconds()))
+            Serial.printf("bookshelf: cannot mark closed id=%s\n", g_book_id);
+    }
     g_reading_active = false;
     if (g_backend) g_backend->close();
     g_backend = nullptr;
     g_type = READER_DOCUMENT_NONE;
     g_document_name[0] = 0;
     g_book_id[0] = 0;
-    g_pending_reading_ms = 0;
+    g_open_reading_seconds = 0;
+    g_session_started_rtc = 0;
+    g_session_excluded_seconds = 0;
+    g_inactive_started_rtc = 0;
     g_page_changes_since_save = 0;
 }
 
@@ -367,22 +389,34 @@ void reader_document_save_progress() {
     save_state_internal("explicit");
 }
 
+bool reader_document_rebuild_index() {
+    if (!g_backend || !g_backend->rebuild_index) return false;
+    save_state_internal("before-rebuild");
+    if (!g_backend->rebuild_index()) {
+        Serial.println("reader-state: index rebuild failed");
+        return false;
+    }
+    g_page_changes_since_save = 0;
+    return save_state_internal("after-rebuild");
+}
+
 void reader_document_set_reading_active(bool active) {
-    const uint32_t now = millis();
+    const uint64_t now = reading_clock_seconds();
     if (!active) {
-        account_reading_time(now);
+        if (g_reading_active) {
+            g_inactive_started_rtc = now;
+        }
         g_reading_active = false;
         return;
     }
     if (!g_backend) return;
-    g_reading_active = true;
-    g_timer_last_tick_ms = now;
-    g_last_activity_ms = now;
+    resume_reading_at(now);
 }
 
 void reader_document_poll() {
-    if (g_backend && account_reading_time(millis()))
-        save_state_internal("idle-10m");
+    // RTC differences are evaluated only when the value is displayed, saved,
+    // paused, resumed, or navigation occurs. No 10 ms polling or periodic SD
+    // write is needed while the CPU is awake.
 }
 
 int reader_document_current_page() {
@@ -392,12 +426,14 @@ int reader_document_total_pages() {
     return g_backend ? g_backend->total_pages() : 0;
 }
 uint32_t reader_document_reading_time_sec() {
-    account_reading_time(millis());
-    return (uint32_t)(g_state.reading_seconds + g_pending_reading_ms / 1000U);
+    return (uint32_t)session_reading_seconds(reading_clock_seconds());
 }
 uint64_t reader_document_total_reading_time_sec() {
-    account_reading_time(millis());
-    return g_total_reading_seconds + g_pending_reading_ms / 1000U;
+    const uint64_t book_seconds =
+        session_reading_seconds(reading_clock_seconds());
+    const uint64_t session_added = book_seconds >= g_open_reading_seconds
+        ? book_seconds - g_open_reading_seconds : 0;
+    return g_total_reading_seconds + session_added;
 }
 
 int reader_document_bookmark_page(int slot) {

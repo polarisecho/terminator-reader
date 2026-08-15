@@ -9,6 +9,7 @@ void reader_epub_init(FASTEPD& disp, int x, int y, int max_w, int line_h);
 void reader_epub_set_storage_id(const char* book_id);
 bool reader_epub_open(const char* epub_path);
 void reader_epub_close();
+bool reader_epub_rebuild_index();
 
 void reader_epub_next_page();
 void reader_epub_prev_page();

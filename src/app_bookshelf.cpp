@@ -5,6 +5,7 @@
 #include "epub_metadata.h"
 #include "FastEPD.h"
 #include "img.h"
+#include "loading_ui.h"
 #include "reader_storage.h"
 #include "sysmode.h"
 #include "thumbnail_cache.h"
@@ -187,6 +188,7 @@ bool scan_tab() {
         book.modified = static_cast<int64_t>(st.st_mtime);
         book.epub = epub;
         ++g_count;
+        loading_ui_poll();
         delay(0);
     }
     closedir(dir);
@@ -254,6 +256,36 @@ bool prepare_cover(const BookEntry& book, char* out, size_t out_size) {
     const bool ok = epub_cover_extract(book.path, stem, out, out_size);
     if (!ok) thumbnail_failure_store(book.id, "extract");
     return ok;
+}
+
+void cover_ready_path(const BookEntry& book, char* out, size_t out_size) {
+    snprintf(out, out_size, "/sdcard/temp/reader/%s/shelf-cover.ready",
+             book.id);
+}
+
+bool cover_ready(const BookEntry& book) {
+    if (!book.epub || !book.id[0] || thumbnail_failure_cached(book.id))
+        return true;
+    char path[544];
+    cover_ready_path(book, path, sizeof(path));
+    struct stat st = {};
+    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+}
+
+void mark_cover_ready(const BookEntry& book) {
+    char path[544];
+    cover_ready_path(book, path, sizeof(path));
+    FILE* file = fopen(path, "wb");
+    if (file) fclose(file);
+}
+
+bool visible_page_needs_cover_index() {
+    const int start = g_page * kPerPage;
+    const int end = min(g_count, start + kPerPage);
+    for (int i = start; i < end; ++i) {
+        if (!cover_ready(g_books[i])) return true;
+    }
+    return false;
 }
 
 void draw_cover_name(const BookEntry& book, int x, int y) {
@@ -324,6 +356,7 @@ void draw_cover(const BookEntry& book, int x, int y) {
         img_set_force_linear_gray(false);
         img_set_rotation(old_rotation);
         if (!rendered) thumbnail_failure_store(book.id, "render");
+        else mark_cover_ready(book);
     }
     if (!rendered) draw_cover_name(book, x, y);
     for (int inset = 0; inset < kCoverFrame; ++inset)
@@ -532,7 +565,7 @@ void refresh_tab_cursor(int old_cursor) {
 
 void draw_page_4bpp() {
     g_disp->setMode(BB_MODE_4BPP);
-    g_disp->clearWhite(false);
+    if (!loading_ui_was_shown()) g_disp->clearWhite(false);
     g_disp->setMode(BB_MODE_4BPP);
     g_disp->fillScreen(0x0f);
     draw_tabs();
@@ -559,6 +592,7 @@ void draw_page_4bpp() {
             y + kCoverH + kTitleH, x + kCoverW, kTimeH,
             g_disp->currentBuffer(), screen_w(), screen_h());
         t2_btn_capture_poll();
+        loading_ui_poll();
     }
     draw_footer();
 }
@@ -566,8 +600,13 @@ void draw_page_4bpp() {
 void refresh_full() {
     if (!g_disp) return;
     t2_btn_capture_begin();
+    loading_ui_begin();
+    if (visible_page_needs_cover_index())
+        loading_ui_promote(LOADING_UI_COVER_INDEX);
     draw_page_4bpp();
-    g_disp->fullUpdate(false, false);
+    const bool had_loading_overlay = loading_ui_take_shown();
+    g_disp->fullUpdate(had_loading_overlay ? CLEAR_SLOW : CLEAR_NONE, false);
+    loading_ui_end();
     g_disp->begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
     // The active tab was physically rendered as a black 4bpp rectangle. Seed
     // that small known region into both 1bpp planes so the first white focus
@@ -598,8 +637,10 @@ void switch_tab_to(int tab) {
     g_tab_cursor = tab;
     g_selected = 0;
     g_page = 0;
+    loading_ui_begin();
     scan_tab();
     refresh_full();
+    loading_ui_end();
 }
 
 } // namespace
@@ -613,9 +654,14 @@ bool app_bookshelf_open() {
     g_selected = 0;
     g_page = 0;
     g_focus = FOCUS_BOOK;
-    if (!scan_tab()) return false;
+    loading_ui_begin();
+    if (!scan_tab()) {
+        loading_ui_end();
+        return false;
+    }
     if (g_count == 0) g_focus = FOCUS_BACK;
     refresh_full();
+    loading_ui_end();
     return true;
 }
 
@@ -627,6 +673,7 @@ void app_bookshelf_close() {
 }
 
 void app_bookshelf_refresh() {
+    loading_ui_begin();
     char selected_id[17] = {};
     if (g_focus == FOCUS_BOOK && g_selected >= 0 && g_selected < g_count)
         strncpy(selected_id, g_books[g_selected].id, sizeof(selected_id) - 1);
@@ -642,6 +689,7 @@ void app_bookshelf_refresh() {
     }
     if (g_count == 0 && g_focus == FOCUS_BOOK) g_focus = FOCUS_BACK;
     refresh_full();
+    loading_ui_end();
 }
 
 void app_bookshelf_move_horizontal(int delta) {

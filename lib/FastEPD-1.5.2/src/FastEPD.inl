@@ -1850,6 +1850,11 @@ int bbepFullUpdate(FASTEPDSTATE *pState, int iClearMode, bool bKeepOn, BB_RECT *
         case CLEAR_BLACK: // probably a mistake
             bbepClear(pState, BB_CLEAR_DARKEN, 8, pRect);
             break;
+        case CLEAR_EX_FAST:
+            // Four white-driving passes only. The common neutral discharge
+            // below is still required before sending the final image.
+            bbepClear(pState, BB_CLEAR_LIGHTEN, 4, pRect);
+            break;
         case CLEAR_NONE: // nothing to do
         default:
             break;
