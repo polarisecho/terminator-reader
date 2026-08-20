@@ -42,6 +42,7 @@ int g_page = 0;
 int g_tab = 1;
 int g_tab_cursor = 1;
 Focus g_focus = FOCUS_BOOK;
+bool g_secondary = false;
 
 constexpr int kColumns = 3;
 constexpr int kRows = 2;
@@ -68,6 +69,14 @@ const char* const kTabFolders[3] = {
     "/sdcard/Books/Inbox", "/sdcard/Books/Shelf",
     "/sdcard/Books/Finished",
 };
+const char* const kSecondaryTabFolders[3] = {
+    "/sdcard/Books2/Inbox", "/sdcard/Books2/Shelf",
+    "/sdcard/Books2/Finished",
+};
+
+const char* tab_folder(int tab) {
+    return g_secondary ? kSecondaryTabFolders[tab] : kTabFolders[tab];
+}
 
 int screen_w() { return g_disp->width(); }
 int screen_h() { return g_disp->height(); }
@@ -81,6 +90,7 @@ int card_x(int visible_index) {
 int card_y(int visible_index) {
     return kGridY + (visible_index / kColumns) * kRowStep;
 }
+int slot_count() { return g_count + 1; } // final slot is "添加文件"
 int tab_strip_right() { return screen_w() - kTabStripLeft; }
 int tab_width(int tab) {
     (void)tab;
@@ -147,9 +157,9 @@ int compare_books(const void* a, const void* b) {
 
 bool scan_tab() {
     g_count = 0;
-    ensure_dir("/sdcard/Books");
-    ensure_dir(kTabFolders[g_tab]);
-    DIR* dir = opendir(kTabFolders[g_tab]);
+    ensure_dir(g_secondary ? "/sdcard/Books2" : "/sdcard/Books");
+    ensure_dir(tab_folder(g_tab));
+    DIR* dir = opendir(tab_folder(g_tab));
     if (!dir) return false;
     const uint32_t started = millis();
     for (dirent* entry = readdir(dir); entry; entry = readdir(dir)) {
@@ -160,7 +170,7 @@ bool scan_tab() {
         BookEntry& book = g_books[g_count];
         memset(&book, 0, sizeof(book));
         const int n = snprintf(book.path, sizeof(book.path), "%s/%s",
-                               kTabFolders[g_tab], entry->d_name);
+                               tab_folder(g_tab), entry->d_name);
         if (n <= 0 || static_cast<size_t>(n) >= sizeof(book.path)) continue;
         struct stat st = {};
         if (stat(book.path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
@@ -172,7 +182,10 @@ bool scan_tab() {
         if (!book.opened_at) {
             char state_path[544];
             snprintf(state_path, sizeof(state_path),
-                     "/sdcard/t2/data/books/%s/state.bin", book.id);
+                     g_secondary
+                         ? "/sdcard/t2/data/s2/books/%s/state.bin"
+                         : "/sdcard/t2/data/books/%s/state.bin",
+                     book.id);
             struct stat state_st = {};
             if (stat(state_path, &state_st) == 0 && state_st.st_mtime > 0)
                 book.opened_at = static_cast<uint64_t>(state_st.st_mtime);
@@ -197,9 +210,8 @@ bool scan_tab() {
     Serial.printf("bookshelf: scan tab=%s books=%d time=%lums\n",
                   kTabLabels[g_tab], g_count,
                   static_cast<unsigned long>(millis() - started));
-    if (g_count == 0) g_selected = 0;
-    else if (g_selected >= g_count) g_selected = g_count - 1;
-    g_page = g_count > 0 ? g_selected / kPerPage : 0;
+    if (g_selected > g_count) g_selected = g_count;
+    g_page = g_selected / kPerPage;
     return true;
 }
 
@@ -364,6 +376,26 @@ void draw_cover(const BookEntry& book, int x, int y) {
                          kCoverH - inset * 2, BBEP_BLACK);
 }
 
+void draw_add_file_card(int x, int y) {
+    for (int inset = 0; inset < kCoverFrame; ++inset)
+        g_disp->drawRect(x + inset, y + inset, kCoverW - inset * 2,
+                         kCoverH - inset * 2, BBEP_BLACK);
+    const int center_x = x + kCoverW / 2;
+    const int center_y = y + kCoverH / 2;
+    const int arm = 75;
+    const int thickness = 8;
+    g_disp->fillRect(center_x - arm, center_y - thickness / 2,
+                     arm * 2, thickness, BBEP_BLACK);
+    g_disp->fillRect(center_x - thickness / 2, center_y - arm,
+                     thickness, arm * 2, BBEP_BLACK);
+    const char* label = "添加文件";
+    const int label_w = utf8font_measure_text(label);
+    utf8font_drawSingleLine_buf(
+        label, x + max(0, (kCoverW - label_w) / 2), y + kCoverH + 10,
+        x + kCoverW, kTitleH, g_disp->currentBuffer(), screen_w(),
+        screen_h());
+}
+
 void draw_tabs() {
     const FontIndexHeader* font = utf8font_header();
     const int font_h = font ? font->glyph_height : 80;
@@ -452,7 +484,7 @@ void draw_footer() {
     char battery[16], time_text[16], page[32];
     sysmode_format_footer_battery(battery, sizeof(battery), mv);
     sysmode_format_rtc_time(time_text, sizeof(time_text));
-    const int pages = g_count > 0 ? (g_count + kPerPage - 1) / kPerPage : 0;
+    const int pages = (slot_count() + kPerPage - 1) / kPerPage;
     snprintf(page, sizeof(page), "%d/%d", pages ? g_page + 1 : 0, pages);
     const bool warning = sysmode_begin_footer_warning(*g_disp, y, mv);
     sysmode_draw_footer_text(*g_disp, warning, battery, 5, y,
@@ -468,7 +500,7 @@ void draw_footer() {
 }
 
 void draw_focus(uint8_t color) {
-    if (g_focus == FOCUS_BOOK && g_count > 0) {
+    if (g_focus == FOCUS_BOOK) {
         const int visible = g_selected - g_page * kPerPage;
         if (visible < 0 || visible >= kPerPage) return;
         const int x = card_x(visible) - kSelectionPad;
@@ -508,7 +540,7 @@ void partial_logical_x(int left, int right) {
 }
 
 void focus_bounds(Focus focus, int selected, int page, int* left, int* right) {
-    if (focus == FOCUS_BOOK && g_count > 0) {
+    if (focus == FOCUS_BOOK) {
         const int visible = selected - page * kPerPage;
         *left = card_x(visible) - kSelectionPad;
         *right = *left + kCoverW + 2 * kSelectionPad;
@@ -568,14 +600,25 @@ void draw_page_4bpp() {
     if (!loading_ui_was_shown()) g_disp->clearWhite(false);
     g_disp->setMode(BB_MODE_4BPP);
     g_disp->fillScreen(0x0f);
+    if (g_secondary) {
+        const FontIndexHeader* font = utf8font_header();
+        const int font_h = font ? font->glyph_height : 80;
+        utf8font_drawSingleLine_buf(
+            "S2", 25, kTabStripTop, kTabStripLeft - 30, font_h,
+            g_disp->currentBuffer(), screen_w(), screen_h());
+    }
     draw_tabs();
     draw_back_row();
     const int start = g_page * kPerPage;
-    const int end = min(g_count, start + kPerPage);
+    const int end = min(slot_count(), start + kPerPage);
     for (int i = start; i < end; ++i) {
         const int visible = i - start;
         const int x = card_x(visible);
         const int y = card_y(visible);
+        if (i == g_count) {
+            draw_add_file_card(x, y);
+            continue;
+        }
         draw_cover(g_books[i], x, y);
         char title[256];
         fit_ellipsis(g_books[i].name, title, sizeof(title), kCoverW);
@@ -647,8 +690,13 @@ void switch_tab_to(int tab) {
 
 void app_bookshelf_init(FASTEPD& disp) { g_disp = &disp; }
 
-bool app_bookshelf_open() {
+bool app_bookshelf_open(bool secondary) {
     if (!g_disp) return false;
+    g_secondary = secondary;
+    reader_storage_set_secondary(secondary);
+    ensure_dir(g_secondary ? "/sdcard/Books2" : "/sdcard/Books");
+    for (int tab = 0; tab < 3; ++tab) ensure_dir(tab_folder(tab));
+    Serial.printf("bookshelf: profile=%s\n", g_secondary ? "S2" : "primary");
     g_tab = 1;
     g_tab_cursor = g_tab;
     g_selected = 0;
@@ -659,11 +707,12 @@ bool app_bookshelf_open() {
         loading_ui_end();
         return false;
     }
-    if (g_count == 0) g_focus = FOCUS_BACK;
     refresh_full();
     loading_ui_end();
     return true;
 }
+
+bool app_bookshelf_is_secondary() { return g_secondary; }
 
 void app_bookshelf_close() {
     free(g_books);
@@ -687,7 +736,6 @@ void app_bookshelf_refresh() {
             }
         }
     }
-    if (g_count == 0 && g_focus == FOCUS_BOOK) g_focus = FOCUS_BACK;
     refresh_full();
     loading_ui_end();
 }
@@ -695,7 +743,6 @@ void app_bookshelf_refresh() {
 void app_bookshelf_move_horizontal(int delta) {
     if (!delta || !g_disp) return;
     if (g_focus == FOCUS_BOOK) {
-        if (g_count == 0) { g_focus = FOCUS_BACK; refresh_full(); return; }
         const int old_selected = g_selected;
         const int old_page = g_page;
         if (delta < 0 && g_selected == 0) {
@@ -703,7 +750,8 @@ void app_bookshelf_move_horizontal(int delta) {
             refresh_focus(FOCUS_BOOK, old_selected, old_page);
             return;
         }
-        g_selected = ((g_selected + delta) % g_count + g_count) % g_count;
+        const int slots = slot_count();
+        g_selected = ((g_selected + delta) % slots + slots) % slots;
         g_page = g_selected / kPerPage;
         if (g_page != old_page) refresh_full();
         else refresh_focus(FOCUS_BOOK, old_selected, old_page);
@@ -711,7 +759,6 @@ void app_bookshelf_move_horizontal(int delta) {
         const Focus old = g_focus;
         g_focus = delta < 0 ? FOCUS_TAB : FOCUS_BOOK;
         if (g_focus == FOCUS_TAB) g_tab_cursor = g_tab;
-        if (g_focus == FOCUS_BOOK && g_count == 0) g_focus = FOCUS_BACK;
         refresh_focus(old, g_selected, g_page);
     } else if (!app_is_shift() && delta > 0) {
         const Focus old = g_focus;
@@ -728,7 +775,7 @@ bool app_bookshelf_move_vertical(int delta) {
         if (g_tab_cursor != old_cursor) refresh_tab_cursor(old_cursor);
         return false;
     }
-    if (g_focus != FOCUS_BOOK || g_count == 0) return false;
+    if (g_focus != FOCUS_BOOK) return false;
     const int old_selected = g_selected;
     const int old_page = g_page;
     const int target_unclamped = g_selected + delta * kColumns;
@@ -739,7 +786,7 @@ bool app_bookshelf_move_vertical(int delta) {
     }
     int target = target_unclamped;
     if (target < 0) target = 0;
-    if (target >= g_count) target = g_count - 1;
+    if (target >= slot_count()) target = slot_count() - 1;
     if (target == g_selected) return false;
     g_selected = target;
     g_page = g_selected / kPerPage;
@@ -771,6 +818,8 @@ BookshelfEnterResult app_bookshelf_enter() {
         // Confirming the already active tab is deliberately a reserved no-op.
         return BOOKSHELF_STAY;
     }
+    if (g_focus == FOCUS_BOOK && g_selected == g_count)
+        return BOOKSHELF_ADD_FILE;
     return g_count > 0 ? BOOKSHELF_OPEN_BOOK : BOOKSHELF_STAY;
 }
 

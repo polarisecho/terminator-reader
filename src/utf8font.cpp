@@ -23,6 +23,7 @@ static uint8_t g_active_font = UTF8FONT_BODY;
 #define g_font_path       (g_fonts[g_active_font].path)
 static void (*g_set_pixel)(int px, int py, uint8_t color) = nullptr;
 static utf8font_get_mode_fn g_get_mode = nullptr;
+static bool g_blend_existing_background = false;
 static int g_rotation = 0;
 static int g_native_width = 0;
 static int g_native_height = 0;
@@ -581,8 +582,16 @@ uint8_t utf8font_draw_glyph_4bpp(uint16_t cp, int x, int y,
                 default:  low_nibble = (px & 1); break;  // 0°
             }
             if (low_nibble) {
+                if (g_blend_existing_background) {
+                    const uint8_t background = d & 0x0F;
+                    pix = (uint8_t)(((uint16_t)pix * background + 7) / 15);
+                }
                 d = (d & 0xF0) | (pix & 0x0F);
             } else {
+                if (g_blend_existing_background) {
+                    const uint8_t background = d >> 4;
+                    pix = (uint8_t)(((uint16_t)pix * background + 7) / 15);
+                }
                 d = (d & 0x0F) | (pix << 4);
             }
             buf[di] = d;
@@ -718,6 +727,17 @@ uint8_t utf8font_draw_glyph_buf(uint16_t cp, int x, int y,
     }
     // 默认 4bpp（BB_MODE_4BPP=3 或其他）
     return utf8font_draw_glyph_4bpp(cp, x, y, buf, buf_w, buf_h);
+}
+
+uint8_t utf8font_draw_glyph_buf_blended(uint16_t cp, int x, int y,
+                                        uint8_t* buf, int buf_w, int buf_h) {
+    if (g_get_mode && g_get_mode() == 1)
+        return utf8font_draw_glyph_buf(cp, x, y, buf, buf_w, buf_h);
+    g_blend_existing_background = true;
+    const uint8_t advance = utf8font_draw_glyph_4bpp(
+        cp, x, y, buf, buf_w, buf_h);
+    g_blend_existing_background = false;
+    return advance;
 }
 
 static uint8_t utf8font_draw_glyph_inverted_buf(uint16_t cp, int x, int y,

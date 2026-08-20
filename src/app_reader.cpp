@@ -26,6 +26,8 @@ static bool g_shift = false;
 static uint32_t g_last_shift_press_ms = 0;
 static AppMode g_reader_return_mode = APP_MODE_MENU;
 static AppMode g_file_set_return_mode = APP_MODE_MENU;
+static bool g_bookshelf_file_browser = false;
+static bool g_file_browser_secondary = false;
 
 static void close_file_set(bool reload_directory) {
     file_set_close();
@@ -79,14 +81,66 @@ static void ensure_reader_folders() {
 static void return_to_launcher() {
     menu_reader_close();
     g_shift = false;
+    g_bookshelf_file_browser = false;
+    g_file_browser_secondary = false;
+    reader_storage_set_secondary(false);
     app_set_mode(APP_MODE_LAUNCHER);
     app_launcher_init(*g_disp);
     app_launcher_show();
     g_btn_prev = t2_btnReadAll() & 0x0F;
 }
 
+static bool show_bookshelf(bool secondary) {
+    app_bookshelf_close();
+    g_shift = false;
+    g_bookshelf_file_browser = false;
+    g_file_browser_secondary = false;
+    app_set_mode(APP_MODE_BOOKSHELF);
+    if (app_bookshelf_open(secondary)) {
+        g_btn_prev = t2_btnReadAll() & 0x0F;
+        return true;
+    }
+    return false;
+}
+
+static void return_to_primary_bookshelf() {
+    if (show_bookshelf(false)) return;
+    reader_storage_set_secondary(false);
+    app_set_mode(APP_MODE_MENU);
+    menu_reader_open("/Books");
+    g_btn_prev = t2_btnReadAll() & 0x0F;
+}
+
+static void enter_secondary_bookshelf() {
+    if (show_bookshelf(true)) return;
+    Serial.println("bookshelf: S2 open failed, returning to primary");
+    return_to_primary_bookshelf();
+}
+
+static void open_bookshelf_file_browser(bool secondary) {
+    app_bookshelf_close();
+    g_shift = false;
+    g_bookshelf_file_browser = true;
+    g_file_browser_secondary = secondary;
+    reader_storage_set_secondary(secondary);
+    app_set_mode(APP_MODE_MENU);
+    if (menu_reader_open("/")) {
+        g_btn_prev = t2_btnReadAll() & 0x0F;
+        return;
+    }
+    Serial.println("bookshelf: add-file browser open failed");
+    show_bookshelf(secondary);
+}
+
 static void folder_up_or_launcher() {
-    if (!menu_reader_up()) return_to_launcher();
+    if (menu_reader_up()) return;
+    if (g_bookshelf_file_browser) {
+        const bool secondary = g_file_browser_secondary;
+        menu_reader_close();
+        show_bookshelf(secondary);
+    } else {
+        return_to_launcher();
+    }
 }
 
 static void open_launcher_item(AppLauncherItem item) {
@@ -99,7 +153,7 @@ static void open_launcher_item(AppLauncherItem item) {
             ensure_reader_folders();
             g_shift = false;
             app_set_mode(APP_MODE_BOOKSHELF);
-            if (!app_bookshelf_open()) {
+            if (!app_bookshelf_open(false)) {
                 app_set_mode(APP_MODE_MENU);
                 menu_reader_open("/Books");
             }
@@ -279,6 +333,11 @@ static void handle_txt_set_action(TxtSetAction act) {
         case TXT_SET_EXIT:
             reader_txt_set_close();
             reader_document_close();
+            if (g_reader_return_mode == APP_MODE_BOOKSHELF &&
+                app_bookshelf_is_secondary()) {
+                return_to_primary_bookshelf();
+                break;
+            }
             app_set_mode(g_reader_return_mode);
             if (g_reader_return_mode == APP_MODE_BOOKSHELF)
                 app_bookshelf_refresh();
@@ -504,6 +563,23 @@ void app_handle_btn(uint8_t btn_state) {
                 break;
 
             case APP_MODE_BOOKSHELF: {
+                const BookshelfEnterResult result = app_bookshelf_enter();
+                if (result == BOOKSHELF_RETURN) {
+                    if (app_bookshelf_is_secondary()) {
+                        return_to_primary_bookshelf();
+                    } else if (g_shift) {
+                        enter_secondary_bookshelf();
+                    } else {
+                        app_bookshelf_close();
+                        return_to_launcher();
+                    }
+                    break;
+                }
+                if (result == BOOKSHELF_ADD_FILE) {
+                    open_bookshelf_file_browser(
+                        app_bookshelf_is_secondary());
+                    break;
+                }
                 if (g_shift) {
                     const char* selected = app_bookshelf_selected_path();
                     if (selected && selected[0]) {
@@ -514,11 +590,7 @@ void app_handle_btn(uint8_t btn_state) {
                         break;
                     }
                 }
-                const BookshelfEnterResult result = app_bookshelf_enter();
-                if (result == BOOKSHELF_RETURN) {
-                    app_bookshelf_close();
-                    return_to_launcher();
-                } else if (result == BOOKSHELF_OPEN_BOOK) {
+                if (result == BOOKSHELF_OPEN_BOOK) {
                     const char* path = app_bookshelf_selected_path();
                     const ReaderDocumentType type =
                         reader_document_detect_type(path);
@@ -534,6 +606,24 @@ void app_handle_btn(uint8_t btn_state) {
             }
 
             case APP_MODE_MENU:
+                if (g_bookshelf_file_browser &&
+                    menu_reader_selected_index() > 0 &&
+                    !menu_reader_selected_is_dir()) {
+                    const char* selected = menu_reader_selected_path();
+                    if (reader_document_detect_type(selected) ==
+                        READER_DOCUMENT_NONE) {
+                        Serial.printf("file-set: unsupported add file %s\n",
+                                      selected);
+                        break;
+                    }
+                    char full[544];
+                    snprintf(full, sizeof(full), "/sdcard%s", selected);
+                    g_shift = false;
+                    g_file_set_return_mode = APP_MODE_MENU;
+                    app_set_mode(APP_MODE_FILE_SET);
+                    if (!file_set_open(full)) close_file_set(false);
+                    break;
+                }
                 if (g_shift) {
                     if (menu_reader_selected_index() > 0 &&
                         !menu_reader_selected_is_dir()) {

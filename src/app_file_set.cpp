@@ -534,7 +534,9 @@ bool prepare_thumbnail() {
 }
 
 bool move_to(const char* folder) {
-    if (!ensure_dir("/sdcard/Books") || !ensure_dir(folder)) return false;
+    if (!ensure_dir(reader_storage_is_secondary()
+                        ? "/sdcard/Books2" : "/sdcard/Books") ||
+        !ensure_dir(folder)) return false;
     const char* base = strrchr(g_path, '/');
     base = base ? base + 1 : g_path;
     char target[640];
@@ -556,9 +558,11 @@ bool complete_delete() {
     delete_cache();
     if (g_book_id[0]) {
         char state_dir[544];
-        snprintf(state_dir, sizeof(state_dir), "/sdcard/t2/data/books/%s",
+        const char* state_root = reader_storage_is_secondary()
+            ? "/sdcard/t2/data/s2/books" : "/sdcard/t2/data/books";
+        snprintf(state_dir, sizeof(state_dir), "%s/%s", state_root,
                  g_book_id);
-        remove_tree(state_dir, "/sdcard/t2/data/books");
+        remove_tree(state_dir, state_root);
     }
     const bool ok = remove(g_path) == 0;
     Serial.printf("file-set: complete delete %s status=%s\n", g_path,
@@ -651,13 +655,19 @@ FileSetResult file_set_enter() {
             }
             return FILE_SET_STAY;
         case ITEM_INBOX:
-            return move_to("/sdcard/Books/Inbox")
+            return move_to(reader_storage_is_secondary()
+                               ? "/sdcard/Books2/Inbox"
+                               : "/sdcard/Books/Inbox")
                 ? FILE_SET_CLOSE_REFRESH : FILE_SET_STAY;
         case ITEM_SHELF:
-            return move_to("/sdcard/Books/Shelf")
+            return move_to(reader_storage_is_secondary()
+                               ? "/sdcard/Books2/Shelf"
+                               : "/sdcard/Books/Shelf")
                 ? FILE_SET_CLOSE_REFRESH : FILE_SET_STAY;
         case ITEM_FINISHED:
-            return move_to("/sdcard/Books/Finished")
+            return move_to(reader_storage_is_secondary()
+                               ? "/sdcard/Books2/Finished"
+                               : "/sdcard/Books/Finished")
                 ? FILE_SET_CLOSE_REFRESH : FILE_SET_STAY;
         case ITEM_DELETE_CACHE:
             delete_cache();

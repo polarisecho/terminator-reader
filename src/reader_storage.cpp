@@ -14,6 +14,11 @@ constexpr uint32_t OPEN_MAGIC = 0x314E504FU;  // "OPN1"
 constexpr uint16_t STORAGE_VERSION = 1;
 constexpr uint32_t BOOKMARK_EMPTY = 0xffffffffU;
 constexpr size_t HASH_WINDOW = 64U * 1024U;
+bool g_secondary = false;
+
+const char* data_root() {
+    return g_secondary ? "/sdcard/t2/data/s2" : "/sdcard/t2/data";
+}
 
 #pragma pack(push, 1)
 struct StateFile {
@@ -136,6 +141,12 @@ bool load_state_file(const char* path, ReaderPersistentState* out) {
 
 } // namespace
 
+void reader_storage_set_secondary(bool secondary) {
+    g_secondary = secondary;
+}
+
+bool reader_storage_is_secondary() { return g_secondary; }
+
 bool reader_storage_book_id(const char* source_path, uint64_t* out_id,
                             char out_hex[17]) {
     if (!source_path || !out_id || !out_hex) return false;
@@ -201,7 +212,8 @@ bool reader_storage_state_load(const char* book_id,
                                ReaderPersistentState* out_state) {
     if (!book_id || !out_state) return false;
     char path[512], backup[544];
-    snprintf(path, sizeof(path), "/sdcard/t2/data/books/%s/state.bin", book_id);
+    snprintf(path, sizeof(path), "%s/books/%s/state.bin",
+             data_root(), book_id);
     if (load_state_file(path, out_state)) return true;
     snprintf(backup, sizeof(backup), "%s.bak", path);
     return load_state_file(backup, out_state);
@@ -211,7 +223,8 @@ bool reader_storage_state_save(const char* book_id,
                                const ReaderPersistentState& state) {
     if (!book_id) return false;
     char path[512];
-    snprintf(path, sizeof(path), "/sdcard/t2/data/books/%s/state.bin", book_id);
+    snprintf(path, sizeof(path), "%s/books/%s/state.bin",
+             data_root(), book_id);
     StateFile disk = {};
     disk.magic = STATE_MAGIC;
     disk.version = STORAGE_VERSION;
@@ -224,8 +237,8 @@ bool reader_storage_state_save(const char* book_id,
 uint64_t reader_storage_open_order_load(const char* book_id) {
     if (!book_id || strlen(book_id) != 16) return 0;
     char path[512];
-    snprintf(path, sizeof(path), "/sdcard/t2/data/books/%s/opened.bin",
-             book_id);
+    snprintf(path, sizeof(path), "%s/books/%s/opened.bin",
+             data_root(), book_id);
     OpenFile disk = {};
     if (!read_exact(path, &disk, sizeof(disk)) || disk.magic != OPEN_MAGIC ||
         disk.version != STORAGE_VERSION || disk.size != sizeof(OpenFile) ||
@@ -237,8 +250,8 @@ uint64_t reader_storage_open_order_load(const char* book_id) {
 uint64_t reader_storage_open_time_load(const char* book_id) {
     if (!book_id || strlen(book_id) != 16) return 0;
     char path[512];
-    snprintf(path, sizeof(path), "/sdcard/t2/data/books/%s/opened.bin",
-             book_id);
+    snprintf(path, sizeof(path), "%s/books/%s/opened.bin",
+             data_root(), book_id);
     OpenFile disk = {};
     if (!read_exact(path, &disk, sizeof(disk)) || disk.magic != OPEN_MAGIC ||
         disk.version != STORAGE_VERSION || disk.size != sizeof(OpenFile) ||
@@ -250,7 +263,9 @@ uint64_t reader_storage_open_time_load(const char* book_id) {
 bool reader_storage_mark_opened(const char* book_id, uint64_t opened_at,
                                 uint64_t* out_order) {
     if (!book_id || strlen(book_id) != 16) return false;
-    const char* sequence_path = "/sdcard/t2/data/open-sequence.bin";
+    char sequence_path[512];
+    snprintf(sequence_path, sizeof(sequence_path), "%s/open-sequence.bin",
+             data_root());
     OpenFile sequence = {};
     if (!read_exact(sequence_path, &sequence, sizeof(sequence)) ||
         sequence.magic != OPEN_MAGIC || sequence.version != STORAGE_VERSION ||
@@ -268,8 +283,8 @@ bool reader_storage_mark_opened(const char* book_id, uint64_t opened_at,
     if (!atomic_write(sequence_path, &sequence, sizeof(sequence))) return false;
 
     char path[512];
-    snprintf(path, sizeof(path), "/sdcard/t2/data/books/%s/opened.bin",
-             book_id);
+    snprintf(path, sizeof(path), "%s/books/%s/opened.bin",
+             data_root(), book_id);
     OpenFile marker = sequence;
     marker.opened_at = opened_at;
     marker.checksum = checksum32(&marker, offsetof(OpenFile, checksum));
@@ -279,9 +294,10 @@ bool reader_storage_mark_opened(const char* book_id, uint64_t opened_at,
 }
 
 uint64_t reader_storage_total_time_load() {
-    const char* paths[] = {
-        "/sdcard/t2/data/stats.bin", "/sdcard/t2/data/stats.bin.bak",
-    };
+    char primary[512], backup[544];
+    snprintf(primary, sizeof(primary), "%s/stats.bin", data_root());
+    snprintf(backup, sizeof(backup), "%s.bak", primary);
+    const char* paths[] = {primary, backup};
     StatsFile disk = {};
     for (const char* path : paths) {
         if (read_exact(path, &disk, sizeof(disk)) && disk.magic == STATS_MAGIC &&
@@ -300,5 +316,7 @@ bool reader_storage_total_time_save(uint64_t seconds) {
     disk.size = sizeof(StatsFile);
     disk.total_seconds = seconds;
     disk.checksum = checksum32(&disk, offsetof(StatsFile, checksum));
-    return atomic_write("/sdcard/t2/data/stats.bin", &disk, sizeof(disk));
+    char path[512];
+    snprintf(path, sizeof(path), "%s/stats.bin", data_root());
+    return atomic_write(path, &disk, sizeof(disk));
 }

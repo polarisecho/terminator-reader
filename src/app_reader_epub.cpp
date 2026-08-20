@@ -19,7 +19,7 @@
 namespace {
 
 constexpr uint32_t EPUB_CACHE_MAGIC = 0x31435045U; // "EPC1"
-constexpr uint16_t EPUB_CACHE_VERSION = 6;
+constexpr uint16_t EPUB_CACHE_VERSION = 8;
 constexpr uint32_t EPUB_CHAPTER_MAGIC = 0x31504843U; // "CHP1"
 constexpr uint32_t EPUB_TOC_MAGIC = 0x31434f54U; // "TOC1"
 constexpr uint32_t EPUB_IMAGE_MAGIC = 0x31474d49U; // "IMG1"
@@ -79,6 +79,7 @@ struct StyleFileHeader {
     uint16_t version;
     uint16_t reserved;
     uint32_t count;
+    uint32_t decoration_count;
 };
 
 struct TocBuildEntry {
@@ -109,6 +110,8 @@ struct CssRule {
     int16_t text_indent;
     int16_t margin_left;
     int16_t padding_left;
+    uint8_t decoration_line;
+    uint8_t decoration_style;
     uint16_t specificity;
     uint16_t order;
     uint8_t properties;
@@ -121,6 +124,12 @@ struct BlockContext {
     char id[96];
     int first_indent;
     int left_indent;
+};
+
+struct DecorationContext {
+    char tag[20];
+    uint32_t start_offset;
+    uint8_t flags;
 };
 
 struct NoteDef {
@@ -177,10 +186,17 @@ int* g_image_pages = nullptr;
 int g_image_count = 0;
 ReaderTextStyleSpan* g_style_entries = nullptr;
 int g_style_count = 0;
+ReaderTextDecorationSpan* g_decoration_entries = nullptr;
+int g_decoration_count = 0;
 
 ReaderTextStyleSpan* g_build_styles = nullptr;
 int g_build_style_count = 0;
 int g_build_style_capacity = 0;
+ReaderTextDecorationSpan* g_build_decorations = nullptr;
+int g_build_decoration_count = 0;
+int g_build_decoration_capacity = 0;
+DecorationContext g_decoration_stack[64] = {};
+int g_decoration_depth = 0;
 uint32_t g_style_output_base = 0;
 uint32_t g_heading_start = UINT32_MAX;
 bool g_on_cover = false;
@@ -207,7 +223,36 @@ void clear_build_styles() {
     g_build_styles = nullptr;
     g_build_style_count = 0;
     g_build_style_capacity = 0;
+    free(g_build_decorations);
+    g_build_decorations = nullptr;
+    g_build_decoration_count = 0;
+    g_build_decoration_capacity = 0;
+    g_decoration_depth = 0;
     g_heading_start = UINT32_MAX;
+}
+
+bool append_decoration_span(uint32_t start, uint32_t end, uint8_t flags) {
+    if (end <= start || !flags) return true;
+    if (g_build_decoration_count == g_build_decoration_capacity) {
+        const int next = g_build_decoration_capacity
+            ? g_build_decoration_capacity * 2 : 64;
+        ReaderTextDecorationSpan* grown = g_build_decorations
+            ? (ReaderTextDecorationSpan*)ps_realloc(
+                  g_build_decorations,
+                  next * sizeof(ReaderTextDecorationSpan))
+            : (ReaderTextDecorationSpan*)epub_alloc(
+                  next * sizeof(ReaderTextDecorationSpan));
+        if (!grown) return false;
+        g_build_decorations = grown;
+        g_build_decoration_capacity = next;
+    }
+    ReaderTextDecorationSpan& span =
+        g_build_decorations[g_build_decoration_count++];
+    span.start_offset = start;
+    span.end_offset = end;
+    span.flags = flags;
+    memset(span.reserved, 0, sizeof(span.reserved));
+    return true;
 }
 
 bool append_heading_span(uint32_t start, uint32_t end) {
@@ -366,6 +411,8 @@ enum : uint8_t {
     CSS_TEXT_INDENT = 1,
     CSS_MARGIN_LEFT = 2,
     CSS_PADDING_LEFT = 4,
+    CSS_DECORATION_LINE = 8,
+    CSS_DECORATION_STYLE = 16,
 };
 
 void clear_css_rules() {
@@ -457,6 +504,39 @@ void parse_css_declarations(const char* begin, const char* end,
         text[vn] = 0;
         char* important = strcasestr(text, "!important");
         if (important) *important = 0;
+        const bool decoration_shorthand =
+            strcmp(property, "text-decoration") == 0;
+        if (decoration_shorthand ||
+            strcmp(property, "text-decoration-line") == 0) {
+            rule->decoration_line = 0;
+            if (strcasestr(text, "underline"))
+                rule->decoration_line |= READER_DECORATION_UNDERLINE;
+            if (strcasestr(text, "line-through"))
+                rule->decoration_line |= READER_DECORATION_STRIKE;
+            if (strcasestr(text, "overline"))
+                rule->decoration_line |= READER_DECORATION_OVERLINE;
+            rule->properties |= CSS_DECORATION_LINE;
+            if (decoration_shorthand &&
+                (strcasestr(text, "dashed") ||
+                 strcasestr(text, "dotted") || strcasestr(text, "solid"))) {
+                rule->decoration_style = strcasestr(text, "dotted")
+                    ? READER_DECORATION_DOTTED
+                    : (strcasestr(text, "dashed")
+                           ? READER_DECORATION_DASHED : 0);
+                rule->properties |= CSS_DECORATION_STYLE;
+            }
+            p = value_end + (value_end < end);
+            continue;
+        }
+        if (strcmp(property, "text-decoration-style") == 0) {
+            rule->decoration_style = strcasestr(text, "dotted")
+                ? READER_DECORATION_DOTTED
+                : (strcasestr(text, "dashed")
+                       ? READER_DECORATION_DASHED : 0);
+            rule->properties |= CSS_DECORATION_STYLE;
+            p = value_end + (value_end < end);
+            continue;
+        }
         bool ok = false;
         const bool shorthand = strcmp(property, "margin") == 0 ||
                                strcmp(property, "padding") == 0;
@@ -1291,6 +1371,99 @@ void map_toc_anchor(const TextWriter* writer, const char* id) {
     }
 }
 
+uint8_t decoration_flags_for_element(const char* name, const char* tag,
+                                     const char* tag_end) {
+    uint8_t flags = 0;
+    if (strcmp(name, "u") == 0 || strcmp(name, "ins") == 0)
+        flags |= READER_DECORATION_UNDERLINE;
+    else if (strcmp(name, "s") == 0 || strcmp(name, "strike") == 0 ||
+             strcmp(name, "del") == 0)
+        flags |= READER_DECORATION_STRIKE;
+    if (strcmp(name, "mark") == 0)
+        flags |= READER_DECORATION_HIGHLIGHT;
+
+    char classes[160] = {};
+    char element_id[96] = {};
+    char inline_style[256] = {};
+    extract_attribute(tag, tag_end, "class", classes, sizeof(classes));
+    extract_attribute(tag, tag_end, "id", element_id, sizeof(element_id));
+    extract_attribute(tag, tag_end, "style", inline_style,
+                      sizeof(inline_style));
+
+    int best_line_specificity = -1;
+    int best_line_order = -1;
+    int best_style_specificity = -1;
+    int best_style_order = -1;
+    uint8_t line = flags & (READER_DECORATION_UNDERLINE |
+                            READER_DECORATION_STRIKE |
+                            READER_DECORATION_OVERLINE);
+    uint8_t style = 0;
+    for (int i = 0; i < g_css_rule_count; ++i) {
+        const CssRule& rule = g_css_rules[i];
+        if (!css_stylesheet_active(rule.stylesheet_hash) ||
+            !css_selector_matches(rule.selector, name, classes, element_id))
+            continue;
+        if ((rule.properties & CSS_DECORATION_LINE) &&
+            ((int)rule.specificity > best_line_specificity ||
+             ((int)rule.specificity == best_line_specificity &&
+              (int)rule.order >= best_line_order))) {
+            line = rule.decoration_line;
+            best_line_specificity = rule.specificity;
+            best_line_order = rule.order;
+        }
+        if ((rule.properties & CSS_DECORATION_STYLE) &&
+            ((int)rule.specificity > best_style_specificity ||
+             ((int)rule.specificity == best_style_specificity &&
+              (int)rule.order >= best_style_order))) {
+            style = rule.decoration_style;
+            best_style_specificity = rule.specificity;
+            best_style_order = rule.order;
+        }
+    }
+    if (inline_style[0]) {
+        CssRule inline_rule = {};
+        parse_css_declarations(inline_style,
+                               inline_style + strlen(inline_style),
+                               &inline_rule);
+        if (inline_rule.properties & CSS_DECORATION_LINE)
+            line = inline_rule.decoration_line;
+        if (inline_rule.properties & CSS_DECORATION_STYLE)
+            style = inline_rule.decoration_style;
+    }
+    flags &= READER_DECORATION_HIGHLIGHT;
+    flags |= line;
+    if (line & READER_DECORATION_UNDERLINE) flags |= style;
+    return flags;
+}
+
+void open_decoration(const TextWriter* writer, const char* name,
+                     uint8_t flags) {
+    // Keep undecorated elements too, so nested equal-name tags (for example
+    // a normal span inside a highlighted span) close the correct range.
+    if (!writer || g_decoration_depth >= 64) return;
+    DecorationContext& item = g_decoration_stack[g_decoration_depth++];
+    memset(&item, 0, sizeof(item));
+    strncpy(item.tag, name, sizeof(item.tag) - 1);
+    item.start_offset = g_style_output_base + writer_position(writer);
+    item.flags = flags;
+}
+
+void close_decoration(const TextWriter* writer, const char* name) {
+    if (!writer || !name) return;
+    for (int i = g_decoration_depth - 1; i >= 0; --i) {
+        DecorationContext& item = g_decoration_stack[i];
+        if (strcmp(item.tag, name) != 0) continue;
+        append_decoration_span(
+            item.start_offset,
+            g_style_output_base + writer_position(writer), item.flags);
+        memmove(&g_decoration_stack[i], &g_decoration_stack[i + 1],
+                (size_t)(g_decoration_depth - i - 1) *
+                    sizeof(DecorationContext));
+        --g_decoration_depth;
+        return;
+    }
+}
+
 void handle_tag(TextWriter* writer, char* tag, int* skip_depth) {
     char* p = tag;
     while (isspace((unsigned char)*p)) ++p;
@@ -1374,6 +1547,13 @@ void handle_tag(TextWriter* writer, char* tag, int* skip_depth) {
             ++*skip_depth;
         }
         return;
+    }
+    if (*skip_depth == 0) {
+        if (closing)
+            close_decoration(writer, name);
+        else if (!self_closing)
+            open_decoration(writer, name,
+                            decoration_flags_for_element(name, tag, tag_end));
     }
     const bool heading = name[0] == 'h' && name[1] >= '1' &&
                          name[1] <= '6' && name[2] == 0;
@@ -2077,6 +2257,7 @@ bool append_xhtml_text(const char* input_path, FILE* output) {
     g_last_note_defs = g_note_count;
     g_footnote_depth = 0;
     g_heading_start = UINT32_MAX;
+    g_decoration_depth = 0;
     const uint32_t stream_start = millis();
     FILE* input = fopen(input_path, "rb");
     if (!input) {
@@ -2151,11 +2332,19 @@ bool append_xhtml_text(const char* input_path, FILE* output) {
     writer_newline(&writer);
     writer_newline(&writer);
     writer_flush(&writer);
+    const uint32_t document_end =
+        g_style_output_base + writer_position(&writer);
     if (g_heading_start != UINT32_MAX) {
-        append_heading_span(g_heading_start,
-                            g_style_output_base + writer_position(&writer));
+        append_heading_span(g_heading_start, document_end);
         g_heading_start = UINT32_MAX;
     }
+    for (int i = 0; i < g_decoration_depth; ++i) {
+        if (g_decoration_stack[i].flags)
+            append_decoration_span(g_decoration_stack[i].start_offset,
+                                   document_end,
+                                   g_decoration_stack[i].flags);
+    }
+    g_decoration_depth = 0;
     free(writer.buffer);
     fclose(input);
     clear_note_defs(g_notes, g_note_count);
@@ -2284,11 +2473,16 @@ bool write_styles(const char* path) {
     if (!file) return false;
     const StyleFileHeader header = {
         EPUB_STYLE_MAGIC, EPUB_CACHE_VERSION, 0,
-        (uint32_t)g_build_style_count};
+        (uint32_t)g_build_style_count,
+        (uint32_t)g_build_decoration_count};
     const bool ok = fwrite(&header, 1, sizeof(header), file) == sizeof(header) &&
         (g_build_style_count == 0 ||
          fwrite(g_build_styles, sizeof(ReaderTextStyleSpan),
-                g_build_style_count, file) == (size_t)g_build_style_count);
+                g_build_style_count, file) == (size_t)g_build_style_count) &&
+        (g_build_decoration_count == 0 ||
+         fwrite(g_build_decorations, sizeof(ReaderTextDecorationSpan),
+                g_build_decoration_count, file) ==
+             (size_t)g_build_decoration_count);
     fclose(file);
     return ok;
 }
@@ -2299,8 +2493,10 @@ bool load_styles(const char* path) {
     StyleFileHeader header = {};
     bool ok = fread(&header, 1, sizeof(header), file) == sizeof(header) &&
               header.magic == EPUB_STYLE_MAGIC &&
-              header.version == EPUB_CACHE_VERSION && header.count <= 16384;
+              header.version == EPUB_CACHE_VERSION && header.count <= 16384 &&
+              header.decoration_count <= 32768;
     ReaderTextStyleSpan* entries = nullptr;
+    ReaderTextDecorationSpan* decorations = nullptr;
     if (ok && header.count) {
         entries = (ReaderTextStyleSpan*)epub_alloc(
             header.count * sizeof(ReaderTextStyleSpan));
@@ -2308,10 +2504,23 @@ bool load_styles(const char* path) {
              fread(entries, sizeof(ReaderTextStyleSpan), header.count, file) ==
                  header.count;
     }
+    if (ok && header.decoration_count) {
+        decorations = (ReaderTextDecorationSpan*)epub_alloc(
+            header.decoration_count * sizeof(ReaderTextDecorationSpan));
+        ok = decorations &&
+             fread(decorations, sizeof(ReaderTextDecorationSpan),
+                   header.decoration_count, file) == header.decoration_count;
+    }
     fclose(file);
-    if (!ok) { free(entries); return false; }
+    if (!ok) {
+        free(entries);
+        free(decorations);
+        return false;
+    }
     g_style_entries = entries;
     g_style_count = (int)header.count;
+    g_decoration_entries = decorations;
+    g_decoration_count = (int)header.decoration_count;
     return true;
 }
 
@@ -3006,6 +3215,8 @@ bool reader_epub_open(const char* epub_path) {
         return false;
     }
     reader_txt_set_style_spans(g_style_entries, g_style_count);
+    reader_txt_set_decoration_spans(g_decoration_entries,
+                                    g_decoration_count);
     if (
         !reader_txt_open(g_cache_text_path)) {
         reader_epub_close();
@@ -3057,6 +3268,7 @@ bool reader_epub_open(const char* epub_path) {
 void reader_epub_close() {
     reader_txt_set_external_page_callbacks(nullptr, nullptr);
     reader_txt_set_style_spans(nullptr, 0);
+    reader_txt_set_decoration_spans(nullptr, 0);
     reader_txt_close();
     free(g_chapter_offsets);
     free(g_chapter_pages);
@@ -3065,6 +3277,7 @@ void reader_epub_close() {
     free(g_image_entries);
     free(g_image_pages);
     free(g_style_entries);
+    free(g_decoration_entries);
     g_chapter_offsets = nullptr;
     g_chapter_pages = nullptr;
     g_chapter_count = 0;
@@ -3076,6 +3289,8 @@ void reader_epub_close() {
     g_image_count = 0;
     g_style_entries = nullptr;
     g_style_count = 0;
+    g_decoration_entries = nullptr;
+    g_decoration_count = 0;
     g_on_cover = false;
     g_cache_text_path[0] = 0;
     g_chapter_path[0] = 0;

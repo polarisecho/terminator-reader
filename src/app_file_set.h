@@ -16,4 +16,3 @@ void file_set_close();
 FileSetResult file_set_move_selection(int delta);
 FileSetResult file_set_enter();
 FileSetResult file_set_back();
-

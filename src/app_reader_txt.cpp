@@ -60,6 +60,8 @@ static ReaderTxtExternalPageFn g_external_page = nullptr;
 static ReaderTxtExternalRenderFn g_external_render = nullptr;
 static const ReaderTextStyleSpan* g_style_spans = nullptr;
 static int g_style_span_count = 0;
+static const ReaderTextDecorationSpan* g_decoration_spans = nullptr;
+static int g_decoration_span_count = 0;
 
 static uint32_t g_last_turn_ms = 0;
 static bool g_footer_show_rtc = false;
@@ -344,6 +346,39 @@ static void select_font_for_offset(uint32_t offset) {
     const uint8_t wanted = font_for_offset(offset);
     if (!utf8font_select_font(wanted))
         utf8font_select_font(UTF8FONT_BODY);
+}
+
+static uint8_t decorations_for_offset(uint32_t offset,
+                                      uint32_t* next_boundary) {
+    uint8_t flags = 0;
+    uint32_t next = UINT32_MAX;
+    for (int i = 0; i < g_decoration_span_count; ++i) {
+        const ReaderTextDecorationSpan& span = g_decoration_spans[i];
+        if (offset >= span.start_offset && offset < span.end_offset)
+            flags |= span.flags;
+        if (span.start_offset > offset && span.start_offset < next)
+            next = span.start_offset;
+        if (span.end_offset > offset && span.end_offset < next)
+            next = span.end_offset;
+    }
+    if (next_boundary) *next_boundary = next;
+    return flags;
+}
+
+static void draw_patterned_rule(int x, int y, int width, int on, int period) {
+    if (!g_disp || width <= 0 || on <= 0 || period <= 0) return;
+    const int end = x + width;
+    int cursor = x;
+    while (cursor < end) {
+        const int phase = cursor % period;
+        if (phase < on) {
+            const int length = min(end - cursor, on - phase);
+            g_disp->fillRect(cursor, y, length, 2, BBEP_BLACK);
+            cursor += length;
+        } else {
+            cursor += min(end - cursor, period - phase);
+        }
+    }
 }
 
 static inline int current_font_height() {
@@ -707,6 +742,12 @@ void reader_txt_set_style_spans(const ReaderTextStyleSpan* spans, int count) {
     g_style_spans = spans;
     g_style_span_count = spans && count > 0 ? count : 0;
     utf8font_select_font(UTF8FONT_BODY);
+}
+
+void reader_txt_set_decoration_spans(const ReaderTextDecorationSpan* spans,
+                                     int count) {
+    g_decoration_spans = spans;
+    g_decoration_span_count = spans && count > 0 ? count : 0;
 }
 
 bool reader_txt_open(const char* txt_path) {
@@ -1093,6 +1134,8 @@ void reader_txt_render() {
     static char rbuf[4096];
     size_t remain = 0;
     uint16_t capture_divider = 0;
+    uint32_t decoration_next_boundary = 0;
+    uint8_t decoration_flags = 0;
 
     struct PendingBottomNote {
         char* text;
@@ -1256,7 +1299,39 @@ void reader_txt_render() {
                 }
             }
 
-            utf8font_draw_glyph_buf(cp, cur_x, cur_y, buf, scr_w, scr_h);
+            if (character_offset >= decoration_next_boundary) {
+                decoration_flags = decorations_for_offset(
+                    character_offset, &decoration_next_boundary);
+            }
+            const int font_height = current_font_height();
+            if (decoration_flags & READER_DECORATION_HIGHLIGHT) {
+                const int background_w = min((int)adv, scr_w - cur_x);
+                const int background_h = min(font_height, scr_h - cur_y);
+                if (background_w > 0 && background_h > 0)
+                    g_disp->fillRect(cur_x, cur_y, background_w,
+                                     background_h, 5);
+                utf8font_draw_glyph_buf_blended(
+                    cp, cur_x, cur_y, buf, scr_w, scr_h);
+            } else {
+                utf8font_draw_glyph_buf(cp, cur_x, cur_y,
+                                        buf, scr_w, scr_h);
+            }
+            if (decoration_flags & READER_DECORATION_UNDERLINE) {
+                const int line_y = min(cur_y + step - 3,
+                                       cur_y + font_height + 2);
+                if (decoration_flags & READER_DECORATION_DOTTED)
+                    draw_patterned_rule(cur_x, line_y, adv, 2, 6);
+                else if (decoration_flags & READER_DECORATION_DASHED)
+                    draw_patterned_rule(cur_x, line_y, adv, 8, 13);
+                else
+                    g_disp->fillRect(cur_x, line_y, adv, 2, BBEP_BLACK);
+            }
+            if (decoration_flags & READER_DECORATION_STRIKE) {
+                const int line_y = cur_y + font_height * 55 / 100;
+                g_disp->fillRect(cur_x, line_y, adv, 2, BBEP_BLACK);
+            }
+            if (decoration_flags & READER_DECORATION_OVERLINE)
+                g_disp->fillRect(cur_x, cur_y + 1, adv, 2, BBEP_BLACK);
             cur_x += adv;
             page_has_content = true;
         }

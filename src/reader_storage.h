@@ -16,6 +16,12 @@ struct ReaderPersistentState {
     uint32_t bookmark_flags[READER_BOOKMARK_COUNT];
 };
 
+// Selects the persistent data namespace used by subsequent book operations.
+// Temporary render/index caches remain shared because they contain no shelf
+// membership and can be regenerated from the source book.
+void reader_storage_set_secondary(bool secondary);
+bool reader_storage_is_secondary();
+
 // Build a path-independent fingerprint from the source file. The returned
 // lower-case hexadecimal id is always 16 characters plus NUL.
 bool reader_storage_book_id(const char* source_path, uint64_t* out_id,

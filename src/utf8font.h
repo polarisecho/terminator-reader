@@ -67,6 +67,10 @@ void utf8font_set_display_rotation(int angle, int native_w, int native_h);
 // Universal: draws a single glyph into buffer, dispatching to 1bpp or 4bpp based on mode callback.
 uint8_t utf8font_draw_glyph_buf(uint16_t cp, int x, int y,
                                 uint8_t* buf, int buf_w, int buf_h);
+// Draws a glyph over an existing 4bpp background. White source pixels leave
+// the background intact and antialiasing is blended toward it.
+uint8_t utf8font_draw_glyph_buf_blended(uint16_t cp, int x, int y,
+                                        uint8_t* buf, int buf_w, int buf_h);
 
 // Universal: draws a sentence into buffer, dispatching to 1bpp or 4bpp based on mode callback.
 void utf8font_drawSentance_buf(const char* str, int x, int y, int max_width, int line_height,

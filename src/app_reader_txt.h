@@ -31,9 +31,27 @@ struct ReaderTextStyleSpan {
     uint8_t reserved[3];
 };
 
+enum : uint8_t {
+    READER_DECORATION_UNDERLINE = 1,
+    READER_DECORATION_STRIKE = 2,
+    READER_DECORATION_OVERLINE = 4,
+    READER_DECORATION_HIGHLIGHT = 8,
+    READER_DECORATION_DASHED = 16,
+    READER_DECORATION_DOTTED = 32,
+};
+
+struct ReaderTextDecorationSpan {
+    uint32_t start_offset;
+    uint32_t end_offset;
+    uint8_t flags;
+    uint8_t reserved[3];
+};
+
 // Spans are owned by the document backend and must remain valid while the TXT
 // paginator is open. Passing nullptr/0 restores body-only layout.
 void reader_txt_set_style_spans(const ReaderTextStyleSpan* spans, int count);
+void reader_txt_set_decoration_spans(const ReaderTextDecorationSpan* spans,
+                                     int count);
 // Appends a chapter title to the footer of the next foreground render only.
 // Pre-rendered pages do not consume this label.
 void reader_txt_set_footer_chapter_once(const char* title);
