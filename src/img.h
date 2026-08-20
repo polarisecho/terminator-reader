@@ -21,6 +21,19 @@ void img_set_force_fullscreen(bool enabled);
 void img_set_target_rect(int x, int y, int width, int height);
 void img_clear_target_rect();
 
+// Optional cache namespace used by embedded previews. Gallery small/large
+// thumbnails use distinct namespaces so their fixed-size payloads never
+// invalidate each other. Pass nullptr/empty for normal full-page images.
+void img_set_cache_variant(const char* variant);
+// Cheap readiness probe for loading UI decisions. A valid-looking cache file
+// or a source-matched negative marker counts as ready; normal decode still
+// performs the full header validation.
+bool img_cache_ready(const char* img_path);
+// Remove the normal full-image cache plus both gallery thumbnail variants.
+bool img_clear_caches(const char* img_path);
+// Remove the complete small/large gallery thumbnail cache trees.
+bool img_clear_all_gallery_caches();
+
 // Restore the last cached orientation for this image. The payload itself is
 // still validated by img_show_*_cached() before display.
 bool img_restore_cached_rotation(FASTEPD& disp, const char* img_path);

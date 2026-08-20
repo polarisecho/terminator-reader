@@ -75,6 +75,8 @@ void reader_document_poll();
 
 int reader_document_current_page();
 int reader_document_total_pages();
+// Current EPUB cover/image-page source, or an empty string on text pages.
+const char* reader_document_current_image_path();
 uint32_t reader_document_reading_time_sec();
 uint64_t reader_document_total_reading_time_sec();
 

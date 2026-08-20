@@ -1,4 +1,5 @@
 #include "app_reader_txt.h"
+#include "app_settings.h"
 #include "app_reader.h"
 #include "utf8font.h"
 #include "FastEPD.h"
@@ -887,6 +888,42 @@ void reader_txt_skip_pre_render_once() {
 static int g_pre_rendered_page = -1;  // pCurrent 里是第几页
 static void draw_footer_time(bool advance_rotation, bool footer_warning);
 
+static void format_footer_center(char* out, size_t out_size) {
+    const int current = max(0, reader_document_current_page());
+    const int total = max(1, reader_document_total_pages());
+    const ReaderFooterCenterMode mode = app_settings_footer_center_mode();
+    if (mode == READER_FOOTER_CENTER_TOTAL_PAGES) {
+        snprintf(out, out_size, "%d / %d", current + 1, total);
+        return;
+    }
+    if (mode == READER_FOOTER_CENTER_TOTAL_PERCENT) {
+        const int percent = total <= 1 ? 100 : current * 100 / (total - 1);
+        snprintf(out, out_size, "%d%%", min(100, percent));
+        return;
+    }
+
+    // Chapter ranges use the navigation table when available. TXT and EPUBs
+    // without a TOC gracefully fall back to the whole document.
+    int start = 0, end = total;
+    const int toc_count = reader_document_toc_count();
+    for (int i = 0; i < toc_count; ++i) {
+        const int page = reader_document_toc_page(i);
+        if (page <= current && page >= start) start = page;
+        if (page > current && page < end) end = page;
+    }
+    if (end <= start) end = total;
+    const int chapter_total = max(1, end - start);
+    const int chapter_current = min(chapter_total - 1, max(0, current - start));
+    if (mode == READER_FOOTER_CENTER_CHAPTER_PAGES) {
+        snprintf(out, out_size, "%d / %d", chapter_current + 1,
+                 chapter_total);
+    } else {
+        const int percent = chapter_total <= 1
+            ? 100 : chapter_current * 100 / (chapter_total - 1);
+        snprintf(out, out_size, "%d%%", min(100, percent));
+    }
+}
+
 void reader_txt_set_external_page_callbacks(ReaderTxtExternalPageFn is_external,
                                             ReaderTxtExternalRenderFn render) {
     g_external_page = is_external;
@@ -947,6 +984,7 @@ static void pre_render_next_page() {
 
 static void turn_page(int new_page) {
     g_last_turn_ms = millis();
+    loading_ui_begin();
 
     g_cur_page = new_page;
     g_disp->setMode(BB_MODE_4BPP);
@@ -973,6 +1011,7 @@ static void turn_page(int new_page) {
         ? CLEAR_SLOW : (pre_render_hit ? CLEAR_FAST : CLEAR_NONE);
     g_disp->fullUpdate(clear_mode, false);
     g_disp->backupPlane();
+    loading_ui_end();
     if (pre_render_hit) g_footer_show_rtc = !g_footer_show_rtc;
     t2_btn_capture_end();
 
@@ -1086,6 +1125,7 @@ bool reader_txt_bookmark_jump(int slot) {
 // 重新显示当前页（从设置菜单等界面返回时调用）
 void reader_txt_show_current() {
     if (!g_disp || !g_txt_file || !g_page_offsets) return;
+    loading_ui_begin();
     t2_btn_capture_begin();
     g_disp->setMode(BB_MODE_4BPP);
     const bool external = is_external_page(g_cur_page);
@@ -1097,6 +1137,7 @@ void reader_txt_show_current() {
                            ? CLEAR_SLOW : CLEAR_NONE,
                        false);
     g_disp->backupPlane();
+    loading_ui_end();
     t2_btn_capture_end();
     // 恢复后重新预渲染下一页
     if (!app_is_shift() && !t2_btn_capture_pending()) pre_render_next_page();
@@ -1352,8 +1393,7 @@ void reader_txt_render() {
 
     utf8font_select_font(UTF8FONT_BODY);
     char pn[32];
-    snprintf(pn, sizeof(pn), "%d / %d", g_cur_page + 1 + g_page_number_offset,
-             (int)g_total_pages + g_page_number_offset);
+    format_footer_center(pn, sizeof(pn));
     char footer_source[320];
     if (!g_in_pre_render && g_footer_chapter_once[0]) {
         snprintf(footer_source, sizeof(footer_source), "%s %s", pn,
@@ -1419,14 +1459,18 @@ static void draw_footer_time(bool advance_rotation, bool footer_warning) {
     if (foot_y < g_y) foot_y = g_y;
 
     char ts[16];
-    if (g_footer_show_rtc) {
+    const ReaderFooterRightMode mode = app_settings_footer_right_mode();
+    const bool show_rtc = mode == READER_FOOTER_RIGHT_CLOCK ||
+        (mode == READER_FOOTER_RIGHT_ALTERNATE && g_footer_show_rtc);
+    if (show_rtc) {
         sysmode_format_rtc_time(ts, sizeof(ts));
     } else {
         const uint32_t sec = reader_document_reading_time_sec();
         snprintf(ts, sizeof(ts), "%uh%um", (unsigned)(sec / 3600),
                  (unsigned)((sec % 3600) / 60));
     }
-    if (advance_rotation) g_footer_show_rtc = !g_footer_show_rtc;
+    if (advance_rotation && mode == READER_FOOTER_RIGHT_ALTERNATE)
+        g_footer_show_rtc = !g_footer_show_rtc;
     const int tw = utf8font_measure_text(ts);
     sysmode_draw_footer_text(*g_disp, footer_warning, ts, scr_w - tw - 5,
                              foot_y, scr_w - 5, g_line_h);

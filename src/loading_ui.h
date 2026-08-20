@@ -7,6 +7,7 @@ enum LoadingUiKind {
     LOADING_UI_IMAGE_CACHE,
     LOADING_UI_BOOK_INDEX,
     LOADING_UI_INDEX_UPGRADE,
+    LOADING_UI_GALLERY_INDEX,
 };
 
 // Loading operations may be nested (for example, a bookshelf cover build

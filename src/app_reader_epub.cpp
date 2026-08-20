@@ -3,6 +3,7 @@
 #include "app_reader_txt.h"
 #include "epub_zip.h"
 #include "img.h"
+#include "app_image_set.h"
 #include "loading_ui.h"
 #include "FastEPD.h"
 #include "utf8font.h"
@@ -2613,8 +2614,7 @@ void extract_cover(EpubZipArchive& zip, const char* opf_path, const char* opf,
 
 bool draw_cover() {
     if (!g_epub_disp || !g_cover_path[0]) return false;
-    img_set_rotation(90);
-    img_set_force_linear_gray(true);
+    image_set_apply(g_cover_path, 90, true, true);
     g_epub_disp->setMode(BB_MODE_4BPP);
     g_epub_disp->fillScreen(0x0F);
     const char* ext = strrchr(g_cover_path, '.');
@@ -2642,8 +2642,7 @@ bool draw_epub_image_page(int page) {
     const int index = image_index_for_page(page);
     if (index < 0 || !g_epub_disp) return false;
     const char* path = g_image_entries[index].path;
-    img_set_rotation(90);
-    img_set_force_linear_gray(true);
+    image_set_apply(path, 90, true, true);
     g_epub_disp->setMode(BB_MODE_4BPP);
     g_epub_disp->fillScreen(0x0F);
     const char* ext = strrchr(path, '.');
@@ -2673,12 +2672,14 @@ bool draw_epub_image_page(int page) {
 
 void show_cover() {
     if (!g_epub_disp) return;
+    loading_ui_begin();
     g_epub_disp->setMode(BB_MODE_4BPP);
     g_epub_disp->fillScreen(0x0F);
-    if (!draw_cover()) return;
+    if (!draw_cover()) { loading_ui_end(); return; }
     loading_ui_take_shown();
     g_epub_disp->fullUpdate(CLEAR_SLOW, false);
     g_epub_disp->backupPlane();
+    loading_ui_end();
 }
 
 void write_epub_position() {
@@ -3361,6 +3362,11 @@ int reader_epub_current_page() {
 }
 int reader_epub_total_pages() {
     return reader_txt_total_pages() + (g_cover_path[0] ? 1 : 0);
+}
+const char* reader_epub_current_image_path() {
+    if (g_on_cover) return g_cover_path;
+    const int index = image_index_for_page(reader_txt_current_page());
+    return index >= 0 ? g_image_entries[index].path : "";
 }
 uint32_t reader_epub_reading_time_sec() {
     return reader_txt_reading_time_sec();

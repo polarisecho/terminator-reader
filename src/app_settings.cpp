@@ -1,0 +1,888 @@
+#include "app_settings.h"
+
+#include "FastEPD.h"
+#include "btn.h"
+#include "img.h"
+#include "power.h"
+#include "sysmode.h"
+#include "utf8font.h"
+#include <Arduino.h>
+#include <Preferences.h>
+#include <WebServer.h>
+#include <WiFi.h>
+#include <esp_wifi.h>
+#include <SD_MMC.h>
+#include <string.h>
+
+namespace {
+
+enum View : uint8_t {
+    VIEW_ROOT,
+    VIEW_NETWORK_TRANSFER,
+    VIEW_SYSTEM,
+    VIEW_WIFI,
+    VIEW_READER,
+    VIEW_FOOTER_RIGHT,
+    VIEW_FOOTER_CENTER,
+    VIEW_FONT,
+    VIEW_GALLERY,
+    VIEW_GALLERY_TYPE,
+    VIEW_GALLERY_GRAY,
+    VIEW_GALLERY_SIZE,
+    VIEW_FOLDER,
+    VIEW_MISC,
+};
+
+FASTEPD* g_disp = nullptr;
+Preferences g_prefs;
+WebServer g_server(80);
+bool g_prefs_ready = false;
+bool g_server_ready = false;
+bool g_routes_ready = false;
+bool g_wifi_driver_stopped = false;
+bool g_wifi_enabled = false;
+bool g_last_connected = false;
+bool g_wifi_display_dirty = false;
+uint32_t g_last_wifi_poll = 0;
+uint32_t g_wifi_entry_count = 0;
+int g_x = 0, g_y = 0, g_right = 0, g_line_h = 100;
+int g_select = 0, g_previous = 0, g_page = 0;
+int g_parent_select = 0;
+View g_view = VIEW_ROOT;
+
+ReaderFooterRightMode g_footer_right = READER_FOOTER_RIGHT_ALTERNATE;
+ReaderFooterCenterMode g_footer_center = READER_FOOTER_CENTER_TOTAL_PAGES;
+uint8_t g_font_pair = 0;
+uint8_t g_gallery_type = 0;
+bool g_gallery_show_filename = false;
+bool g_gallery_linear_gray = false;
+bool g_gallery_fullscreen = true;
+bool g_wifi_debug_pending = false;
+uint32_t g_wifi_debug_started = 0;
+
+bool station_connected() {
+    if (WiFi.status() != WL_CONNECTED) return false;
+    const IPAddress ip = WiFi.localIP();
+    return ip != IPAddress(0, 0, 0, 0);
+}
+
+static const char* const QR_192_168_4_1[] = {
+    // Version-1 QR for http://192.168.4.1. Generated once so Wi-Fi setup
+    // does not need a QR encoder (and its heap) on the device.
+    "111111100100101111111",
+    "100000101101001000001",
+    "101110100100101011101",
+    "101110101100001011101",
+    "101110100011101011101",
+    "100000101111001000001",
+    "111111101010101111111",
+    "000000000011100000000",
+    "111110111101010101010",
+    "101010000000100011111",
+    "111000110101001010110",
+    "000011011100000011100",
+    "011110111011000001001",
+    "000000001110010111101",
+    "111111101101101010110",
+    "100000100101110011100",
+    "101110101000110001010",
+    "101110101001111010100",
+    "101110101000011000100",
+    "100000101001101100100",
+    "111111101110111100010",
+};
+
+const char* title() {
+    switch (g_view) {
+        case VIEW_ROOT: return "设置";
+        case VIEW_NETWORK_TRANSFER: return "网络传输";
+        case VIEW_SYSTEM: return "系统设置";
+        case VIEW_WIFI: return "联网";
+        case VIEW_READER: return "阅读器设置";
+        case VIEW_FOOTER_RIGHT: return "下方显示 / 右下角";
+        case VIEW_FOOTER_CENTER: return "下方显示 / 中间";
+        case VIEW_FONT: return "阅读器字体";
+        case VIEW_GALLERY: return "图库设置";
+        case VIEW_GALLERY_TYPE: return "图库显示类型";
+        case VIEW_GALLERY_GRAY: return "图库默认类型";
+        case VIEW_GALLERY_SIZE: return "图库默认大小";
+        case VIEW_FOLDER: return "文件夹设置";
+        case VIEW_MISC: return "其他设置";
+    }
+    return "设置";
+}
+
+int item_count() {
+    switch (g_view) {
+        case VIEW_ROOT: return 6;
+        case VIEW_NETWORK_TRANSFER: return 1;
+        case VIEW_SYSTEM: return 3;
+        case VIEW_WIFI: return 1;
+        case VIEW_READER: return 4;
+        case VIEW_FOOTER_RIGHT: return 3;
+        case VIEW_FOOTER_CENTER: return 4;
+        case VIEW_FONT: return 3;
+        case VIEW_GALLERY: return 6;
+        case VIEW_GALLERY_TYPE: return 3;
+        case VIEW_GALLERY_GRAY: return 2;
+        case VIEW_GALLERY_SIZE: return 2;
+        case VIEW_FOLDER:
+        case VIEW_MISC: return 1;
+    }
+    return 1;
+}
+
+const char* item_text(int index, char* out, size_t out_size) {
+    out[0] = 0;
+    switch (g_view) {
+        case VIEW_ROOT: {
+            static const char* const v[] = {
+                "返回", "系统设置", "阅读器", "图库", "文件夹", "其他"
+            };
+            return v[index];
+        }
+        case VIEW_NETWORK_TRANSFER:
+            return "返回";
+        case VIEW_SYSTEM:
+            if (index == 0) return "返回";
+            if (index == 1) return "联网";
+            if (index == 2) {
+                snprintf(out, out_size, "自动省电（非调试建议开启）  [%s]",
+                         power_auto_sleep_enabled() ? "开" : "关");
+                return out;
+            }
+        case VIEW_WIFI:
+            return "返回";
+        case VIEW_READER: {
+            static const char* const v[] = {"返回", "下方显示 / 右下角", "下方显示 / 中间", "字体"};
+            return v[index];
+        }
+        case VIEW_FOOTER_RIGHT: {
+            static const char* const v[] = {"默认（时间/阅读时间轮换）", "时间", "阅读时间"};
+            snprintf(out, out_size, "[%c] %s", index == (int)g_footer_right ? 'x' : ' ', v[index]);
+            return out;
+        }
+        case VIEW_FOOTER_CENTER: {
+            static const char* const v[] = {"总页码", "章节内页码", "总百分比", "章节百分比"};
+            snprintf(out, out_size, "[%c] %s", index == (int)g_footer_center ? 'x' : ' ', v[index]);
+            return out;
+        }
+        case VIEW_FONT: {
+            static const char* const v[] = {"正文80 / 大字100", "正文60 / 大字80", "正文40 / 大字60"};
+            snprintf(out, out_size, "[%c] %s", index == g_font_pair ? 'x' : ' ', v[index]);
+            return out;
+        }
+        case VIEW_GALLERY:
+            if (index == 0) return "返回";
+            if (index == 1) return "显示类型";
+            if (index == 2) return "默认类型";
+            if (index == 3) return "默认大小";
+            if (index == 4) {
+                snprintf(out, out_size, "显示文件名  [%s]",
+                         g_gallery_show_filename ? "开" : "关");
+                return out;
+            }
+            return "清除图库缓存";
+        case VIEW_GALLERY_TYPE: {
+            static const char* const v[] = {"文字", "小图", "大图"};
+            snprintf(out, out_size, "[%c] %s", index == g_gallery_type ? 'x' : ' ', v[index]);
+            return out;
+        }
+        case VIEW_GALLERY_GRAY: {
+            static const char* const v[] = {"线性", "非线性色阶1"};
+            const int selected = g_gallery_linear_gray ? 0 : 1;
+            snprintf(out, out_size, "[%c] %s", index == selected ? 'x' : ' ', v[index]);
+            return out;
+        }
+        case VIEW_GALLERY_SIZE: {
+            static const char* const v[] = {"原大小", "全屏"};
+            const int selected = g_gallery_fullscreen ? 1 : 0;
+            snprintf(out, out_size, "[%c] %s", index == selected ? 'x' : ' ', v[index]);
+            return out;
+        }
+        case VIEW_FOLDER:
+        case VIEW_MISC: return "返回";
+    }
+    return "";
+}
+
+int rows_per_page() {
+    int rows = (g_disp->height() - g_y - 4 * g_line_h) / g_line_h;
+    return max(1, rows);
+}
+
+int row_y(int item) {
+    return g_y + g_line_h + g_line_h / 2 +
+           (item - g_page * rows_per_page()) * g_line_h;
+}
+int bar_w() { return g_line_h * 6 / 10; }
+int bar_x() { return g_x - bar_w() - 12; }
+bool choice_panel() {
+    return g_view == VIEW_FOOTER_RIGHT || g_view == VIEW_FOOTER_CENTER ||
+           g_view == VIEW_FONT || g_view == VIEW_GALLERY_TYPE ||
+           g_view == VIEW_GALLERY_GRAY || g_view == VIEW_GALLERY_SIZE;
+}
+View choice_parent() {
+    return (g_view == VIEW_GALLERY_TYPE || g_view == VIEW_GALLERY_GRAY ||
+            g_view == VIEW_GALLERY_SIZE)
+        ? VIEW_GALLERY : VIEW_READER;
+}
+int panel_x() { return g_x + 1250; }
+int panel_top() { return row_y(g_parent_select); }
+int selection_bar_x() {
+    return choice_panel() ? panel_x() - bar_w() - 12 : bar_x();
+}
+int selection_y(int item) {
+    return choice_panel() ? panel_top() + item * g_line_h : row_y(item);
+}
+void draw_bar(int item, uint8_t color) {
+    if (!choice_panel() && item / rows_per_page() != g_page) return;
+    const int x = selection_bar_x();
+    const int y = selection_y(item);
+    g_disp->fillRect(x, y, bar_w(), g_line_h * 4 / 5, color);
+    g_disp->fillRect(x + 4, y + 4, bar_w() - 8,
+                     g_line_h * 4 / 5 - 8, BBEP_WHITE);
+}
+
+void partial_logical_x(int x, int width) {
+    int start, end;
+    const int rot = g_disp->getRotation();
+    if (rot == 90 || rot == 270) {
+        start = g_disp->width() - x - width - 1;
+        end = g_disp->width() - x;
+    } else {
+        start = g_y;
+        end = g_disp->height() - 1;
+    }
+    g_disp->partialUpdate(false, max(0, start), max(start, end));
+}
+
+void draw_qr(int x, int y, int module) {
+    constexpr int side = 21;
+    g_disp->fillRect(x - 4 * module, y - 4 * module,
+                     (side + 8) * module, (side + 8) * module, BBEP_WHITE);
+    for (int r = 0; r < side; ++r)
+        for (int c = 0; c < side; ++c)
+            if (QR_192_168_4_1[r][c] == '1')
+                g_disp->fillRect(x + c * module, y + r * module,
+                                 module, module, BBEP_BLACK);
+}
+
+void render() {
+    const int w = g_disp->width(), h = g_disp->height();
+    uint8_t* buf = g_disp->currentBuffer();
+    const View active_view = g_view;
+    const bool panel = choice_panel();
+    if (panel) g_view = choice_parent();
+    utf8font_drawSingleLine_buf(title(), g_x, g_y, g_right, g_line_h,
+                                buf, w, h);
+    const int rows = rows_per_page();
+    const int first = g_page * rows;
+    const int end = min(item_count(), first + rows);
+    char line[160];
+    for (int i = first; i < end; ++i) {
+        const char* text = item_text(i, line, sizeof(line));
+        utf8font_drawSingleLine_buf(text, g_x, row_y(i), g_right,
+                                    g_line_h, buf, w, h);
+    }
+    if (panel) {
+        g_view = active_view;
+        const int count = item_count();
+        // A short rule visually attaches the parent item to its choices,
+        // matching the bookmark side-panel interaction.
+        const int connector_y = panel_top() + g_line_h * 2 / 5;
+        g_disp->fillRect(g_x + 850, connector_y,
+                         panel_x() - (g_x + 850) - 15, 4, BBEP_BLACK);
+        for (int i = 0; i < count; ++i) {
+            const char* text = item_text(i, line, sizeof(line));
+            utf8font_drawSingleLine_buf(text, panel_x(),
+                                        panel_top() + i * g_line_h,
+                                        g_right, g_line_h, buf, w, h);
+        }
+    }
+
+    if (g_view == VIEW_WIFI && g_wifi_enabled) {
+        const int info_x = g_x;
+        const int info_y = row_y(0) + 2 * g_line_h;
+        char status[64];
+        snprintf(status, sizeof(status), "连接状态：%s",
+                 station_connected() ? "已连接" : "未连接");
+        utf8font_drawSingleLine_buf(status, info_x, info_y, g_right,
+                                    g_line_h, buf, w, h);
+        char connected_wifi[128];
+        const String active_ssid = station_connected() ? WiFi.SSID() : String();
+        snprintf(connected_wifi, sizeof(connected_wifi), "连接WIFI：%s",
+                 active_ssid.length() ? active_ssid.c_str() : "--");
+        utf8font_drawSingleLine_buf(connected_wifi, info_x,
+                                    info_y + g_line_h, g_right, g_line_h,
+                                    buf, w, h);
+        utf8font_drawSingleLine_buf("手机连接热点：Terminator-V2", info_x,
+                                    info_y + 2 * g_line_h, g_right, g_line_h,
+                                    buf, w, h);
+        utf8font_drawSingleLine_buf("http://192.168.4.1", info_x,
+                                    info_y + 3 * g_line_h, g_right, g_line_h,
+                                    buf, w, h);
+        draw_qr(info_x + 170, info_y + 5 * g_line_h, 12);
+    }
+    if (g_view == VIEW_NETWORK_TRANSFER) {
+        const int info_x = g_x;
+        const int info_y = row_y(0) + 2 * g_line_h;
+        const bool connected = station_connected();
+        char line[160];
+        snprintf(line, sizeof(line), "网络状态：%s",
+                 connected ? "已连接" : "未连接");
+        utf8font_drawSingleLine_buf(line, info_x, info_y, g_right,
+                                    g_line_h, buf, w, h);
+        const String ssid = connected ? WiFi.SSID() : String();
+        snprintf(line, sizeof(line), "WIFI名称：%s",
+                 ssid.length() ? ssid.c_str() : "--");
+        utf8font_drawSingleLine_buf(line, info_x, info_y + g_line_h,
+                                    g_right, g_line_h, buf, w, h);
+        const IPAddress ip = connected ? WiFi.localIP()
+                                       : IPAddress(0, 0, 0, 0);
+        snprintf(line, sizeof(line), "IP：%s", ip.toString().c_str());
+        utf8font_drawSingleLine_buf(line, info_x, info_y + 2 * g_line_h,
+                                    g_right, g_line_h, buf, w, h);
+    }
+    if (g_view == VIEW_FOLDER || g_view == VIEW_MISC) {
+        utf8font_drawSingleLine_buf("暂无设置", g_x + 700, g_y + g_line_h,
+                                    g_right, g_line_h, buf, w, h);
+    }
+    if (g_view == VIEW_GALLERY ||
+        (panel && active_view == VIEW_GALLERY_TYPE)) {
+        utf8font_drawSingleLine_buf("当前图库目录：/img", g_x + 700,
+                                    g_y + g_line_h, g_right, g_line_h,
+                                    buf, w, h);
+    }
+    if (active_view == VIEW_FONT) {
+        utf8font_drawSingleLine_buf("下次打开书籍时生效并按需重建索引",
+                                    g_x, h - 2 * g_line_h, g_right,
+                                    g_line_h, buf, w, h);
+    }
+
+    const int footer_y = h - g_line_h - 5;
+    const int mv = sysmode_read_battery_mv();
+    char battery[16], time_text[16], page[32];
+    sysmode_format_footer_battery(battery, sizeof(battery), mv);
+    sysmode_format_rtc_time(time_text, sizeof(time_text));
+    const int pages = max(1, (item_count() + rows - 1) / rows);
+    snprintf(page, sizeof(page), "%d/%d页", g_page + 1, pages);
+    const bool warning = sysmode_begin_footer_warning(*g_disp, footer_y, mv);
+    sysmode_draw_footer_text(*g_disp, warning, battery, 5, footer_y,
+                             g_right, g_line_h);
+    const int page_w = utf8font_measure_text(page);
+    sysmode_draw_footer_text(*g_disp, warning, page, (w - page_w) / 2,
+                             footer_y, w - 5, g_line_h);
+    const int time_w = utf8font_measure_text(time_text);
+    sysmode_draw_footer_text(*g_disp, warning, time_text, w - time_w - 5,
+                             footer_y, w - 5, g_line_h);
+}
+
+void refresh_full() {
+    if (!g_disp) return;
+    t2_btn_capture_begin();
+    g_disp->clearWhite(false);
+    g_disp->setMode(BB_MODE_1BPP);
+    render();
+    draw_bar(g_select, BBEP_BLACK);
+    g_previous = g_select;
+    g_disp->fullUpdate(false, false);
+    g_disp->backupPlane();
+    t2_btn_capture_end();
+}
+
+void refresh_selection() {
+    t2_btn_capture_begin();
+    g_disp->setMode(BB_MODE_1BPP);
+    draw_bar(g_previous, BBEP_WHITE);
+    draw_bar(g_select, BBEP_BLACK);
+    partial_logical_x(selection_bar_x(), bar_w() + 1);
+    t2_btn_capture_end();
+    g_previous = g_select;
+}
+
+void refresh_item_line(int item) {
+    if (item / rows_per_page() != g_page) return;
+    t2_btn_capture_begin();
+    g_disp->setMode(BB_MODE_1BPP);
+    g_disp->fillRect(g_x, row_y(item), g_right - g_x, g_line_h,
+                     BBEP_WHITE);
+    char line[160];
+    const char* value = item_text(item, line, sizeof(line));
+    utf8font_drawSingleLine_buf(value, g_x, row_y(item), g_right, g_line_h,
+                                g_disp->currentBuffer(), g_disp->width(),
+                                g_disp->height());
+    partial_logical_x(g_x, g_right - g_x);
+    t2_btn_capture_end();
+}
+
+void refresh_radio_marks(int choices) {
+    t2_btn_capture_begin();
+    g_disp->setMode(BB_MODE_1BPP);
+    const int marker_w = utf8font_measure_text("[x]") + 10;
+    char line[160];
+    for (int i = 1; i <= choices; ++i) {
+        g_disp->fillRect(g_x, row_y(i), marker_w, g_line_h, BBEP_WHITE);
+        const char* value = item_text(i, line, sizeof(line));
+        char marker[5] = {};
+        memcpy(marker, value, min((size_t)3, strlen(value)));
+        utf8font_drawSingleLine_buf(marker, g_x, row_y(i), g_x + marker_w,
+                                    g_line_h, g_disp->currentBuffer(),
+                                    g_disp->width(), g_disp->height());
+    }
+    partial_logical_x(g_x, marker_w);
+    t2_btn_capture_end();
+}
+
+void refresh_wifi_area() {
+    t2_btn_capture_begin();
+    g_disp->setMode(BB_MODE_1BPP);
+    g_disp->fillRect(g_x, g_y + g_line_h, g_right - g_x,
+                     g_disp->height() - g_y - g_line_h, BBEP_WHITE);
+    render();
+    draw_bar(g_select, BBEP_BLACK);
+    partial_logical_x(g_x, g_right - g_x);
+    t2_btn_capture_end();
+}
+
+void set_view(View view) {
+    g_view = view;
+    g_select = g_previous = 0;
+    g_page = 0;
+    refresh_full();
+}
+
+void open_choice_panel(View view, int selected) {
+    g_parent_select = g_select;
+    g_view = view;
+    g_select = g_previous = max(0, min(item_count() - 1, selected));
+    g_page = 0;
+    t2_btn_capture_begin();
+    g_disp->setMode(BB_MODE_1BPP);
+    render();
+    draw_bar(g_select, BBEP_BLACK);
+    partial_logical_x(g_x + 850, g_right - (g_x + 850));
+    t2_btn_capture_end();
+}
+
+void close_choice_panel() {
+    const View parent = choice_parent();
+    const int left = g_x + 850;
+    t2_btn_capture_begin();
+    g_disp->setMode(BB_MODE_1BPP);
+    g_disp->fillRect(left, g_y + g_line_h,
+                     g_right - left,
+                     g_disp->height() - g_y - 2 * g_line_h,
+                     BBEP_WHITE);
+    partial_logical_x(left, g_right - left);
+    t2_btn_capture_end();
+    g_view = parent;
+    g_select = g_previous = g_parent_select;
+    g_page = 0;
+}
+
+void persist(const char* key, uint8_t value) {
+    if (g_prefs_ready) g_prefs.putUChar(key, value);
+}
+
+void save_wifi_credentials() {
+    if (!g_server.hasArg("ssid")) return;
+    String ssid = g_server.arg("ssid");
+    String password = g_server.arg("password");
+    ssid.trim();
+    if (!ssid.length()) return;
+    if (g_prefs_ready) {
+        g_prefs.putString("wifi_ssid", ssid);
+        g_prefs.putString("wifi_pass", password);
+    }
+    WiFi.begin(ssid.c_str(), password.c_str());
+}
+
+void start_wifi() {
+    if (g_server_ready) return;
+    ++g_wifi_entry_count;
+    if (g_wifi_driver_stopped) {
+        const esp_err_t err = esp_wifi_start();
+        if (err != ESP_OK) {
+            Serial.printf("settings: WiFi radio restart failed=%d\n", (int)err);
+            return;
+        }
+        g_wifi_driver_stopped = false;
+    }
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.softAP("Terminator-V2");
+    if (g_prefs_ready) {
+        const String ssid = g_prefs.getString("wifi_ssid", "");
+        const String password = g_prefs.getString("wifi_pass", "");
+        if (ssid.length()) WiFi.begin(ssid.c_str(), password.c_str());
+    }
+    if (!g_routes_ready) {
+    g_server.on("/", HTTP_GET, []() {
+        g_server.send(200, "text/html; charset=utf-8",
+            "<!doctype html><meta name=viewport content='width=device-width'>"
+            "<title>Terminator-V2 联网</title><h2>配置 Wi-Fi</h2>"
+            "<form method=post action=/save>Wi-Fi：<input name=ssid required><br><br>"
+            "密码：<input name=password type=password><br><br>"
+            "<button>保存并连接</button></form>"
+            "<p id=t>正在同步手机时间……</p>"
+            "<script>let d=new Date();fetch('/time?y='+d.getFullYear()+'&mo='+(d.getMonth()+1)"
+            "+'&d='+d.getDate()+'&h='+d.getHours()+'&mi='+d.getMinutes()+'&s='+d.getSeconds())"
+            ".then(r=>r.text()).then(x=>document.getElementById('t').textContent=x)"
+            ".catch(()=>document.getElementById('t').textContent='时间同步失败');</script>");
+    });
+    g_server.on("/time", HTTP_GET, []() {
+        const bool ok = g_server.hasArg("y") && g_server.hasArg("mo") &&
+            g_server.hasArg("d") && g_server.hasArg("h") &&
+            g_server.hasArg("mi") && g_server.hasArg("s") &&
+            sysmode_set_rtc_datetime(g_server.arg("y").toInt(),
+                                      g_server.arg("mo").toInt(),
+                                      g_server.arg("d").toInt(),
+                                      g_server.arg("h").toInt(),
+                                      g_server.arg("mi").toInt(),
+                                      g_server.arg("s").toInt());
+        if (ok) g_wifi_display_dirty = true;
+        g_server.send(ok ? 200 : 400, "text/plain; charset=utf-8",
+                      ok ? "时间已同步" : "时间同步失败");
+    });
+    g_server.on("/save", HTTP_POST, []() {
+        if (!g_server.hasArg("ssid") || !g_server.arg("ssid").length()) {
+            g_server.send(400, "text/html; charset=utf-8",
+                          "<meta name=viewport content='width=device-width'>Wi-Fi名称不能为空。"
+                          "<br><a href='/'>返回</a>");
+            return;
+        }
+        save_wifi_credentials();
+        const uint32_t started = millis();
+        while (!station_connected() &&
+               (uint32_t)(millis() - started) < 15000) delay(100);
+        const bool connected = station_connected();
+        g_last_connected = connected;
+        g_wifi_display_dirty = true;
+        g_server.send(connected ? 200 : 408, "text/html; charset=utf-8",
+                      connected
+                        ? "<meta name=viewport content='width=device-width'><h2>连接成功</h2>"
+                          "Wi-Fi已连接，配置已保存。<br><a href='/'>返回</a>"
+                        : "<meta name=viewport content='width=device-width'><h2>连接超时</h2>"
+                          "请检查Wi-Fi名称和密码后重试。<br><a href='/'>返回</a>");
+    });
+    const char* const probes[] = {
+        "/favicon.ico", "/generate_204", "/gen_204",
+        "/hotspot-detect.html", "/ncsi.txt", "/connecttest.txt",
+        "/redirect", "/library/test/success.html", "/canonical.html",
+        "/success.txt", "/apple-touch-icon.png",
+        "/apple-touch-icon-precomposed.png"
+    };
+    for (const char* path : probes) {
+        g_server.on(path, HTTP_ANY, []() {
+            g_server.sendHeader("Location", "/");
+            g_server.send(302, "text/plain", "");
+        });
+    }
+    g_server.onNotFound([]() {
+        g_server.sendHeader("Location", "/");
+        g_server.send(302, "text/plain", "");
+    });
+    g_routes_ready = true;
+    }
+    g_server.begin();
+    g_server_ready = true;
+    g_last_connected = station_connected();
+    g_wifi_display_dirty = false;
+    g_wifi_debug_pending = true;
+    g_wifi_debug_started = millis();
+}
+
+void start_saved_station() {
+    if (g_wifi_driver_stopped) {
+        const esp_err_t err = esp_wifi_start();
+        if (err != ESP_OK) {
+            Serial.printf("network: WiFi radio restart failed=%d\n", (int)err);
+            return;
+        }
+        g_wifi_driver_stopped = false;
+    }
+    WiFi.mode(WIFI_STA);
+    String ssid, password;
+    if (g_prefs_ready) {
+        ssid = g_prefs.getString("wifi_ssid", "");
+        password = g_prefs.getString("wifi_pass", "");
+    }
+    if (ssid.length()) WiFi.begin(ssid.c_str(), password.c_str());
+    g_wifi_enabled = true;
+    g_last_connected = station_connected();
+    g_wifi_display_dirty = false;
+    const IPAddress sta_ip = WiFi.localIP();
+    Serial.printf(
+        "NETWORK DEBUG status=%d connected=%d sta_ip=%s saved_ssid=%s\n",
+        (int)WiFi.status(), g_last_connected ? 1 : 0,
+        sta_ip.toString().c_str(), ssid.c_str());
+}
+
+void stop_wifi() {
+    if (g_server_ready) {
+        g_server.stop();
+        g_server_ready = false;
+    }
+    // Stop the radio but keep Arduino's low-level netif objects allocated.
+    // Full deinit/reinit on this core can leave duplicate callbacks and fail
+    // with "netstack cb reg failed" on the next entry.
+    WiFi.disconnect(false, false);
+    WiFi.softAPdisconnect(true);
+    const esp_err_t stop_err = esp_wifi_stop();
+    g_wifi_driver_stopped = stop_err == ESP_OK;
+    if (!g_wifi_driver_stopped)
+        Serial.printf("settings: WiFi radio stop failed=%d\n", (int)stop_err);
+    g_wifi_enabled = false;
+}
+
+View parent_view() {
+    switch (g_view) {
+        case VIEW_NETWORK_TRANSFER: return VIEW_ROOT;
+        case VIEW_SYSTEM: return VIEW_ROOT;
+        case VIEW_WIFI: return VIEW_SYSTEM;
+        case VIEW_READER: return VIEW_ROOT;
+        case VIEW_FOOTER_RIGHT:
+        case VIEW_FOOTER_CENTER:
+        case VIEW_FONT: return VIEW_READER;
+        case VIEW_GALLERY: return VIEW_ROOT;
+        case VIEW_GALLERY_TYPE:
+        case VIEW_GALLERY_GRAY:
+        case VIEW_GALLERY_SIZE: return VIEW_GALLERY;
+        case VIEW_FOLDER:
+        case VIEW_MISC: return VIEW_ROOT;
+        case VIEW_ROOT: return VIEW_ROOT;
+    }
+    return VIEW_ROOT;
+}
+
+} // namespace
+
+void app_settings_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
+    g_disp = &disp; g_x = x; g_y = y; g_right = max_w; g_line_h = line_h;
+    g_prefs_ready = g_prefs.begin("reader", false);
+    if (g_prefs_ready) {
+        g_footer_right = (ReaderFooterRightMode)min(2, (int)g_prefs.getUChar("foot_right", 0));
+        g_footer_center = (ReaderFooterCenterMode)min(3, (int)g_prefs.getUChar("foot_center", 0));
+        g_font_pair = min(2, (int)g_prefs.getUChar("font_pair", 0));
+        g_gallery_type = min(2, (int)g_prefs.getUChar("gallery_type", 0));
+        g_gallery_show_filename = g_prefs.getBool("gallery_name", false);
+        g_gallery_linear_gray = g_prefs.getBool("gallery_linear", false);
+        g_gallery_fullscreen = g_prefs.getBool("gallery_full", true);
+        power_set_auto_sleep_enabled(g_prefs.getBool("auto_sleep", true));
+    }
+    g_wifi_enabled = false;
+}
+
+void app_settings_open() { set_view(VIEW_ROOT); }
+void app_network_transfer_open() {
+    g_view = VIEW_NETWORK_TRANSFER;
+    g_select = g_previous = g_page = 0;
+    start_saved_station();
+    refresh_full();
+}
+void app_settings_close() {
+    if (g_server_ready || g_wifi_enabled) stop_wifi();
+    g_view = VIEW_ROOT; g_select = g_previous = g_page = 0;
+}
+
+void app_settings_move_selection(int delta) {
+    const int count = item_count();
+    if (!delta || count <= 1) return;
+    const int old_page = g_page;
+    g_previous = g_select;
+    g_select = (g_select + delta) % count;
+    if (g_select < 0) g_select += count;
+    g_page = g_select / rows_per_page();
+    if (g_page != old_page) refresh_full(); else refresh_selection();
+}
+
+void app_settings_select_prev(bool page_only) {
+    if (!page_only) { app_settings_move_selection(-1); return; }
+    const int rows = rows_per_page();
+    app_settings_move_selection(-rows);
+}
+void app_settings_select_next(bool page_only) {
+    if (!page_only) { app_settings_move_selection(1); return; }
+    const int rows = rows_per_page();
+    app_settings_move_selection(rows);
+}
+
+bool app_settings_back() {
+    if (g_view == VIEW_ROOT) return true;
+    if (g_view == VIEW_NETWORK_TRANSFER) {
+        stop_wifi();
+        return true;
+    }
+    if (choice_panel()) {
+        close_choice_panel();
+        return false;
+    }
+    if (g_view == VIEW_WIFI) stop_wifi();
+    set_view(parent_view());
+    return false;
+}
+
+bool app_settings_enter() {
+    switch (g_view) {
+        case VIEW_NETWORK_TRANSFER:
+            stop_wifi();
+            return true;
+        case VIEW_ROOT:
+            if (g_select == 0) return true;
+            if (g_select == 1) set_view(VIEW_SYSTEM);
+            else if (g_select == 2) set_view(VIEW_READER);
+            else if (g_select == 3) set_view(VIEW_GALLERY);
+            else if (g_select == 4) set_view(VIEW_FOLDER);
+            else set_view(VIEW_MISC);
+            break;
+        case VIEW_SYSTEM:
+            if (g_select == 0) set_view(VIEW_ROOT);
+            else if (g_select == 1) {
+                g_wifi_enabled = true;
+                start_wifi();
+                set_view(VIEW_WIFI);
+            } else {
+                power_set_auto_sleep_enabled(!power_auto_sleep_enabled());
+                if (g_prefs_ready) g_prefs.putBool("auto_sleep", power_auto_sleep_enabled());
+                refresh_item_line(2);
+            }
+            break;
+        case VIEW_WIFI:
+            stop_wifi();
+            set_view(VIEW_SYSTEM);
+            break;
+        case VIEW_READER:
+            if (g_select == 0) set_view(VIEW_ROOT);
+            else if (g_select == 1)
+                open_choice_panel(VIEW_FOOTER_RIGHT, (int)g_footer_right);
+            else if (g_select == 2)
+                open_choice_panel(VIEW_FOOTER_CENTER, (int)g_footer_center);
+            else open_choice_panel(VIEW_FONT, g_font_pair);
+            break;
+        case VIEW_FOOTER_RIGHT:
+            g_footer_right = (ReaderFooterRightMode)g_select;
+            persist("foot_right", g_select);
+            close_choice_panel();
+            break;
+        case VIEW_FOOTER_CENTER:
+            g_footer_center = (ReaderFooterCenterMode)g_select;
+            persist("foot_center", g_select);
+            close_choice_panel();
+            break;
+        case VIEW_FONT:
+            g_font_pair = g_select;
+            persist("font_pair", g_select);
+            close_choice_panel();
+            break;
+        case VIEW_GALLERY:
+            if (g_select == 0) set_view(VIEW_ROOT);
+            else if (g_select == 1)
+                open_choice_panel(VIEW_GALLERY_TYPE, g_gallery_type);
+            else if (g_select == 2)
+                open_choice_panel(VIEW_GALLERY_GRAY,
+                                  g_gallery_linear_gray ? 0 : 1);
+            else if (g_select == 3)
+                open_choice_panel(VIEW_GALLERY_SIZE,
+                                  g_gallery_fullscreen ? 1 : 0);
+            else if (g_select == 4) {
+                g_gallery_show_filename = !g_gallery_show_filename;
+                if (g_prefs_ready)
+                    g_prefs.putBool("gallery_name", g_gallery_show_filename);
+                refresh_item_line(4);
+            } else {
+                img_clear_all_gallery_caches();
+                refresh_item_line(5);
+            }
+            break;
+        case VIEW_GALLERY_TYPE:
+            g_gallery_type = g_select;
+            persist("gallery_type", g_select);
+            close_choice_panel();
+            break;
+        case VIEW_GALLERY_GRAY:
+            g_gallery_linear_gray = g_select == 0;
+            if (g_prefs_ready)
+                g_prefs.putBool("gallery_linear", g_gallery_linear_gray);
+            img_clear_all_gallery_caches();
+            close_choice_panel();
+            break;
+        case VIEW_GALLERY_SIZE:
+            g_gallery_fullscreen = g_select == 1;
+            if (g_prefs_ready)
+                g_prefs.putBool("gallery_full", g_gallery_fullscreen);
+            close_choice_panel();
+            break;
+        case VIEW_FOLDER:
+        case VIEW_MISC: set_view(VIEW_ROOT); break;
+    }
+    return false;
+}
+
+void app_settings_poll() {
+    if (g_wifi_enabled) power_note_activity();
+    if (g_server_ready) {
+        // The configuration portal must remain reachable while a phone is
+        // entering credentials. Wi-Fi is an explicit awake state; normal
+        // automatic sleep resumes as soon as the switch is turned off.
+        power_note_activity();
+        g_server.handleClient();
+    }
+    if (!g_disp || !g_wifi_enabled ||
+        (g_view != VIEW_WIFI && g_view != VIEW_NETWORK_TRANSFER)) return;
+    const uint32_t now = millis();
+    if ((uint32_t)(now - g_last_wifi_poll) < 1000) return;
+    g_last_wifi_poll = now;
+    const bool connected = station_connected();
+    if (g_view == VIEW_WIFI && g_wifi_debug_pending &&
+        (connected || (uint32_t)(now - g_wifi_debug_started) >= 15000)) {
+        const IPAddress sta_ip = WiFi.localIP();
+        const IPAddress ap_ip = WiFi.softAPIP();
+        Serial.printf(
+            "WIFI DEBUG entry=%lu mode=%d status=%d connected=%d "
+            "sta_ip=%s ap_ip=%s clients=%u ssid=%s\n",
+            (unsigned long)g_wifi_entry_count, (int)WiFi.getMode(),
+            (int)WiFi.status(), connected ? 1 : 0,
+            sta_ip.toString().c_str(), ap_ip.toString().c_str(),
+            (unsigned)WiFi.softAPgetStationNum(), WiFi.SSID().c_str());
+        g_wifi_debug_pending = false;
+    }
+    if (connected != g_last_connected || g_wifi_display_dirty) {
+        g_last_connected = connected;
+        g_wifi_display_dirty = false;
+        refresh_wifi_area();
+    }
+}
+
+ReaderFooterRightMode app_settings_footer_right_mode() { return g_footer_right; }
+ReaderFooterCenterMode app_settings_footer_center_mode() { return g_footer_center; }
+int app_settings_reader_body_font_size() { static const int v[] = {80, 60, 40}; return v[g_font_pair]; }
+int app_settings_reader_heading_font_size() { static const int v[] = {100, 80, 60}; return v[g_font_pair]; }
+int app_settings_gallery_display_type() { return g_gallery_type; }
+bool app_settings_gallery_show_filename() { return g_gallery_show_filename; }
+bool app_settings_gallery_default_linear_gray() { return g_gallery_linear_gray; }
+bool app_settings_gallery_default_fullscreen() { return g_gallery_fullscreen; }
+
+bool app_settings_apply_reader_fonts() {
+    const int body = app_settings_reader_body_font_size();
+    const int heading = app_settings_reader_heading_font_size();
+    if (utf8font_font_height(UTF8FONT_BODY) == body &&
+        utf8font_font_height(UTF8FONT_HEADING) == heading) return true;
+    char body_idx[64], body_fnt[64], heading_idx[64], heading_fnt[64];
+    snprintf(body_idx, sizeof(body_idx), "/sdcard/font/default_font_%d.fdx", body);
+    snprintf(body_fnt, sizeof(body_fnt), "/sdcard/font/default_font_%d.fnt", body);
+    snprintf(heading_idx, sizeof(heading_idx), "/sdcard/font/default_font_%d.fdx", heading);
+    snprintf(heading_fnt, sizeof(heading_fnt), "/sdcard/font/default_font_%d.fnt", heading);
+    if (!SD_MMC.exists(body_idx + 7) || !SD_MMC.exists(body_fnt + 7) ||
+        !SD_MMC.exists(heading_idx + 7) || !SD_MMC.exists(heading_fnt + 7)) {
+        Serial.printf("settings: reader font files missing %d/%d\n", body, heading);
+        return false;
+    }
+    if (!utf8font_init(body_idx, body_fnt)) return false;
+    if (!utf8font_load_font(UTF8FONT_HEADING, heading_idx, heading_fnt)) {
+        Serial.printf("settings: heading font load failed %d\n", heading);
+        return false;
+    }
+    utf8font_select_font(UTF8FONT_BODY);
+    Serial.printf("settings: reader fonts applied %d/%d\n", body, heading);
+    return true;
+}

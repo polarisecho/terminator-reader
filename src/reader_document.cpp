@@ -425,6 +425,11 @@ int reader_document_current_page() {
 int reader_document_total_pages() {
     return g_backend ? g_backend->total_pages() : 0;
 }
+
+const char* reader_document_current_image_path() {
+    return g_type == READER_DOCUMENT_EPUB
+        ? reader_epub_current_image_path() : "";
+}
 uint32_t reader_document_reading_time_sec() {
     return (uint32_t)session_reading_seconds(reading_clock_seconds());
 }

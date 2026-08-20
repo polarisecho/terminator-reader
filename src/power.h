@@ -18,3 +18,9 @@ void power_request_light_sleep();
 // Call from the main loop after input/application processing. Returns true
 // only after the CPU has just resumed from light sleep.
 bool power_manager_poll();
+
+// Runtime setting layered on top of READER_ENABLE_LIGHT_SLEEP. Turning this
+// off is useful while debugging over USB; the compile-time switch remains the
+// hard upper bound.
+void power_set_auto_sleep_enabled(bool enabled);
+bool power_auto_sleep_enabled();

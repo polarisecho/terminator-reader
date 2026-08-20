@@ -9,9 +9,9 @@ static FASTEPD* g_launcher_disp = nullptr;
 static int g_launcher_selected = 0;
 static bool g_launcher_first_show = true;
 
-static constexpr int kIconSize = 400;
-static constexpr int kItemHeight = 440;
-static constexpr int kItemGap = 55;
+static constexpr int kIconSizeMax = 400;
+static constexpr int kItemHeightMax = 440;
+static constexpr int kItemGap = 35;
 static constexpr int kItemWidth = 1220;
 static constexpr int kSelectionLineWidth = 6;
 
@@ -19,29 +19,43 @@ static const char* const kLauncherLabels[APP_LAUNCHER_COUNT] = {
     "阅读器",
     "图库",
     "文件夹",
+    "网络传输",
     "设置",
 };
+
+static int launcher_item_height(FASTEPD& disp) {
+    // Keep a footer row plus breathing room on the shorter logical side.
+    const int available = max(1, disp.height() - 220 -
+                                  (APP_LAUNCHER_COUNT - 1) * kItemGap);
+    return min(kItemHeightMax, max(120, available / APP_LAUNCHER_COUNT));
+}
+
+static int launcher_icon_size(FASTEPD& disp) {
+    return min(kIconSizeMax, max(80, launcher_item_height(disp) - 40));
+}
 
 static int launcher_item_x(FASTEPD& disp) {
     return (disp.width() - kItemWidth) / 2;
 }
 
 static int launcher_first_y(FASTEPD& disp) {
-    const int total_h = APP_LAUNCHER_COUNT * kItemHeight +
+    const int total_h = APP_LAUNCHER_COUNT * launcher_item_height(disp) +
                         (APP_LAUNCHER_COUNT - 1) * kItemGap;
     return (disp.height() - total_h) / 2;
 }
 
 static int launcher_item_y(FASTEPD& disp, int item) {
-    return launcher_first_y(disp) + item * (kItemHeight + kItemGap);
+    return launcher_first_y(disp) +
+           item * (launcher_item_height(disp) + kItemGap);
 }
 
 static void draw_selection_frame(FASTEPD& disp, int item, uint8_t color) {
     const int x = launcher_item_x(disp);
     const int y = launcher_item_y(disp, item);
+    const int item_h = launcher_item_height(disp);
     for (int inset = 0; inset < kSelectionLineWidth; ++inset) {
         disp.drawRect(x + inset, y + inset,
-                      kItemWidth - inset * 2, kItemHeight - inset * 2,
+                      kItemWidth - inset * 2, item_h - inset * 2,
                       color);
     }
 }
@@ -65,7 +79,7 @@ static void refresh_selection(int previous, int current) {
         const int previous_y = launcher_item_y(disp, previous);
         const int current_y = launcher_item_y(disp, current);
         start = min(previous_y, current_y);
-        end = max(previous_y, current_y) + kItemHeight - 1;
+        end = max(previous_y, current_y) + launcher_item_height(disp) - 1;
     }
     disp.partialUpdate(false, start, end);
     t2_btn_capture_end();
@@ -82,12 +96,14 @@ static void draw_launcher() {
     const int screen_h = disp.height();
     const int item_x = launcher_item_x(disp);
     const int first_y = launcher_first_y(disp);
-    const int padding = (kItemHeight - kIconSize) / 2;
+    const int item_h = launcher_item_height(disp);
+    const int icon_size = launcher_icon_size(disp);
+    const int padding = (item_h - icon_size) / 2;
     const FontIndexHeader* font = utf8font_header();
     const int font_h = font ? font->glyph_height : 100;
 
     for (int i = 0; i < APP_LAUNCHER_COUNT; ++i) {
-        const int y = first_y + i * (kItemHeight + kItemGap);
+        const int y = first_y + i * (item_h + kItemGap);
         const bool selected = i == g_launcher_selected;
 
         if (selected) {
@@ -98,10 +114,10 @@ static void draw_launcher() {
 
         const int icon_x = item_x + padding;
         const int icon_y = y + padding;
-        disp.drawRect(icon_x, icon_y, kIconSize, kIconSize, BBEP_BLACK);
+        disp.drawRect(icon_x, icon_y, icon_size, icon_size, BBEP_BLACK);
 
-        const int text_x = icon_x + kIconSize + 90;
-        const int text_y = y + (kItemHeight - font_h) / 2;
+        const int text_x = icon_x + icon_size + 90;
+        const int text_y = y + (item_h - font_h) / 2;
         utf8font_drawSentance_buf(kLauncherLabels[i], text_x, text_y,
                                   item_x + kItemWidth - 40, font_h,
                                   disp.currentBuffer(), screen_w, screen_h);

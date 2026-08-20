@@ -11,6 +11,7 @@ constexpr uint32_t IDLE_SLEEP_MS = 10000;
 
 bool g_initialized = false;
 bool g_immediate_sleep = false;
+bool g_auto_sleep_enabled = true;
 uint32_t g_last_activity_ms = 0;
 
 } // namespace
@@ -55,14 +56,23 @@ void power_request_light_sleep() {
 #if !READER_ENABLE_LIGHT_SLEEP
     return;
 #endif
-    if (g_initialized) g_immediate_sleep = true;
+    if (g_initialized && g_auto_sleep_enabled) g_immediate_sleep = true;
 }
+
+void power_set_auto_sleep_enabled(bool enabled) {
+    g_auto_sleep_enabled = enabled;
+    g_immediate_sleep = false;
+    g_last_activity_ms = millis();
+    Serial.printf("sleep: runtime auto=%d\n", enabled ? 1 : 0);
+}
+
+bool power_auto_sleep_enabled() { return g_auto_sleep_enabled; }
 
 bool power_manager_poll() {
 #if !READER_ENABLE_LIGHT_SLEEP
     return false;
 #endif
-    if (!g_initialized) return false;
+    if (!g_initialized || !g_auto_sleep_enabled) return false;
 
     const uint32_t now = millis();
     const bool idle_due = (uint32_t)(now - g_last_activity_ms) >= IDLE_SLEEP_MS;

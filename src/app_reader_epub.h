@@ -30,6 +30,7 @@ void reader_epub_save_progress();
 
 int reader_epub_current_page();
 int reader_epub_total_pages();
+const char* reader_epub_current_image_path();
 uint32_t reader_epub_reading_time_sec();
 
 int reader_epub_bookmark_page(int slot);

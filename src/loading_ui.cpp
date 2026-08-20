@@ -23,6 +23,7 @@ const char* title_for(LoadingUiKind kind) {
         case LOADING_UI_IMAGE_CACHE: return "正在生成图片缓存";
         case LOADING_UI_BOOK_INDEX:  return "正在生成索引";
         case LOADING_UI_INDEX_UPGRADE: return "索引升级中";
+        case LOADING_UI_GALLERY_INDEX: return "正在生成图库缩略图";
     }
     return "正在加载";
 }

@@ -22,6 +22,7 @@ static bool g_force_fullscreen = true;
 static bool g_target_rect_enabled = false;
 static int g_target_x = 0, g_target_y = 0;
 static int g_target_w = 0, g_target_h = 0;
+static char g_cache_variant[32] = {};
 
 void img_set_rotation(int rot) {
     rot = ((rot % 360) + 360) % 360;
@@ -43,6 +44,12 @@ void img_set_target_rect(int x, int y, int width, int height) {
 }
 void img_clear_target_rect() {
     g_target_rect_enabled = false;
+}
+
+void img_set_cache_variant(const char* variant) {
+    if (!variant) variant = "";
+    strncpy(g_cache_variant, variant, sizeof(g_cache_variant) - 1);
+    g_cache_variant[sizeof(g_cache_variant) - 1] = 0;
 }
 
 namespace {
@@ -845,6 +852,7 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
 // ══════════════════════════════════════════════════�?
 
 #include <errno.h>
+#include <dirent.h>
 
 // Versioned cache header. Payload is a compact native-orientation 4bpp rect,
 // not a full framebuffer. Small images therefore use their original pixel
@@ -884,9 +892,9 @@ static const uint32_t TMP_FLAG_KNOWN = TMP_FLAG_NATIVE_RECT | TMP_FLAG_LINEAR_GR
 static const uint32_t TMP_DATA_OFFSET = 512U;
 static_assert(sizeof(TmpHdr) <= TMP_DATA_OFFSET, "cache header exceeds aligned block");
 
-static bool cache_rect_matches_target(const TmpHdr& hdr, int scr_w,
-                                      int scr_h, int rotation) {
-    if (!g_target_rect_enabled) return true;
+static bool current_target_native_rect(int scr_w, int scr_h, int rotation,
+                                       NativeRect* out) {
+    if (!out || !g_target_rect_enabled) return false;
     int x = g_target_x, y = g_target_y;
     int w = g_target_w, h = g_target_h;
     if (x < 0) { w += x; x = 0; }
@@ -909,16 +917,23 @@ static bool cache_rect_matches_target(const TmpHdr& hdr, int scr_w,
         target = {x, y, w, h, true};
         break;
     }
-    // Aspect-fit output may be smaller than the target, but it is always
-    // centered. Position-sensitive validation makes cached thumbnails safe
-    // when a book moves to a different shelf grid slot.
-    return abs((int)hdr.x * 2 + (int)hdr.w -
-               (target.x * 2 + target.w)) <= 2 &&
-           abs((int)hdr.y * 2 + (int)hdr.h -
-               (target.y * 2 + target.h)) <= 2 &&
-           hdr.x >= target.x && hdr.y >= target.y &&
-           (int)hdr.x + hdr.w <= target.x + target.w &&
-           (int)hdr.y + hdr.h <= target.y + target.h;
+    *out = target;
+    return true;
+}
+
+static bool cache_rect_matches_target(const TmpHdr& hdr, int scr_w,
+                                      int scr_h, int rotation) {
+    if (!g_target_rect_enabled) return true;
+    NativeRect target = {};
+    if (!current_target_native_rect(scr_w, scr_h, rotation, &target))
+        return false;
+    // Thumbnail payloads are position-independent. They can be centered in a
+    // gallery card or the image-settings preview at read time.
+    const bool fills_one_axis =
+        (abs((int)hdr.w - target.w) <= 2 && hdr.h <= target.h) ||
+        (abs((int)hdr.h - target.h) <= 2 && hdr.w <= target.w);
+    return fills_one_axis && hdr.w > 0 && hdr.h > 0 &&
+           hdr.w <= target.w && hdr.h <= target.h;
 }
 
 static inline uint8_t packed4_get(const uint8_t* row, int x) {
@@ -976,18 +991,44 @@ static void pack_native_row(uint8_t* out, const uint8_t* src,
     }
 }
 
+static void fill_native_white(uint8_t* canvas, int canvas_w,
+                              const NativeRect& box) {
+    const int pitch = (canvas_w + 1) / 2;
+    for (int y = box.y; y < box.y + box.h; ++y) {
+        uint8_t* row = canvas + (size_t)y * pitch;
+        for (int x = box.x; x < box.x + box.w; ++x)
+            packed4_set(row, x, 15);
+    }
+}
+
 static bool upscale_native_rect(uint8_t* canvas, int canvas_w, int canvas_h,
+                                int rotation, int logical_w, int logical_h,
                                 NativeRect* rect) {
     if (!g_force_fullscreen || !canvas || !rect || !rect->valid ||
         rect->w <= 0 || rect->h <= 0) return true;
 
+    NativeRect box = {0, 0, canvas_w, canvas_h, true};
+    if (g_target_rect_enabled) {
+        int x = max(0, g_target_x), y = max(0, g_target_y);
+        int w = min(g_target_w, logical_w - x);
+        int h = min(g_target_h, logical_h - y);
+        if (w <= 0 || h <= 0) return false;
+        switch (rotation) {
+            case 90:  box = {y, logical_w - x - w, h, w, true}; break;
+            case 180: box = {logical_w - x - w, logical_h - y - h,
+                             w, h, true}; break;
+            case 270: box = {logical_h - y - h, x, h, w, true}; break;
+            default:  box = {x, y, w, h, true}; break;
+        }
+    }
+
     int target_w, target_h;
-    if ((int64_t)canvas_w * rect->h <= (int64_t)canvas_h * rect->w) {
-        target_w = canvas_w;
-        target_h = (int)((int64_t)rect->h * canvas_w / rect->w);
+    if ((int64_t)box.w * rect->h <= (int64_t)box.h * rect->w) {
+        target_w = box.w;
+        target_h = (int)((int64_t)rect->h * box.w / rect->w);
     } else {
-        target_h = canvas_h;
-        target_w = (int)((int64_t)rect->w * canvas_h / rect->h);
+        target_h = box.h;
+        target_w = (int)((int64_t)rect->w * box.h / rect->h);
     }
     if (target_w <= rect->w && target_h <= rect->h) return true;
 
@@ -1012,9 +1053,10 @@ static bool upscale_native_rect(uint8_t* canvas, int canvas_w, int canvas_h,
     for (int x = 0; x < target_w; ++x)
         xmap[x] = (uint16_t)((int64_t)x * rect->w / target_w);
 
-    memset(canvas, 0xFF, (size_t)canvas_pitch * canvas_h);
-    const int target_x = (canvas_w - target_w) / 2;
-    const int target_y = (canvas_h - target_h) / 2;
+    if (g_target_rect_enabled) fill_native_white(canvas, canvas_w, box);
+    else memset(canvas, 0xFF, (size_t)canvas_pitch * canvas_h);
+    const int target_x = box.x + (box.w - target_w) / 2;
+    const int target_y = box.y + (box.h - target_h) / 2;
     for (int y = 0; y < target_h; ++y) {
         if ((y & 31) == 0) loading_ui_poll();
         const int sy = (int)((int64_t)y * rect->h / target_h);
@@ -1170,8 +1212,75 @@ static bool make_cache_path(const char* src, char* out, size_t out_sz) {
     const char* pre = "/sdcard/";
     size_t plen = strlen(pre);
     if (strncmp(src, pre, plen) != 0) return false;
-    int n = snprintf(out, out_sz, "/sdcard/temp/%s.tmp", src + plen);
+    int n = g_cache_variant[0]
+        ? snprintf(out, out_sz, "/sdcard/temp/%s/%s.tmp",
+                   g_cache_variant, src + plen)
+        : snprintf(out, out_sz, "/sdcard/temp/%s.tmp", src + plen);
     return n > 0 && (size_t)n < out_sz;
+}
+
+static bool remove_cache_file_for_variant(const char* source,
+                                          const char* variant) {
+    char saved[sizeof(g_cache_variant)];
+    strncpy(saved, g_cache_variant, sizeof(saved));
+    img_set_cache_variant(variant);
+    char path[544];
+    const bool made = make_cache_path(source, path, sizeof(path));
+    img_set_cache_variant(saved);
+    if (!made) return false;
+    bool removed = remove(path) == 0;
+    const size_t n = strlen(path);
+    if (n + 7 < sizeof(path)) {
+        memcpy(path + n, ".failed", 8);
+        removed = remove(path) == 0 || removed;
+    }
+    return removed;
+}
+
+bool img_clear_caches(const char* img_path) {
+    if (!img_path || !img_path[0]) return false;
+    bool removed = remove_cache_file_for_variant(img_path, nullptr);
+    removed = remove_cache_file_for_variant(img_path, "gallery-small") || removed;
+    removed = remove_cache_file_for_variant(img_path, "gallery-large") || removed;
+    Serial.printf("img: clear caches status=%d %s\n", removed ? 1 : 0,
+                  img_path);
+    return removed;
+}
+
+static bool remove_cache_tree(const char* path, const char* root) {
+    const size_t root_len = strlen(root);
+    if (strncmp(path, root, root_len) != 0 ||
+        (path[root_len] != 0 && path[root_len] != '/') ||
+        strcmp(path, root) == 0) return false;
+    struct stat st = {};
+    if (stat(path, &st) != 0) return errno == ENOENT;
+    if (!S_ISDIR(st.st_mode)) return remove(path) == 0;
+    DIR* dir = opendir(path);
+    if (!dir) return false;
+    bool ok = true;
+    for (dirent* entry = readdir(dir); entry; entry = readdir(dir)) {
+        if (strcmp(entry->d_name, ".") == 0 ||
+            strcmp(entry->d_name, "..") == 0) continue;
+        char child[640];
+        const int n = snprintf(child, sizeof(child), "%s/%s", path,
+                               entry->d_name);
+        if (n <= 0 || (size_t)n >= sizeof(child) ||
+            !remove_cache_tree(child, root)) ok = false;
+    }
+    closedir(dir);
+    return rmdir(path) == 0 && ok;
+}
+
+bool img_clear_all_gallery_caches() {
+    const bool small = remove_cache_tree("/sdcard/temp/gallery-small",
+                                         "/sdcard/temp");
+    const bool large = remove_cache_tree("/sdcard/temp/gallery-large",
+                                         "/sdcard/temp");
+    const bool full = remove_cache_tree("/sdcard/temp/img",
+                                        "/sdcard/temp");
+    Serial.printf("gallery: clear all caches small=%d large=%d full=%d\n",
+                  small ? 1 : 0, large ? 1 : 0, full ? 1 : 0);
+    return small || large || full;
 }
 
 static bool mkdir_p(const char* path);
@@ -1216,6 +1325,44 @@ static bool load_failure_marker(const char* img_path, const struct stat& source,
     Serial.printf("img: negative cache HIT err=%u %s\n",
                   (unsigned)marker.error, img_path);
     return true;
+}
+
+bool img_cache_ready(const char* img_path) {
+    if (!img_path || !img_path[0]) return false;
+    struct stat source = {};
+    if (stat(img_path, &source) != 0 || !S_ISREG(source.st_mode)) return true;
+    int error = 0;
+    if (load_failure_marker(img_path, source, &error)) return true;
+    char path[512];
+    struct stat cached = {};
+    if (!make_cache_path(img_path, path, sizeof(path)) ||
+        stat(path, &cached) != 0 || !S_ISREG(cached.st_mode)) return false;
+    FILE* file = fopen(path, "rb");
+    if (!file) return false;
+    TmpHdr hdr = {};
+    const bool read_ok = fread(&hdr, 1, sizeof(hdr), file) == sizeof(hdr);
+    fclose(file);
+    const bool linear_gray = img_path_uses_linear_gray(img_path);
+    const uint32_t expected_flags = TMP_FLAG_NATIVE_RECT |
+        (linear_gray ? TMP_FLAG_LINEAR_GRAY : 0U) |
+        (g_force_fullscreen ? TMP_FLAG_FULLSCREEN : 0U);
+    const bool valid_rotation = hdr.panel_rot == 0 || hdr.panel_rot == 90 ||
+                                hdr.panel_rot == 180 || hdr.panel_rot == 270;
+    const int logical_w = (hdr.panel_rot == 90 || hdr.panel_rot == 270)
+        ? hdr.canvas_h : hdr.canvas_w;
+    const int logical_h = (hdr.panel_rot == 90 || hdr.panel_rot == 270)
+        ? hdr.canvas_w : hdr.canvas_h;
+    return read_ok && hdr.magic == TMP_MAGIC && hdr.version == TMP_VERSION &&
+           hdr.header_size == sizeof(TmpHdr) &&
+           hdr.data_offset == TMP_DATA_OFFSET && hdr.bpp == 4 &&
+           hdr.flags == expected_flags &&
+           hdr.img_rot == (uint16_t)g_img_rotation && valid_rotation &&
+           hdr.source_size == (uint64_t)source.st_size &&
+           hdr.source_mtime == (int64_t)source.st_mtime &&
+           hdr.payload_size > 0 &&
+           (uint64_t)cached.st_size >= hdr.data_offset + hdr.payload_size &&
+           cache_rect_matches_target(hdr, logical_w, logical_h,
+                                     hdr.panel_rot);
 }
 
 static bool store_failure_marker(const char* img_path,
@@ -1363,7 +1510,16 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
             (uint32_t)hdr.y + hdr.h <= (uint32_t)native_h &&
             hdr.row_bytes == (uint16_t)((hdr.w + 1) / 2) &&
             hdr.payload_size == (uint32_t)hdr.row_bytes * hdr.h) {
-            NativeRect rect = {(int)hdr.x, (int)hdr.y, (int)hdr.w, (int)hdr.h, true};
+            NativeRect rect = {(int)hdr.x, (int)hdr.y,
+                               (int)hdr.w, (int)hdr.h, true};
+            if (g_target_rect_enabled) {
+                NativeRect target = {};
+                if (current_target_native_rect(scr_w, scr_h, rotation,
+                                               &target)) {
+                    rect.x = target.x + (target.w - rect.w) / 2;
+                    rect.y = target.y + (target.h - rect.h) / 2;
+                }
+            }
             ok = read_native_rect(fc, scr, native_w, rect);
         }
         fclose(fc);
@@ -1381,8 +1537,7 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
     // Embedded thumbnails are part of a larger page already being composed;
     // a full loading page would discard the menu around them. Their outer
     // bookshelf batch owns the cover-index UI when applicable.
-    if (!g_target_rect_enabled && have_source_stat &&
-        source_st.st_size > 1024 * 1024)
+    if (!g_target_rect_enabled && have_source_stat)
         loading_ui_promote(LOADING_UI_IMAGE_CACHE, img_path);
     uint32_t t1 = millis();
     if (!render_fn(disp, img_path)) {
@@ -1391,7 +1546,8 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
             store_failure_marker(img_path, source_st, g_last_image_error);
         return false;
     }
-    upscale_native_rect(scr, native_w, native_h, &g_last_render_rect);
+    upscale_native_rect(scr, native_w, native_h, rotation, scr_w, scr_h,
+                        &g_last_render_rect);
     uint32_t t_render = millis() - t1;
 
     // ── 3. 写缓�?──

@@ -281,6 +281,18 @@ uint64_t sysmode_rtc_timestamp() {
            static_cast<uint64_t>(now.minute) * 60ULL + now.second;
 }
 
+bool sysmode_set_rtc_datetime(int year, int month, int day,
+                              int hour, int minute, int second) {
+    if (!g_sys_rtc || year < 2000 || year > 2199 || month < 1 || month > 12 ||
+        day < 1 || day > 31 || hour < 0 || hour > 23 || minute < 0 ||
+        minute > 59 || second < 0 || second > 59) return false;
+    g_sys_rtc->setDateTime((uint16_t)year, (uint8_t)month, (uint8_t)day,
+                           (uint8_t)hour, (uint8_t)minute, (uint8_t)second);
+    Serial.printf("RTC: browser sync %04d-%02d-%02d %02d:%02d:%02d\n",
+                  year, month, day, hour, minute, second);
+    return true;
+}
+
 bool sysmode_begin_footer_warning(FASTEPD& disp, int footer_y, int mv) {
 #if READER_LOW_BATTERY_FOOTER_TEST
     const bool warning = true;

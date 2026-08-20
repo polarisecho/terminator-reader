@@ -6,6 +6,7 @@
 #include "reader_document.h"
 #include "sysmode.h"
 #include "power.h"
+#include "app_settings.h"
 
 FASTEPD epaper;
 PCF8563_Class rtc;
@@ -20,6 +21,7 @@ void loop() {
         sysmode_handle_btn();
         app_process_captured_buttons();
         reader_document_poll();
+        app_settings_poll();
         if (power_manager_poll()) {
             // Consume the wake button immediately while PCA9535 INT is still
             // asserted and the mechanical button is likely still held.

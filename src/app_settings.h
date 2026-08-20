@@ -1,0 +1,47 @@
+#pragma once
+
+#include <stdint.h>
+
+class FASTEPD;
+
+enum ReaderFooterRightMode : uint8_t {
+    READER_FOOTER_RIGHT_ALTERNATE = 0,
+    READER_FOOTER_RIGHT_CLOCK,
+    READER_FOOTER_RIGHT_READING_TIME,
+};
+
+enum ReaderFooterCenterMode : uint8_t {
+    READER_FOOTER_CENTER_TOTAL_PAGES = 0,
+    READER_FOOTER_CENTER_CHAPTER_PAGES,
+    READER_FOOTER_CENTER_TOTAL_PERCENT,
+    READER_FOOTER_CENTER_CHAPTER_PERCENT,
+};
+
+void app_settings_init(FASTEPD& disp, int x, int y, int max_w, int line_h);
+void app_settings_open();
+// Minimal launcher placeholder: connect with saved credentials and show
+// station status/IP without starting the configuration hotspot.
+void app_network_transfer_open();
+void app_settings_close();
+void app_settings_select_prev(bool page_only = false);
+void app_settings_select_next(bool page_only = false);
+void app_settings_move_selection(int delta);
+// Returns true when the explicit root "return" item requests the launcher.
+bool app_settings_enter();
+// Returns true when the settings root requests returning to the launcher.
+bool app_settings_back();
+void app_settings_poll();
+
+ReaderFooterRightMode app_settings_footer_right_mode();
+ReaderFooterCenterMode app_settings_footer_center_mode();
+int app_settings_reader_body_font_size();
+int app_settings_reader_heading_font_size();
+int app_settings_gallery_display_type(); // 0=text, 1=small, 2=large
+bool app_settings_gallery_show_filename();
+// Default gray mapping for gallery thumbnails and images without a per-image
+// override. false=nonlinear gray scale 1, true=linear.
+bool app_settings_gallery_default_linear_gray();
+bool app_settings_gallery_default_fullscreen();
+// Loads the selected reader font pair just before a document is opened.
+// Existing page indexes carry a font-size signature and rebuild lazily.
+bool app_settings_apply_reader_fonts();

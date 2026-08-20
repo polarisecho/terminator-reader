@@ -2,9 +2,12 @@
 #include "app_launcher.h"
 #include "app_bookshelf.h"
 #include "app_file_set.h"
+#include "app_gallery.h"
+#include "app_image_set.h"
 #include "app_reader_menu.h"
 #include "app_reader_txt.h"
 #include "app_reader_txt_set.h"
+#include "app_settings.h"
 #include "reader_document.h"
 #include "reader_storage.h"
 #include "sd.h"
@@ -28,6 +31,21 @@ static AppMode g_reader_return_mode = APP_MODE_MENU;
 static AppMode g_file_set_return_mode = APP_MODE_MENU;
 static bool g_bookshelf_file_browser = false;
 static bool g_file_browser_secondary = false;
+static AppMode g_image_set_return_mode = APP_MODE_GALLERY;
+
+static void close_image_set(ImageSetResult result) {
+    if (result == IMAGE_SET_STAY) return;
+    image_set_close();
+    g_shift = false;
+    app_set_mode(g_image_set_return_mode);
+    if (g_image_set_return_mode == APP_MODE_GALLERY) {
+        app_gallery_refresh();
+    } else if (g_image_set_return_mode == APP_MODE_READER) {
+        reader_document_set_reading_active(true);
+        reader_document_show_current();
+    }
+    g_btn_prev = t2_btnReadAll() & 0x0F;
+}
 
 static void close_file_set(bool reload_directory) {
     file_set_close();
@@ -83,6 +101,7 @@ static void return_to_launcher() {
     g_shift = false;
     g_bookshelf_file_browser = false;
     g_file_browser_secondary = false;
+    app_gallery_close();
     reader_storage_set_secondary(false);
     app_set_mode(APP_MODE_LAUNCHER);
     app_launcher_init(*g_disp);
@@ -159,10 +178,18 @@ static void open_launcher_item(AppLauncherItem item) {
             }
             break;
         case APP_LAUNCHER_GALLERY:
-            Serial.println("APP: gallery entry reserved");
+            app_set_mode(APP_MODE_GALLERY);
+            if (!app_gallery_open()) return_to_launcher();
             break;
         case APP_LAUNCHER_SETTINGS:
-            Serial.println("APP: settings entry reserved");
+            g_shift = false;
+            app_set_mode(APP_MODE_SET);
+            app_settings_open();
+            break;
+        case APP_LAUNCHER_NETWORK:
+            g_shift = false;
+            app_set_mode(APP_MODE_SET);
+            app_network_transfer_open();
             break;
         default:
             break;
@@ -187,6 +214,8 @@ enum ImageType : uint8_t {
 
 static ImageType g_image_type = IMAGE_TYPE_NONE;
 static char g_image_path[544] = {};
+static AppMode g_image_return_mode = APP_MODE_MENU;
+static bool g_image_finish_with_none = false;
 
 static void clear_current_image() {
     g_image_type = IMAGE_TYPE_NONE;
@@ -198,46 +227,83 @@ static bool render_current_image() {
         return false;
     }
 
+    loading_ui_begin();
     g_disp->setMode(BB_MODE_4BPP);
     g_disp->fillScreen(0x0F);
+    image_set_apply(g_image_path, 0,
+                    app_settings_gallery_default_linear_gray(),
+                    app_settings_gallery_default_fullscreen());
     const bool decoded = g_image_type == IMAGE_TYPE_JPG
         ? img_show_jpg_cached(*g_disp, g_image_path)
         : img_show_png_cached(*g_disp, g_image_path);
+    img_set_force_linear_gray(false);
     if (!decoded) {
         const int error = img_get_last_error();
         img_draw_error_placeholder(*g_disp, g_image_path, error);
         Serial.printf("IMG: placeholder err=%d %s\n", error, g_image_path);
     }
-    loading_ui_take_shown();
-    // Image pages use the same final slow transition whether the pixels came
-    // from cache or were just generated; an uncached image may have overlaid
-    // its loading notice on the previous interface.
-    g_disp->fullUpdate(CLEAR_SLOW, false);
+    const bool had_loading_overlay = loading_ui_take_shown();
+    // A gallery cache hit was already independently cleared to white. It only
+    // needs the image waveform, with no second clearing sequence.
+    const int clear_mode = g_image_finish_with_none && !had_loading_overlay
+        ? CLEAR_NONE : CLEAR_SLOW;
+    g_disp->fullUpdate(clear_mode, false);
     g_disp->backupPlane();
+    loading_ui_end();
+    g_image_finish_with_none = false;
     return true;
 }
 
-static bool open_image(const char* path, ImageType type) {
+static bool open_image(const char* path, ImageType type,
+                       AppMode return_mode = APP_MODE_MENU) {
     if (!path || !path[0]) return false;
     strncpy(g_image_path, path, sizeof(g_image_path) - 1);
     g_image_path[sizeof(g_image_path) - 1] = 0;
     g_image_type = type;
+    g_image_return_mode = return_mode;
 
-    img_set_rotation(0);
-    img_restore_cached_rotation(*g_disp, g_image_path);
+    img_set_cache_variant(nullptr);
+    image_set_apply(g_image_path, 0,
+                    app_settings_gallery_default_linear_gray(),
+                    app_settings_gallery_default_fullscreen());
+    img_clear_target_rect();
+    const bool cache_ready = img_cache_ready(g_image_path);
+    g_image_finish_with_none = return_mode == APP_MODE_GALLERY && cache_ready;
+    if (return_mode == APP_MODE_GALLERY || !cache_ready) {
+        // Decoding from SD is noticeably slower than restoring the compact
+        // cache. Put a clean white page on the panel before the loading mark,
+        // rather than overlaying it on the gallery/file list.
+        t2_btn_capture_begin();
+        g_disp->setMode(BB_MODE_4BPP);
+        g_disp->fillScreen(0x0f);
+        g_disp->fullUpdate(CLEAR_WHITE, false);
+        g_disp->backupPlane();
+        t2_btn_capture_end();
+        Serial.printf("IMG: pre-clear WHITE cache=%s %s\n",
+                      cache_ready ? "hit" : "miss", g_image_path);
+    }
     app_set_mode(APP_MODE_IMAGE);
     return render_current_image();
 }
 
+static void return_from_image() {
+    const AppMode target = g_image_return_mode;
+    clear_current_image();
+    app_set_mode(target);
+    if (target == APP_MODE_GALLERY) app_gallery_refresh();
+    else menu_reader_refresh();
+}
+
 static void rotate_current_image(int delta) {
     img_set_rotation(img_get_rotation() + delta);
+    image_set_store_angle(g_image_path, img_get_rotation(),
+                          app_settings_gallery_default_linear_gray(),
+                          app_settings_gallery_default_fullscreen());
     Serial.printf("IMG: rotate %s -> %d deg\n",
                   delta > 0 ? "left" : "right", img_get_rotation());
     if (!render_current_image()) {
         Serial.printf("IMG: rotate/render failed %s\n", g_image_path);
-        clear_current_image();
-        app_set_mode(APP_MODE_MENU);
-        menu_reader_refresh();
+        return_from_image();
     }
 }
 
@@ -254,6 +320,8 @@ void app_reader_init(FASTEPD& disp) {
     if (!menu_reader_is_1bpp()) menu_reader_toggle_mode();
     app_launcher_init(disp);
     app_bookshelf_init(disp);
+    app_gallery_init(disp);
+    image_set_init(disp, 400, 50, disp.width() - 40, 100);
     app_launcher_show();
 
     // The key that dismissed the boot screen must not also operate the
@@ -266,6 +334,7 @@ void app_reader_init(FASTEPD& disp) {
     // 阅读器设置菜单（居中列表，复用主菜单布局参数）
     reader_txt_set_init(disp, 400, 50, disp.width() - 40, 100);
     file_set_init(disp, 400, 50, disp.width() - 40, 100);
+    app_settings_init(disp, 400, 50, disp.width() - 40, 100);
 
     // 同步当前按钮状态，避免进入时残留按键触发误操作
     //g_btn_prev = t2_btnReadAll() & 0x0F;
@@ -354,6 +423,9 @@ static bool open_reader_document(const char* full_path,
                                  ReaderDocumentType doc_type,
                                  AppMode return_mode) {
     if (!full_path || !reader_document_can_open(doc_type)) return false;
+    // Font changes are intentionally applied here. The page-index layout
+    // signature detects the new sizes and rebuilds only the next opened book.
+    app_settings_apply_reader_fonts();
     g_reader_return_mode = return_mode;
     app_set_mode(APP_MODE_READER);
     g_disp->setMode(BB_MODE_4BPP);
@@ -409,9 +481,18 @@ void app_handle_btn(uint8_t btn_state) {
     if (btn_released(BTN_BACK, cur, prev)) {
         if (g_mode == APP_MODE_LAUNCHER) return;
         if (g_mode == APP_MODE_IMAGE) {
-            clear_current_image();
-            app_set_mode(APP_MODE_MENU);
-            menu_reader_refresh();
+            return_from_image();
+            return;
+        }
+        if (g_mode == APP_MODE_GALLERY) {
+            app_toggle_shift();
+            Serial.printf("BTN GALLERY SHIFT shift=%s\n",
+                          g_shift ? "ON" : "OFF");
+            sysmode_refresh_shift_indicator(*g_disp);
+            return;
+        }
+        if (g_mode == APP_MODE_IMAGE_SET) {
+            close_image_set(image_set_back());
             return;
         }
         if (g_mode == APP_MODE_READER) {
@@ -438,6 +519,13 @@ void app_handle_btn(uint8_t btn_state) {
             handle_file_set_result(file_set_back());
             return;
         }
+        if (g_mode == APP_MODE_SET) {
+            if (app_settings_back()) {
+                app_settings_close();
+                return_to_launcher();
+            }
+            return;
+        }
         if (g_mode == APP_MODE_BOOKSHELF) {
             app_toggle_shift();
             app_bookshelf_shift_changed(g_shift);
@@ -460,6 +548,13 @@ void app_handle_btn(uint8_t btn_state) {
                 break;
             case APP_MODE_IMAGE:
                 rotate_current_image(90);
+                break;
+            case APP_MODE_GALLERY:
+                if (g_shift) app_gallery_move_row(-1);
+                else app_gallery_move(-1);
+                break;
+            case APP_MODE_IMAGE_SET:
+                image_set_move(-1);
                 break;
             case APP_MODE_READER:
                 if (g_shift && reader_document_chapter_count() > 0)
@@ -487,7 +582,9 @@ void app_handle_btn(uint8_t btn_state) {
                     app_bookshelf_move_horizontal(-1);
                 }
                 break;
-            case APP_MODE_SET:      break;
+            case APP_MODE_SET:
+                app_settings_select_prev(g_shift);
+                break;
         }
     }
 
@@ -500,6 +597,13 @@ void app_handle_btn(uint8_t btn_state) {
                 break;
             case APP_MODE_IMAGE:
                 rotate_current_image(-90);
+                break;
+            case APP_MODE_GALLERY:
+                if (g_shift) app_gallery_move_row(1);
+                else app_gallery_move(1);
+                break;
+            case APP_MODE_IMAGE_SET:
+                image_set_move(1);
                 break;
             case APP_MODE_READER:
                 if (g_shift && reader_document_chapter_count() > 0)
@@ -527,7 +631,9 @@ void app_handle_btn(uint8_t btn_state) {
                     app_bookshelf_move_horizontal(1);
                 }
                 break;
-            case APP_MODE_SET:      break;
+            case APP_MODE_SET:
+                app_settings_select_next(g_shift);
+                break;
         }
     }
 
@@ -539,11 +645,48 @@ void app_handle_btn(uint8_t btn_state) {
                 g_btn_prev = t2_btnReadAll() & 0x0F;
                 break;
             case APP_MODE_IMAGE:
-                clear_current_image();
-                app_set_mode(APP_MODE_MENU);
-                menu_reader_refresh();
+                return_from_image();
                 break;
+            case APP_MODE_GALLERY: {
+                if (g_shift) {
+                    const char* path = app_gallery_selected_path();
+                    if (path && path[0] && image_set_open(
+                            path, 0,
+                            app_settings_gallery_default_linear_gray(),
+                            app_settings_gallery_default_fullscreen(), true)) {
+                        g_shift = false;
+                        g_image_set_return_mode = APP_MODE_GALLERY;
+                        app_set_mode(APP_MODE_IMAGE_SET);
+                    }
+                    break;
+                }
+                const GalleryEnterResult result = app_gallery_enter();
+                if (result == GALLERY_RETURN_LAUNCHER) {
+                    return_to_launcher();
+                } else if (result == GALLERY_OPEN_IMAGE) {
+                    const char* path = app_gallery_selected_path();
+                    const char* ext = path ? strrchr(path, '.') : nullptr;
+                    const ImageType type = ext && strcasecmp(ext, ".png") == 0
+                        ? IMAGE_TYPE_PNG : IMAGE_TYPE_JPG;
+                    if (!open_image(path, type, APP_MODE_GALLERY)) {
+                        app_set_mode(APP_MODE_GALLERY);
+                        app_gallery_refresh();
+                    }
+                }
+                break;
+            }
             case APP_MODE_READER:
+                if (g_shift) {
+                    const char* path = reader_document_current_image_path();
+                    if (path && path[0] && image_set_open(path, 90, true,
+                                                         true, true)) {
+                        g_shift = false;
+                        reader_document_set_reading_active(false);
+                        g_image_set_return_mode = APP_MODE_READER;
+                        app_set_mode(APP_MODE_IMAGE_SET);
+                        break;
+                    }
+                }
                 g_shift = false;
                 reader_document_set_reading_active(false);
                 app_set_mode(APP_MODE_BOOK_SET);
@@ -560,6 +703,10 @@ void app_handle_btn(uint8_t btn_state) {
 
             case APP_MODE_FILE_SET:
                 handle_file_set_result(file_set_enter());
+                break;
+
+            case APP_MODE_IMAGE_SET:
+                close_image_set(image_set_enter());
                 break;
 
             case APP_MODE_BOOKSHELF: {
@@ -698,6 +845,7 @@ void app_handle_btn(uint8_t btn_state) {
                             char full[544];
                             snprintf(full, sizeof(full), "/sdcard%s", path);
                             Serial.printf("DOC: opening type=%d %s\n", (int)doc_type, full);
+                            app_settings_apply_reader_fonts();
                             g_reader_return_mode = APP_MODE_MENU;
                             app_set_mode(APP_MODE_READER);
                             g_disp->setMode(BB_MODE_4BPP);
@@ -759,6 +907,10 @@ void app_handle_btn(uint8_t btn_state) {
                 break;
 
             case APP_MODE_SET:
+                if (app_settings_enter()) {
+                    app_settings_close();
+                    return_to_launcher();
+                }
                 break;
         }
     }
@@ -807,6 +959,12 @@ void app_process_captured_buttons() {
             } else {
                 app_bookshelf_move_horizontal(delta);
             }
+        } else if (g_mode == APP_MODE_SET) {
+            app_settings_move_selection(delta);
+        } else if (g_mode == APP_MODE_GALLERY) {
+            app_gallery_move(delta);
+        } else if (g_mode == APP_MODE_IMAGE_SET) {
+            image_set_move(delta);
         }
     }
 }

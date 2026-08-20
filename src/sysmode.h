@@ -44,6 +44,10 @@ void sysmode_format_rtc_time(char* out, size_t out_size);
 // Seconds on a stable civil-time scale derived from the external RTC. Returns
 // zero when the RTC value is unavailable or invalid.
 uint64_t sysmode_rtc_timestamp();
+// Update the external RTC from a trusted local civil time source, such as the
+// phone browser used by the Wi-Fi configuration portal.
+bool sysmode_set_rtc_datetime(int year, int month, int day,
+                              int hour, int minute, int second);
 
 // 测试开关：1 = 底栏始终反色；0 = 仅电量低于阈值时反色。
 #ifndef READER_LOW_BATTERY_FOOTER_TEST
