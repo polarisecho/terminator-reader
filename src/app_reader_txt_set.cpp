@@ -4,6 +4,7 @@
 #include "FastEPD.h"
 #include "sysmode.h"
 #include "btn.h"
+#include "ui_layout.h"
 #include <Arduino.h>
 #include <string.h>
 
@@ -24,6 +25,7 @@ static const char* kItems[TXT_SET_COUNT] = {
 // ═══════════════════════════════════
 static FASTEPD* g_disp = nullptr;
 static int g_x = 0, g_y = 0, g_max_w = 0, g_line_h = 0;
+static UiLayout g_ui = {2070};
 static int g_select = TXT_SET_RETURN;       // 默认「返回」（中间）
 static int g_select_prev = TXT_SET_RETURN;
 
@@ -63,7 +65,7 @@ static int item_y(int idx) {
 // 左侧黑色方块：宽 = 0.8 * 行高，位于文字左侧
 static int bar_w() { return (int)(g_line_h * 6 / 10); }
 static int bar_h() { return bar_w() * 8 / 6; }
-static int bar_x() { return g_x - bar_w() - 10; }   // 文字左边留 4px 间距
+static int bar_x() { return g_x - bar_w() - g_ui.px(10); }
 static int bar_y(int idx) { return item_y(idx); }
 
 static void draw_bar(int idx, uint8_t c) {
@@ -72,19 +74,22 @@ static void draw_bar(int idx, uint8_t c) {
                      bar_w()-8, bar_h()-8, BBEP_WHITE);
 }
 
-static int bookmark_x() { return g_x + 520; }
+static int bookmark_x() { return g_x + g_ui.px(520); }
 static int bookmark_top() { return item_y(TXT_SET_BOOKMARK) - 2 * g_line_h; }
 static int bookmark_y(int idx) { return bookmark_top() + idx * g_line_h; }
 static int bookmark_bar_w() { return g_line_h * 6 / 10; }
-static int bookmark_bar_x() { return bookmark_x() - bookmark_bar_w() - 10; }
-static int bookmark_line_x() {
-    return g_x + utf8font_measure_text(kItems[TXT_SET_BOOKMARK]) + 20;
+static int bookmark_bar_x() {
+    return bookmark_x() - bookmark_bar_w() - g_ui.px(10);
 }
-static int action_x() { return bookmark_x() + 720; }
+static int bookmark_line_x() {
+    return g_x + utf8font_measure_text(kItems[TXT_SET_BOOKMARK]) +
+           g_ui.px(20);
+}
+static int action_x() { return bookmark_x() + g_ui.px(720); }
 // Keep the five-digit page column compact: digits are narrower than CJK
 // glyphs, so shifting it left by roughly 1/4 line height still leaves room.
-static int action_left() { return action_x() - 80; }
-static int bookmark_value_right() { return action_left() - 35; }
+static int action_left() { return action_x() - g_ui.px(80); }
+static int bookmark_value_right() { return action_left() - g_ui.px(35); }
 static int bookmark_field_w() { return utf8font_measure_text("00000"); }
 static int bookmark_value_left() {
     return bookmark_value_right() - bookmark_field_w();
@@ -98,7 +103,7 @@ static int action_right() {
     int text_w = utf8font_measure_text("读取");
     int overwrite_w = utf8font_measure_text("覆盖");
     if (overwrite_w > text_w) text_w = overwrite_w;
-    int right = action_x() + 20 + text_w + 8;
+    int right = action_x() + g_ui.px(20) + text_w + g_ui.px(8);
     return right < scr_w() ? right : scr_w();
 }
 
@@ -118,7 +123,7 @@ static int toc_row_y(int index) {
 }
 
 static int toc_bar_x(int index) {
-    return toc_text_x(index) - bar_w() - 10;
+    return toc_text_x(index) - bar_w() - g_ui.px(10);
 }
 
 static void fit_toc_text(const char* input, char* output, size_t output_size,
@@ -165,24 +170,24 @@ static void draw_toc_bar(int index, uint8_t color) {
     g_disp->fillRect(x + 4, y + 4, bar_w() - 8, bar_h() - 8, BBEP_WHITE);
 }
 
-static int toc_page_right() { return scr_w() - 50; }
+static int toc_page_right() { return scr_w() - g_ui.px(50); }
 static const char* toc_return_hint() { return "O返回阅读"; }
 static int toc_return_left() {
     return toc_page_right() - utf8font_measure_text(toc_return_hint());
 }
 
 static int toc_header_current_x() {
-    return g_x + utf8font_measure_text("目录") + 35;
+    return g_x + utf8font_measure_text("目录") + g_ui.px(35);
 }
 static int toc_header_number_w() { return utf8font_measure_text("0000"); }
 static int toc_header_slash_x() {
-    return toc_header_current_x() + toc_header_number_w() + 15;
+    return toc_header_current_x() + toc_header_number_w() + g_ui.px(15);
 }
 static int toc_header_total_x() {
-    return toc_header_slash_x() + utf8font_measure_text("/") + 15;
+    return toc_header_slash_x() + utf8font_measure_text("/") + g_ui.px(15);
 }
 static int toc_header_range_x() {
-    return toc_header_total_x() + toc_header_number_w() + 45;
+    return toc_header_total_x() + toc_header_number_w() + g_ui.px(45);
 }
 
 static void draw_toc_current_index() {
@@ -633,6 +638,7 @@ void reader_txt_set_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
     g_y = y;
     g_max_w = max_w;
     g_line_h = line_h;
+    g_ui = ui_layout(disp.width(), disp.height());
     g_select = TXT_SET_RETURN;
     g_select_prev = TXT_SET_RETURN;
     reset_view_state();

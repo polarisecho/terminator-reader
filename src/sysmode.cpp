@@ -7,6 +7,7 @@
 #include "sd.h"
 #include "Roboto_Black_40.h"
 #include "power.h"
+#include "ui_layout.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <Wire.h>
@@ -145,28 +146,44 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
     loading_ui_begin();
     sys_try_init_sd();
     
-    epaper.initPanel(BB_PANEL_EPDIY_V7_16);
-    epaper.setPanelSize(BBEP_DISPLAY_ED1150C1);
+    Serial.printf("EPD initPanel begin board=%d\n", READER_PANEL_BOARD);
+    int epd_rc = epaper.initPanel(READER_PANEL_BOARD);
+    Serial.printf("EPD initPanel rc=%d\n", epd_rc);
+
+    Serial.printf("EPD setPanelSize begin display=%d\n",
+                  READER_DISPLAY_PANEL);
+    epd_rc = epaper.setPanelSize(READER_DISPLAY_PANEL);
+    Serial.printf("EPD setPanelSize rc=%d size=%dx%d\n", epd_rc,
+                  epaper.width(), epaper.height());
     epaper.setUpdateCallback(t2_btn_capture_update);
     loading_ui_init(epaper);
 
     epaper.setRotation(90);
-    utf8font_set_display_rotation(90, 2760, 2070);
+    utf8font_set_display_rotation(90, epaper.height(), epaper.width());
+
+    const UiLayout ui = ui_layout(epaper.width(), epaper.height());
+    const int logo_middle_x = ui.px(LOGO_MIDDLE_X);
+    const int logo_middle_y = ui.px(LOGO_MIDDLE_Y);
+    const int logo_ring_radius = ui.px(LOGO_RING_RADIUS);
+    const int logo_dot_radius = max(1, ui.px(50));
+    const int logo_dot_inner_radius = max(1, ui.px(48));
 
     utf8font_set_mode_callback(sys_get_mode);
     epaper.setMode(BB_MODE_1BPP);
-    epaper.clearWhite(false);
-    epaper.fillCircle(LOGO_MIDDLE_X+cos(radians(LOGO_ANGLE_BASE))*LOGO_RING_RADIUS, LOGO_MIDDLE_Y+sin(radians(LOGO_ANGLE_BASE))*LOGO_RING_RADIUS, 50, BBEP_BLACK);
-    epaper.fillCircle(LOGO_MIDDLE_X+cos(radians(LOGO_ANGLE_BASE))*LOGO_RING_RADIUS, LOGO_MIDDLE_Y+sin(radians(LOGO_ANGLE_BASE))*LOGO_RING_RADIUS, 48, BBEP_WHITE);
+    Serial.println("EPD clearWhite begin");
+    epd_rc = epaper.clearWhite(false);
+    Serial.printf("EPD clearWhite rc=%d\n", epd_rc);
+    epaper.fillCircle(logo_middle_x+cos(radians(LOGO_ANGLE_BASE))*logo_ring_radius, logo_middle_y+sin(radians(LOGO_ANGLE_BASE))*logo_ring_radius, logo_dot_radius, BBEP_BLACK);
+    epaper.fillCircle(logo_middle_x+cos(radians(LOGO_ANGLE_BASE))*logo_ring_radius, logo_middle_y+sin(radians(LOGO_ANGLE_BASE))*logo_ring_radius, logo_dot_inner_radius, BBEP_WHITE);
 
-    epaper.fillCircle(LOGO_MIDDLE_X+cos(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET))*LOGO_RING_RADIUS, LOGO_MIDDLE_Y+sin(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET))*LOGO_RING_RADIUS, 50, BBEP_BLACK);
-    epaper.fillCircle(LOGO_MIDDLE_X+cos(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET))*LOGO_RING_RADIUS, LOGO_MIDDLE_Y+sin(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET))*LOGO_RING_RADIUS, 48, BBEP_WHITE);
+    epaper.fillCircle(logo_middle_x+cos(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET))*logo_ring_radius, logo_middle_y+sin(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET))*logo_ring_radius, logo_dot_radius, BBEP_BLACK);
+    epaper.fillCircle(logo_middle_x+cos(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET))*logo_ring_radius, logo_middle_y+sin(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET))*logo_ring_radius, logo_dot_inner_radius, BBEP_WHITE);
 
-    epaper.fillCircle(LOGO_MIDDLE_X+cos(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET*2))*LOGO_RING_RADIUS, LOGO_MIDDLE_Y+sin(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET*2))*LOGO_RING_RADIUS, 50, BBEP_BLACK);
-    epaper.fillCircle(LOGO_MIDDLE_X+cos(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET*2))*LOGO_RING_RADIUS, LOGO_MIDDLE_Y+sin(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET*2))*LOGO_RING_RADIUS, 48, BBEP_WHITE);
+    epaper.fillCircle(logo_middle_x+cos(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET*2))*logo_ring_radius, logo_middle_y+sin(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET*2))*logo_ring_radius, logo_dot_radius, BBEP_BLACK);
+    epaper.fillCircle(logo_middle_x+cos(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET*2))*logo_ring_radius, logo_middle_y+sin(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET*2))*logo_ring_radius, logo_dot_inner_radius, BBEP_WHITE);
 
-    epaper.fillRect(LOGO_MIDDLE_X-25, LOGO_MIDDLE_Y-2, 50, 4, BBEP_BLACK);
-    epaper.fillRect(LOGO_MIDDLE_X-2, LOGO_MIDDLE_Y-25, 4, 50, BBEP_BLACK);
+    epaper.fillRect(logo_middle_x-ui.px(25), logo_middle_y-ui.px(2), ui.px(50), max(1, ui.px(4)), BBEP_BLACK);
+    epaper.fillRect(logo_middle_x-ui.px(2), logo_middle_y-ui.px(25), max(1, ui.px(4)), ui.px(50), BBEP_BLACK);
 
     // epaper.drawCircle(LOGO_MIDDLE_X, LOGO_MIDDLE_Y-450, 200, BBEP_BLACK);
     // epaper.drawCircle(LOGO_MIDDLE_X, LOGO_MIDDLE_Y-750, 150, BBEP_BLACK);
@@ -175,7 +192,7 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
     // epaper.fillRect(LOGO_MIDDLE_X-20, LOGO_MIDDLE_Y-1-450, 40, 2, BBEP_BLACK);
     // epaper.fillRect(LOGO_MIDDLE_X-1, LOGO_MIDDLE_Y-20-450, 2, 40, BBEP_BLACK);
 
-    utf8font_drawSentance_buf("晨昏线", LOGO_MIDDLE_X+300, LOGO_MIDDLE_Y+350, 10000, 200,
+    utf8font_drawSentance_buf("晨昏线", logo_middle_x+ui.px(300), logo_middle_y+ui.px(350), 10000, 200,
                               epaper.currentBuffer(), epaper.width(), epaper.height());
 
     if (!g_sd_ready) {
@@ -184,7 +201,9 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
         epaper.drawString("NO SD CARD", CENTER_X, epaper.height() - 120);
     }
 
-    epaper.fullUpdate(false, false);
+    Serial.println("EPD boot fullUpdate begin");
+    epd_rc = epaper.fullUpdate(false, false);
+    Serial.printf("EPD boot fullUpdate rc=%d\n", epd_rc);
     loading_ui_end();
 }
 

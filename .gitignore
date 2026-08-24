@@ -4,6 +4,9 @@
 .vscode/launch.json
 .vscode/ipch
 
+# 临时文件
+/tmp/
+
 # 嘉立创备份文件夹
 hadrware/*_backup/
 

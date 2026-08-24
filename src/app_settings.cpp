@@ -6,6 +6,7 @@
 #include "power.h"
 #include "sysmode.h"
 #include "utf8font.h"
+#include "ui_layout.h"
 #include <Arduino.h>
 #include <Preferences.h>
 #include <WebServer.h>
@@ -46,6 +47,7 @@ bool g_wifi_display_dirty = false;
 uint32_t g_last_wifi_poll = 0;
 uint32_t g_wifi_entry_count = 0;
 int g_x = 0, g_y = 0, g_right = 0, g_line_h = 100;
+UiLayout g_ui = {2070};
 int g_select = 0, g_previous = 0, g_page = 0;
 int g_parent_select = 0;
 View g_view = VIEW_ROOT;
@@ -216,7 +218,7 @@ int row_y(int item) {
            (item - g_page * rows_per_page()) * g_line_h;
 }
 int bar_w() { return g_line_h * 6 / 10; }
-int bar_x() { return g_x - bar_w() - 12; }
+int bar_x() { return g_x - bar_w() - g_ui.px(12); }
 bool choice_panel() {
     return g_view == VIEW_FOOTER_RIGHT || g_view == VIEW_FOOTER_CENTER ||
            g_view == VIEW_FONT || g_view == VIEW_GALLERY_TYPE ||
@@ -227,10 +229,10 @@ View choice_parent() {
             g_view == VIEW_GALLERY_SIZE)
         ? VIEW_GALLERY : VIEW_READER;
 }
-int panel_x() { return g_x + 1250; }
+int panel_x() { return g_x + g_ui.px(1250); }
 int panel_top() { return row_y(g_parent_select); }
 int selection_bar_x() {
-    return choice_panel() ? panel_x() - bar_w() - 12 : bar_x();
+    return choice_panel() ? panel_x() - bar_w() - g_ui.px(12) : bar_x();
 }
 int selection_y(int item) {
     return choice_panel() ? panel_top() + item * g_line_h : row_y(item);
@@ -291,8 +293,10 @@ void render() {
         // A short rule visually attaches the parent item to its choices,
         // matching the bookmark side-panel interaction.
         const int connector_y = panel_top() + g_line_h * 2 / 5;
-        g_disp->fillRect(g_x + 850, connector_y,
-                         panel_x() - (g_x + 850) - 15, 4, BBEP_BLACK);
+        const int connector_x = g_x + g_ui.px(850);
+        g_disp->fillRect(connector_x, connector_y,
+                         panel_x() - connector_x - g_ui.px(15),
+                         max(2, g_ui.px(4)), BBEP_BLACK);
         for (int i = 0; i < count; ++i) {
             const char* text = item_text(i, line, sizeof(line));
             utf8font_drawSingleLine_buf(text, panel_x(),
@@ -322,7 +326,8 @@ void render() {
         utf8font_drawSingleLine_buf("http://192.168.4.1", info_x,
                                     info_y + 3 * g_line_h, g_right, g_line_h,
                                     buf, w, h);
-        draw_qr(info_x + 170, info_y + 5 * g_line_h, 12);
+        draw_qr(info_x + g_ui.px(170), info_y + 5 * g_line_h,
+                max(8, g_ui.px(12)));
     }
     if (g_view == VIEW_NETWORK_TRANSFER) {
         const int info_x = g_x;
@@ -345,12 +350,12 @@ void render() {
                                     g_right, g_line_h, buf, w, h);
     }
     if (g_view == VIEW_FOLDER || g_view == VIEW_MISC) {
-        utf8font_drawSingleLine_buf("暂无设置", g_x + 700, g_y + g_line_h,
+        utf8font_drawSingleLine_buf("暂无设置", g_x + g_ui.px(700), g_y + g_line_h,
                                     g_right, g_line_h, buf, w, h);
     }
     if (g_view == VIEW_GALLERY ||
         (panel && active_view == VIEW_GALLERY_TYPE)) {
-        utf8font_drawSingleLine_buf("当前图库目录：/img", g_x + 700,
+        utf8font_drawSingleLine_buf("当前图库目录：/img", g_x + g_ui.px(700),
                                     g_y + g_line_h, g_right, g_line_h,
                                     buf, w, h);
     }
@@ -461,13 +466,14 @@ void open_choice_panel(View view, int selected) {
     g_disp->setMode(BB_MODE_1BPP);
     render();
     draw_bar(g_select, BBEP_BLACK);
-    partial_logical_x(g_x + 850, g_right - (g_x + 850));
+    const int panel_left = g_x + g_ui.px(850);
+    partial_logical_x(panel_left, g_right - panel_left);
     t2_btn_capture_end();
 }
 
 void close_choice_panel() {
     const View parent = choice_parent();
-    const int left = g_x + 850;
+    const int left = g_x + g_ui.px(850);
     t2_btn_capture_begin();
     g_disp->setMode(BB_MODE_1BPP);
     g_disp->fillRect(left, g_y + g_line_h,
@@ -659,6 +665,7 @@ View parent_view() {
 
 void app_settings_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
     g_disp = &disp; g_x = x; g_y = y; g_right = max_w; g_line_h = line_h;
+    g_ui = ui_layout(disp.width(), disp.height());
     g_prefs_ready = g_prefs.begin("reader", false);
     if (g_prefs_ready) {
         g_footer_right = (ReaderFooterRightMode)min(2, (int)g_prefs.getUChar("foot_right", 0));

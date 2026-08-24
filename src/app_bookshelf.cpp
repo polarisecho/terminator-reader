@@ -10,6 +10,7 @@
 #include "sysmode.h"
 #include "thumbnail_cache.h"
 #include "utf8font.h"
+#include "ui_layout.h"
 
 #include <Arduino.h>
 #include <ctype.h>
@@ -47,22 +48,42 @@ bool g_secondary = false;
 constexpr int kColumns = 3;
 constexpr int kRows = 2;
 constexpr int kPerPage = kColumns * kRows;
-constexpr int kMarginX = 120;
-constexpr int kHeaderY = 50;
-constexpr int kTabH = 105;
-constexpr int kTabStripLeft = 220;
-constexpr int kTabStripTop = 20;
-constexpr int kBackY = 190;
-constexpr int kBackH = 100;
-constexpr int kGridY = 380;
-constexpr int kCoverW = 500;
-constexpr int kCoverH = 667;
-constexpr int kTitleH = 100;
-constexpr int kTimeH = 100;
-constexpr int kRowStep = 930;
-constexpr int kSelectionPad = 10;
-constexpr int kSelectionWidth = 5;
-constexpr int kCoverFrame = 2;
+int kMarginX = 120;
+int kHeaderY = 50;
+int kTabH = 105;
+int kTabStripLeft = 220;
+int kTabStripTop = 20;
+int kBackY = 190;
+int kBackH = 100;
+int kGridY = 380;
+int kCoverW = 500;
+int kCoverH = 667;
+int kTitleH = 100;
+int kTimeH = 100;
+int kRowStep = 930;
+int kSelectionPad = 10;
+int kSelectionWidth = 5;
+int kCoverFrame = 2;
+
+void configure_layout() {
+    const UiLayout ui = ui_layout(g_disp->width(), g_disp->height());
+    kMarginX = ui.px(120);
+    kHeaderY = ui.px(50);
+    kTabH = 105;       // 80px font still needs the original row height.
+    kTabStripLeft = ui.px(220);
+    kTabStripTop = ui.px(20);
+    kBackY = ui.px(190);
+    kBackH = 100;
+    kGridY = ui.px(380);
+    kCoverW = ui.px(500);
+    kCoverH = ui.px(667);
+    kTitleH = 100;
+    kTimeH = 100;
+    kRowStep = kCoverH + kTitleH + kTimeH + ui.px(63);
+    kSelectionPad = max(6, ui.px(10));
+    kSelectionWidth = max(3, ui.px(5));
+    kCoverFrame = max(2, ui.px(2));
+}
 
 const char* const kTabLabels[3] = {"待看", "书架", "完成"};
 const char* const kTabFolders[3] = {
@@ -688,7 +709,10 @@ void switch_tab_to(int tab) {
 
 } // namespace
 
-void app_bookshelf_init(FASTEPD& disp) { g_disp = &disp; }
+void app_bookshelf_init(FASTEPD& disp) {
+    g_disp = &disp;
+    configure_layout();
+}
 
 bool app_bookshelf_open(bool secondary) {
     if (!g_disp) return false;

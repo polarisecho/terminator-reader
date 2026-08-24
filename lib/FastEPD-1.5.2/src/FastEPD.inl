@@ -700,6 +700,7 @@ int PaperS3EinkPower(void *pBBEP, int bOn)
     return BBEP_SUCCESS;
 } /* PaperS3EinkPower() */
 #define TPS_REG_ENABLE 0x01
+#define TPS_REG_INT2   0x08
 #define TPS_REG_UPSEQ0 0x9
 #define TPS_REG_UPSEQ1 0xa
 #define TPS_REG_PG     0x0F
@@ -710,25 +711,121 @@ FASTEPDSTATE *pState = (FASTEPDSTATE *)pBBEP;
 uint8_t ucTemp[4];
 uint8_t u8Value = 0; // I/O bits for the PCA9535
 int vcom;
+static uint32_t u32PowerUpAttempt = 0;
 
     if (bOn == pState->pwr_on) return BBEP_SUCCESS;
     if (bOn) {
+        const uint32_t u32Attempt = ++u32PowerUpAttempt;
+        const bool bED103TC2 = (pState->native_width == 1872 &&
+                                pState->native_height == 1404);
+        const uint8_t u8UPSEQ0 = bED103TC2 ? 0xe1 : 0xe4;
+        const uint8_t u8UPSEQ1 = bED103TC2 ? 0xaa : 0x55;
+#ifdef ARDUINO
+        Serial.printf("EPD power: ON attempt=%lu begin\n",
+                      (unsigned long)u32Attempt);
+#endif
+        if (bED103TC2) {
+            // ED103TC2 bring-up workaround: force a known SLEEP -> STANDBY
+            // transition before programming E1/AA.  A previous failed power-up
+            // can leave PWRUP/WAKEUP asserted while pwr_on is still 0, and
+            // UPSEQx is writable only with WAKEUP high and PWRUP low.
+            // This deliberately conservative 110-ms reset has been verified
+            // with ED103TC2.  Keep it until TC2 startup is optimized separately.
+            bbepPCA9535DigitalWrite(1, 0); // PWRUP off
+            bbepPCA9535DigitalWrite(2, 0); // VCOM CTRL off
+            bbepPCA9535DigitalWrite(3, 0); // WAKEUP off
+            vTaskDelay(110); // allow the TPS active-discharge interval to finish
+        }
+
         //  u8Value |= 4; // STV on DEBUG - not sure why it's not used
         bbepPCA9535DigitalWrite(7, 1); // OE on
         bbepPCA9535DigitalWrite(5, 1); // GMOD on
         bbepPCA9535DigitalWrite(3, 1); // WAKEUP on
+
+        if (bED103TC2) {
+            vTaskDelay(4); // enter STANDBY and enable I2C before programming sequence
+
+            uint8_t u8SeqReadback[2] = {0, 0};
+            int iWrite0OK = 0;
+            int iWrite1OK = 0;
+            int iReadAddrOK = 0;
+            int iReadCount = 0;
+            int iSeqTry = 0;
+            for (iSeqTry = 1; iSeqTry <= 10; iSeqTry++) {
+                ucTemp[0] = TPS_REG_UPSEQ0;
+                ucTemp[1] = u8UPSEQ0;
+                iWrite0OK = bbepI2CWrite(0x68, ucTemp, 2);
+
+                ucTemp[0] = TPS_REG_UPSEQ1;
+                ucTemp[1] = u8UPSEQ1;
+                iWrite1OK = bbepI2CWrite(0x68, ucTemp, 2);
+
+                uint8_t u8Register = TPS_REG_UPSEQ0;
+                iReadAddrOK = bbepI2CWrite(0x68, &u8Register, 1);
+                iReadCount = bbepI2CRead(0x68, u8SeqReadback, 2);
+                if (u8SeqReadback[0] == u8UPSEQ0 &&
+                    u8SeqReadback[1] == u8UPSEQ1) {
+                    break;
+                }
+                vTaskDelay(2);
+            }
+#ifdef ARDUINO
+            Serial.printf("EPD power: sequence=ED103TC2 "
+                          "UPSEQ0=0x%02X UPSEQ1=0x%02X "
+                          "readback=0x%02X/0x%02X try=%d "
+                          "ack=%d/%d/%d read=%d\n",
+                          u8UPSEQ0, u8UPSEQ1,
+                          u8SeqReadback[0], u8SeqReadback[1], iSeqTry,
+                          iWrite0OK, iWrite1OK, iReadAddrOK, iReadCount);
+#endif
+
+            if (u8SeqReadback[0] != u8UPSEQ0 ||
+                u8SeqReadback[1] != u8UPSEQ1) {
+#ifdef ARDUINO
+                Serial.println("EPD power: sequence programming FAILED; high voltage not started");
+#endif
+                bbepPCA9535DigitalWrite(3, 0); // return TPS to SLEEP
+                return BBEP_IO_ERROR;
+            }
+        } else {
+#ifdef ARDUINO
+            // ED115OC1 timing matches the TPS reset defaults.  Go directly
+            // from SLEEP to ACTIVE as before; no 110-ms TC2 reset is needed.
+            Serial.println("EPD power: sequence=ED115OC1/default UPSEQ0=0xE4 UPSEQ1=0x55");
+#endif
+        }
+
         bbepPCA9535DigitalWrite(1, 1); // PWRUP on
         bbepPCA9535DigitalWrite(2, 1); // VCOM CTRL on
         vTaskDelay(3); // allow time to power up
-        while (!(bbepPCA9535DigitalRead(0))) { } // CFG_PIN_PWRGOOD
-
-        ucTemp[0] = TPS_REG_UPSEQ0;
-        ucTemp[1] = 0xe1;
-        bbepI2CWrite(0x68, ucTemp, 2);
-
-        ucTemp[0] = TPS_REG_UPSEQ1;
-        ucTemp[1] = 0xaa;
-        bbepI2CWrite(0x68, ucTemp, 2);
+        int iPinTimeout = 0;
+        while (iPinTimeout < 1000 && !bbepPCA9535DigitalRead(0)) {
+            iPinTimeout++;
+            vTaskDelay(1);
+        }
+        if (iPinTimeout >= 1000) {
+            uint8_t u8PG = 0;
+            uint8_t u8INT2 = 0;
+            bbepI2CReadRegister(0x68, TPS_REG_PG, &u8PG, 1);
+            // Read the latched rail fault immediately. Reading INT2 clears it.
+            bbepI2CReadRegister(0x68, TPS_REG_INT2, &u8INT2, 1);
+#ifdef ARDUINO
+            Serial.printf("EPD power: ON attempt=%lu TIMEOUT "
+                          "PCA_PWRGOOD=0 TPS_PG=0x%02X TPS_INT2=0x%02X "
+                          "[VB_UV=%u VDDH_UV=%u VN_UV=%u VPOS_UV=%u "
+                          "VEE_UV=%u VCOMF=%u VNEG_UV=%u EOC=%u]\n",
+                          (unsigned long)u32Attempt, u8PG, u8INT2,
+                          (u8INT2 >> 7) & 1, (u8INT2 >> 6) & 1,
+                          (u8INT2 >> 5) & 1, (u8INT2 >> 4) & 1,
+                          (u8INT2 >> 3) & 1, (u8INT2 >> 2) & 1,
+                          (u8INT2 >> 1) & 1, u8INT2 & 1);
+#endif
+            return BBEP_IO_ERROR;
+        }
+#ifdef ARDUINO
+        Serial.printf("EPD power: ON attempt=%lu PCA_PWRGOOD=1 after=%d\n",
+                      (unsigned long)u32Attempt, iPinTimeout);
+#endif
 
         ucTemp[0] = TPS_REG_ENABLE;
         ucTemp[1] = 0x3f; // enable output
@@ -748,18 +845,46 @@ int vcom;
             vTaskDelay(1);
         }
         if (iTimeout >= 400) {
-            // Serial.println("The power_good signal never arrived!");
+#ifdef ARDUINO
+            Serial.printf("EPD power: ON attempt=%lu TPS_PG TIMEOUT "
+                          "value=0x%02X\n",
+                          (unsigned long)u32Attempt, u8Value);
+#endif
             return BBEP_IO_ERROR;
         }
         pState->pwr_on = 1;
+#ifdef ARDUINO
+        Serial.printf("EPD power: ON attempt=%lu ready TPS_PG=0x%02X\n",
+                      (unsigned long)u32Attempt, u8Value);
+#endif
     } else { // power off
         bbepPCA9535DigitalWrite(7, 0); // OE off
         bbepPCA9535DigitalWrite(5, 0); // GMOD off
         bbepPCA9535DigitalWrite(1, 0); // PWRUP off
         bbepPCA9535DigitalWrite(2, 0); // VCOM CTRL off
-        vTaskDelay(1);
+        // Keep WAKEUP asserted until the TPS has completed its power-down
+        // sequence.  Dropping WAKEUP immediately can reset the PMIC while the
+        // panel rails are still discharging, and a rapid subsequent refresh
+        // may then observe stale power-good state.
+        int iTimeout = 0;
+        while (iTimeout < 400 && bbepPCA9535DigitalRead(0)) {
+            iTimeout++;
+            vTaskDelay(1);
+        }
         bbepPCA9535DigitalWrite(3, 0); // WAKEUP off
         pState->pwr_on = 0;
+        if (iTimeout >= 400) {
+            uint8_t u8PG = 0;
+            bbepI2CReadRegister(0x68, TPS_REG_PG, &u8PG, 1);
+#ifdef ARDUINO
+            Serial.printf("EPD power: OFF TIMEOUT PCA_PWRGOOD=1 "
+                          "TPS_PG=0x%02X\n", u8PG);
+#endif
+            return BBEP_IO_ERROR;
+        }
+#ifdef ARDUINO
+        Serial.printf("EPD power: OFF ready after=%d\n", iTimeout);
+#endif
     }
     return BBEP_SUCCESS;
 } /* EPDiyV7EinkPower() */
@@ -1376,7 +1501,7 @@ int bbepSetDefinedPanel(FASTEPDSTATE *pState, int iPanel)
             bbepSetCustomMatrix(pState, u8NineInchMatrix, sizeof(u8NineInchMatrix));
             break;
         case BBEP_DISPLAY_ED103TC2:
-            bbepSetPanelSize(pState, 1872, 1414, BB_PANEL_FLAG_MIRROR_X, -1600);
+            bbepSetPanelSize(pState, 1872, 1404, BB_PANEL_FLAG_MIRROR_X, -1600);
             bbepSetCustomMatrix(pState, u8TenPointThreeMatrix, sizeof(u8TenPointThreeMatrix));
             break;
         case BBEP_DISPLAY_ED052TC4:
@@ -1385,7 +1510,7 @@ int bbepSetDefinedPanel(FASTEPDSTATE *pState, int iPanel)
             break;
         case BBEP_DISPLAY_ED1150C1:
             bbepSetPanelSize(pState, 2760, 2070, BB_PANEL_FLAG_NONE, -2000);
-            bbepSetCustomMatrix(pState, u8TenPointThreeMatrix, sizeof(u8FivePointTwoMatrix));//原来是u8FivePointTwoMatrix
+            bbepSetCustomMatrix(pState, u8FivePointTwoMatrix, sizeof(u8FivePointTwoMatrix));//原来是u8FivePointTwoMatrix
             break;
     } // switch on panel
     return BBEP_SUCCESS;

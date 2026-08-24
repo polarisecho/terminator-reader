@@ -4,6 +4,7 @@
 #include "btn.h"
 #include "sysmode.h"
 #include "utf8font.h"
+#include "ui_layout.h"
 
 static FASTEPD* g_launcher_disp = nullptr;
 static int g_launcher_selected = 0;
@@ -24,38 +25,49 @@ static const char* const kLauncherLabels[APP_LAUNCHER_COUNT] = {
 };
 
 static int launcher_item_height(FASTEPD& disp) {
+    const UiLayout ui = ui_layout(disp.width(), disp.height());
     // Keep a footer row plus breathing room on the shorter logical side.
-    const int available = max(1, disp.height() - 220 -
-                                  (APP_LAUNCHER_COUNT - 1) * kItemGap);
-    return min(kItemHeightMax, max(120, available / APP_LAUNCHER_COUNT));
+    const int gap = ui.px(kItemGap);
+    const int available = max(1, disp.height() - ui.px(220) -
+                                  (APP_LAUNCHER_COUNT - 1) * gap);
+    return min(ui.px(kItemHeightMax),
+               max(120, available / APP_LAUNCHER_COUNT));
 }
 
 static int launcher_icon_size(FASTEPD& disp) {
-    return min(kIconSizeMax, max(80, launcher_item_height(disp) - 40));
+    const UiLayout ui = ui_layout(disp.width(), disp.height());
+    return min(ui.px(kIconSizeMax),
+               max(80, launcher_item_height(disp) - ui.px(40)));
 }
 
 static int launcher_item_x(FASTEPD& disp) {
-    return (disp.width() - kItemWidth) / 2;
+    const UiLayout ui = ui_layout(disp.width(), disp.height());
+    return (disp.width() - ui.px(kItemWidth)) / 2;
 }
 
 static int launcher_first_y(FASTEPD& disp) {
+    const UiLayout ui = ui_layout(disp.width(), disp.height());
     const int total_h = APP_LAUNCHER_COUNT * launcher_item_height(disp) +
-                        (APP_LAUNCHER_COUNT - 1) * kItemGap;
+                        (APP_LAUNCHER_COUNT - 1) * ui.px(kItemGap);
     return (disp.height() - total_h) / 2;
 }
 
 static int launcher_item_y(FASTEPD& disp, int item) {
     return launcher_first_y(disp) +
-           item * (launcher_item_height(disp) + kItemGap);
+           item * (launcher_item_height(disp) +
+                   ui_layout(disp.width(), disp.height()).px(kItemGap));
 }
 
 static void draw_selection_frame(FASTEPD& disp, int item, uint8_t color) {
     const int x = launcher_item_x(disp);
     const int y = launcher_item_y(disp, item);
     const int item_h = launcher_item_height(disp);
-    for (int inset = 0; inset < kSelectionLineWidth; ++inset) {
+    const UiLayout ui = ui_layout(disp.width(), disp.height());
+    const int item_w = ui.px(kItemWidth);
+    const int selection_width = max(3, ui.px(kSelectionLineWidth));
+    for (int inset = 0; inset < selection_width; ++inset) {
         disp.drawRect(x + inset, y + inset,
-                      kItemWidth - inset * 2, item_h - inset * 2,
+                      item_w - inset * 2, item_h - inset * 2,
                       color);
     }
 }
@@ -73,7 +85,8 @@ static void refresh_selection(int previous, int current) {
     int end;
     const int rotation = disp.getRotation();
     if (rotation == 90 || rotation == 270) {
-        start = disp.width() - x - kItemWidth - 1;
+        start = disp.width() - x -
+                ui_layout(disp.width(), disp.height()).px(kItemWidth) - 1;
         end = disp.width() - x;
     } else {
         const int previous_y = launcher_item_y(disp, previous);
@@ -99,11 +112,12 @@ static void draw_launcher() {
     const int item_h = launcher_item_height(disp);
     const int icon_size = launcher_icon_size(disp);
     const int padding = (item_h - icon_size) / 2;
+    const UiLayout ui = ui_layout(disp.width(), disp.height());
     const FontIndexHeader* font = utf8font_header();
     const int font_h = font ? font->glyph_height : 100;
 
     for (int i = 0; i < APP_LAUNCHER_COUNT; ++i) {
-        const int y = first_y + i * (item_h + kItemGap);
+        const int y = first_y + i * (item_h + ui.px(kItemGap));
         const bool selected = i == g_launcher_selected;
 
         if (selected) {
@@ -116,10 +130,10 @@ static void draw_launcher() {
         const int icon_y = y + padding;
         disp.drawRect(icon_x, icon_y, icon_size, icon_size, BBEP_BLACK);
 
-        const int text_x = icon_x + icon_size + 90;
+        const int text_x = icon_x + icon_size + ui.px(90);
         const int text_y = y + (item_h - font_h) / 2;
         utf8font_drawSentance_buf(kLauncherLabels[i], text_x, text_y,
-                                  item_x + kItemWidth - 40, font_h,
+                                  item_x + ui_layout(disp.width(), disp.height()).px(kItemWidth - 40), font_h,
                                   disp.currentBuffer(), screen_w, screen_h);
         t2_btn_capture_poll();
     }

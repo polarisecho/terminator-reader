@@ -5,6 +5,7 @@
 #include "img.h"
 #include "loading_ui.h"
 #include "utf8font.h"
+#include "ui_layout.h"
 
 #include <Arduino.h>
 #include <Preferences.h>
@@ -32,13 +33,32 @@ bool g_allow_delete = false;
 bool g_changed = false;
 bool g_cache_cleared = false;
 
-constexpr int kPreviewW = 500;
-constexpr int kPreviewH = kPreviewW * 4 / 3;
-constexpr int kPreviewFrame = 3;
-constexpr int kMenuFirstRow = 11;
+int kPreviewW = 500;
+int kPreviewH = 500 * 4 / 3;
+int kPreviewFrame = 3;
+int kMenuFirstRow = 11;
+int kPanelBarOffset = 1170;
+int kMainTextRight = 1050;
+int kConnectorStart = 850;
+int kConnectorWidth = 300;
+int kPanelTextOffset = 1250;
+UiLayout g_ui = {2070};
+
+void configure_layout() {
+    g_ui = ui_layout(g_disp->width(), g_disp->height());
+    kPreviewW = g_ui.px(500);
+    kPreviewH = kPreviewW * 4 / 3;
+    kPreviewFrame = max(2, g_ui.px(3));
+    kMenuFirstRow = g_ui.compact() ? 8 : 11;
+    kPanelBarOffset = g_ui.px(1170);
+    kMainTextRight = g_ui.px(1050);
+    kConnectorStart = g_ui.px(850);
+    kConnectorWidth = g_ui.px(300);
+    kPanelTextOffset = g_ui.px(1250);
+}
 
 int preview_x() { return g_x; }
-int preview_y() { return g_y + g_line_h + 20; }
+int preview_y() { return g_y + g_line_h + g_ui.px(20); }
 
 uint32_t path_hash(const char* path) {
     uint32_t hash = 2166136261U;
@@ -81,7 +101,10 @@ int count() {
     return 2;
 }
 int bar_w() { return g_line_h * 3 / 5; }
-int bar_x() { return panel() ? g_x + 1170 : g_x - bar_w() - 12; }
+int bar_x() {
+    return panel() ? g_x + kPanelBarOffset
+                   : g_x - bar_w() - g_ui.px(12);
+}
 int row_y(int item) {
     if (panel())
         return g_y + (kMenuFirstRow + g_parent_selected + item) * g_line_h;
@@ -125,11 +148,11 @@ void draw_bar(int item, uint8_t color) {
 void draw_preview_x() {
     const int x = preview_x(), y = preview_y();
     for (int d = -3; d <= 3; ++d) {
-        g_disp->drawLine(x + 20, y + 20 + d,
-                         x + kPreviewW - 21, y + kPreviewH - 21 + d,
+        g_disp->drawLine(x + g_ui.px(20), y + g_ui.px(20) + d,
+                         x + kPreviewW - g_ui.px(21), y + kPreviewH - g_ui.px(21) + d,
                          BBEP_BLACK);
-        g_disp->drawLine(x + kPreviewW - 21, y + 20 + d,
-                         x + 20, y + kPreviewH - 21 + d,
+        g_disp->drawLine(x + kPreviewW - g_ui.px(21), y + g_ui.px(20) + d,
+                         x + g_ui.px(20), y + kPreviewH - g_ui.px(21) + d,
                          BBEP_BLACK);
     }
 }
@@ -183,16 +206,17 @@ void draw_screen() {
     draw_preview();
     for (int i = 0; i < 6; ++i)
         utf8font_drawSingleLine_buf(label(i, text, sizeof(text)), g_x,
-                                    row_y(i), g_x + 1050, g_line_h,
+                                    row_y(i), g_x + kMainTextRight, g_line_h,
                                     g_disp->currentBuffer(), g_disp->width(),
                                     g_disp->height());
     g_view = saved;
     if (panel()) {
-        const int connector_y = row_y(0) + 35;
-        g_disp->fillRect(g_x + 850, connector_y, 300, 4, BBEP_BLACK);
+        const int connector_y = row_y(0) + g_ui.px(35);
+        g_disp->fillRect(g_x + kConnectorStart, connector_y,
+                         kConnectorWidth, max(2, g_ui.px(4)), BBEP_BLACK);
         for (int i = 0; i < count(); ++i)
             utf8font_drawSingleLine_buf(label(i, text, sizeof(text)),
-                                        g_x + 1250, row_y(i), g_right,
+                                        g_x + kPanelTextOffset, row_y(i), g_right,
                                         g_line_h, g_disp->currentBuffer(),
                                         g_disp->width(), g_disp->height());
     }
@@ -254,6 +278,7 @@ void close_panel() {
 
 void image_set_init(FASTEPD& disp, int x, int y, int right, int line_height) {
     g_disp = &disp; g_x = x; g_y = y; g_right = right; g_line_h = line_height;
+    configure_layout();
     g_prefs_ready = g_prefs.begin("image-set", false);
 }
 

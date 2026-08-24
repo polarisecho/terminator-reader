@@ -8,6 +8,7 @@
 #include "sysmode.h"
 #include "thumbnail_cache.h"
 #include "utf8font.h"
+#include "ui_layout.h"
 
 #include <Arduino.h>
 #include <dirent.h>
@@ -48,16 +49,20 @@ EpubMetadata g_metadata = {};
 bool g_metadata_loaded = false;
 char g_thumbnail_path[544] = {};
 bool g_bar_plane_ready = false;
+UiLayout g_ui = {2070};
+int g_menu_first_row = 10;
 
 void render_confirm_panel();
 
 int screen_w() { return g_disp->width(); }
 int screen_h() { return g_disp->height(); }
-int bar_x() { return g_x - 80; }
+int bar_x() { return g_x - g_ui.px(80); }
 int bar_w() { return g_line_h * 4 / 5; }
 // Keep the action list below the framed cover with a visible gap.
-int item_y(int item) { return g_y + (item + 10) * g_line_h; }
-int info_left() { return min(g_right - 700, g_x + 650); }
+int item_y(int item) { return g_y + (item + g_menu_first_row) * g_line_h; }
+int info_left() {
+    return min(g_right - g_ui.px(700), g_x + g_ui.px(650));
+}
 int info_top() { return g_y + 2 * g_line_h; }
 int info_bottom() { return min(screen_h() - 2 * g_line_h,
                                screen_h() - 2 * g_line_h); }
@@ -65,12 +70,17 @@ int thumbnail_frame_left() { return bar_x(); }
 int thumbnail_frame_top() { return info_top(); }
 int thumbnail_frame_width() {
     return min(5 * g_line_h,
-               info_left() - 50 - thumbnail_frame_left() - 10);
+               info_left() - g_ui.px(50) - thumbnail_frame_left() -
+                   g_ui.px(10));
 }
 int thumbnail_frame_height() { return thumbnail_frame_width() * 4 / 3; }
 constexpr int kThumbnailFrame = 2;
 // After the last normal menu row, leave two empty rows before the popup.
-int confirm_top() { return item_y(ITEM_DELETE_ALL) + 3 * g_line_h; }
+int confirm_top() {
+    const int desired = item_y(ITEM_DELETE_ALL) + 3 * g_line_h;
+    const int panel_h = 3 * g_line_h + g_ui.px(50);
+    return min(desired, screen_h() - 2 * g_line_h - panel_h);
+}
 
 bool is_epub() {
     const char* ext = strrchr(g_path, '.');
@@ -579,6 +589,8 @@ void file_set_init(FASTEPD& disp, int x, int y, int max_width,
     g_y = y;
     g_right = max_width;
     g_line_h = line_height;
+    g_ui = ui_layout(disp.width(), disp.height());
+    g_menu_first_row = g_ui.compact() ? 9 : 10;
 }
 
 bool file_set_open(const char* full_path) {

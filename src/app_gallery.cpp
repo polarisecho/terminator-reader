@@ -9,6 +9,7 @@
 #include "loading_ui.h"
 #include "sysmode.h"
 #include "utf8font.h"
+#include "ui_layout.h"
 
 #include <Arduino.h>
 #include <dirent.h>
@@ -34,28 +35,47 @@ int g_selected = 0; // 0=return, 1..count=entry
 int g_page = 0;
 char g_path[544] = "/sdcard/img";
 
-constexpr int kHeaderY = 45;
-constexpr int kBackY = 150;
-constexpr int kBackH = 100;
-constexpr int kGridY = 310;
-constexpr int kFooterH = 102;
-constexpr int kFrame = 3;
-constexpr int kSelectionPad = 8;
-constexpr int kSelectionWidth = 5;
+int kHeaderY = 45;
+int kBackY = 150;
+int kBackH = 100;
+int kGridY = 310;
+int kFooterH = 102;
+int kFrame = 3;
+int kSelectionPad = 8;
+int kSelectionWidth = 5;
+UiLayout g_ui = {2070};
+
+void configure_layout() {
+    g_ui = ui_layout(g_disp->width(), g_disp->height());
+    kHeaderY = g_ui.px(45);
+    kBackY = g_ui.px(150);
+    kBackH = 100;
+    kGridY = g_ui.px(310);
+    kFooterH = max(100, g_ui.px(102));
+    kFrame = max(2, g_ui.px(3));
+    kSelectionPad = max(5, g_ui.px(8));
+    kSelectionWidth = max(3, g_ui.px(5));
+}
 
 int screen_w() { return g_disp->width(); }
 int screen_h() { return g_disp->height(); }
 int mode() { return app_settings_gallery_display_type(); }
 bool thumbnail_mode() { return mode() != 0; }
-int columns() { return mode() == 1 ? 10 : 4; }
+int columns() {
+    if (!g_ui.compact()) return mode() == 1 ? 10 : 4;
+    return mode() == 1 ? 6 : 3;
+}
 int rows() { return mode() == 1 ? 4 : 2; }
 int per_page() {
     if (thumbnail_mode()) return columns() * rows();
     return max(1, (screen_h() - kGridY - kFooterH) / 100);
 }
-int thumb_w() { return mode() == 1 ? 220 : 500; }
+int thumb_w() { return g_ui.px(mode() == 1 ? 220 : 500); }
 int thumb_h() { return thumb_w() * 4 / 3; }
-int title_h() { return mode() == 1 ? 70 : 92; }
+int title_h() {
+    if (!g_ui.compact()) return mode() == 1 ? 70 : 92;
+    return mode() == 1 ? 90 : 100;
+}
 int col_gap() {
     return max(12, (screen_w() - columns() * thumb_w()) / (columns() + 1));
 }
@@ -395,7 +415,10 @@ void refresh_selection(int old_selected, int old_page) {
 
 } // namespace
 
-void app_gallery_init(FASTEPD& disp) { g_disp = &disp; }
+void app_gallery_init(FASTEPD& disp) {
+    g_disp = &disp;
+    configure_layout();
+}
 
 bool app_gallery_open() {
     if (!g_disp) return false;

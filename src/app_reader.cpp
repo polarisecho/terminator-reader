@@ -17,6 +17,7 @@
 #include "loading_ui.h"
 #include "FastEPD.h"
 #include "power.h"
+#include "ui_layout.h"
 #include <Arduino.h>
 #include <SD_MMC.h>
 #include <string.h>
@@ -316,12 +317,21 @@ void app_reader_init(FASTEPD& disp) {
 
     disp.setMode(BB_MODE_1BPP);
 
-    menu_reader_init(disp, 120, 50, disp.width() - 40, 100);
+    const UiLayout ui = ui_layout(disp.width(), disp.height());
+    const int menu_x = ui.px(120);
+    const int settings_x = ui.px(400);
+    const int menu_y = ui.px(50);
+    const int menu_right = disp.width() - ui.px(40);
+    // Keep the current 80px body font and its 100px UI row height on both
+    // panels. Only non-font geometry scales for ED103TC2.
+    constexpr int line_height = 100;
+
+    menu_reader_init(disp, menu_x, menu_y, menu_right, line_height);
     if (!menu_reader_is_1bpp()) menu_reader_toggle_mode();
     app_launcher_init(disp);
     app_bookshelf_init(disp);
     app_gallery_init(disp);
-    image_set_init(disp, 400, 50, disp.width() - 40, 100);
+    image_set_init(disp, settings_x, menu_y, menu_right, line_height);
     app_launcher_show();
 
     // The key that dismissed the boot screen must not also operate the
@@ -332,9 +342,9 @@ void app_reader_init(FASTEPD& disp) {
     t2_btn_capture_take(&ignored_up, &ignored_down);
 
     // 阅读器设置菜单（居中列表，复用主菜单布局参数）
-    reader_txt_set_init(disp, 400, 50, disp.width() - 40, 100);
-    file_set_init(disp, 400, 50, disp.width() - 40, 100);
-    app_settings_init(disp, 400, 50, disp.width() - 40, 100);
+    reader_txt_set_init(disp, settings_x, menu_y, menu_right, line_height);
+    file_set_init(disp, settings_x, menu_y, menu_right, line_height);
+    app_settings_init(disp, settings_x, menu_y, menu_right, line_height);
 
     // 同步当前按钮状态，避免进入时残留按键触发误操作
     //g_btn_prev = t2_btnReadAll() & 0x0F;

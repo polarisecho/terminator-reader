@@ -58,6 +58,16 @@ bool sysmode_set_rtc_datetime(int year, int month, int day,
 #define READER_LOW_BATTERY_PERCENT 15
 #endif
 
+// Select the controller board and display here (or in build_flags). UI
+// geometry adapts from the actual logical panel size.
+#ifndef READER_PANEL_BOARD
+#define READER_PANEL_BOARD BB_PANEL_EPDIY_V7_16_UARTOUT
+#endif
+
+#ifndef READER_DISPLAY_PANEL
+#define READER_DISPLAY_PANEL BBEP_DISPLAY_ED103TC2
+#endif
+
 // 在底栏绘制前调用；低电量时铺黑底并返回 true，不额外读取 ADC。
 bool sysmode_begin_footer_warning(FASTEPD& disp, int footer_y, int mv);
 void sysmode_draw_footer_text(FASTEPD& disp, bool warning, const char* text,
