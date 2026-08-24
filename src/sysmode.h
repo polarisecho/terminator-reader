@@ -65,7 +65,7 @@ bool sysmode_set_rtc_datetime(int year, int month, int day,
 #endif
 
 #ifndef READER_DISPLAY_PANEL
-#define READER_DISPLAY_PANEL BBEP_DISPLAY_ED103TC2
+#define READER_DISPLAY_PANEL BBEP_DISPLAY_ED1150C1
 #endif
 
 // 在底栏绘制前调用；低电量时铺黑底并返回 true，不额外读取 ADC。

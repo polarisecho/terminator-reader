@@ -65,6 +65,29 @@ const uint8_t u8FivePointTwoMatrix[] = {
 /* 14 */  0, 0, 0, 0, 1, 1, 2, 2, 2, 0,
 /* 15 */  2, 2, 2, 2, 2, 2, 2, 2, 2, 0
 };
+// Experimental ED115OC1/Pearl matrix. Keep every gray transition identical
+// to the existing 5.2-inch matrix, but avoid repeatedly over-driving an
+// already-white background.  A white destination gets one final lightening
+// pass (matching the conservative endpoint used by the 10.3-inch matrix)
+// instead of nine consecutive lightening passes.
+const uint8_t u8ED115OC1Matrix[] = {
+/* 0 */  0, 1, 1, 1, 1, 1, 1, 1, 1, 0,
+/* 1 */  0, 0, 0, 1, 1, 2, 1, 1, 1, 0,
+/* 2 */  0, 0, 0, 1, 1, 1, 1, 2, 1, 0,
+/* 3 */  0, 0, 0, 0, 0, 1, 2, 1, 1, 0,
+/* 4 */  0, 1, 1, 1, 2, 2, 2, 1, 1, 0,
+/* 5 */  0, 0, 0, 1, 1, 1, 1, 1, 2, 0,
+/* 6 */  0, 0, 0, 0, 1, 1, 1, 1, 2, 0,
+/* 7 */  0, 0, 0, 1, 1, 1, 2, 2, 1, 0,
+/* 8 */  0, 1, 1, 1, 1, 1, 2, 1, 2, 0,
+/* 9 */  0, 0, 0, 1, 1, 1, 2, 1, 2, 0,
+/* 10 */  0, 0, 0, 0, 1, 1, 2, 1, 2, 0,
+/* 11 */  0, 0, 1, 1, 1, 1, 1, 2, 2, 0,
+/* 12 */  0, 0, 0, 0, 0, 1, 2, 1, 2, 0,
+/* 13 */  0, 0, 1, 1, 1, 2, 1, 2, 2, 0,
+/* 14 */  0, 0, 0, 0, 1, 1, 2, 2, 2, 0,
+/* 15 */  0, 0, 0, 0, 0, 0, 0, 0, 2, 0
+};
 // For (Inkplate 5V2) 5.2" 1280x720 display
 const uint8_t u8Ink5V2Matrix[] = {
 /* 0 */  0, 1, 1, 1, 1, 1, 1, 1, 1, 0,
@@ -218,6 +241,7 @@ int PaperS3IOInit(void *pBBEP);
 void PaperS3RowControl(void *pBBEP, int iMode);
 // EPDiy V7
 int EPDiyV7EinkPower(void *pBBEP, int bOn);
+bool EPDiyV7EinkPowerService(void *pBBEP);
 int EPDiyV7IOInit(void *pBBEP);
 void EPDiyV7RowControl(void *pBBEP, int iMode);
 void EPDiyV7IODeInit(void *pBBEP);
@@ -703,7 +727,67 @@ int PaperS3EinkPower(void *pBBEP, int bOn)
 #define TPS_REG_INT2   0x08
 #define TPS_REG_UPSEQ0 0x9
 #define TPS_REG_UPSEQ1 0xa
+#define TPS_REG_DWNSEQ0 0xb
+#define TPS_REG_DWNSEQ1 0xc
 #define TPS_REG_PG     0x0F
+
+enum {
+    EPD_POWER_DOWN_IDLE = 0,
+    EPD_POWER_DOWN_WAIT_RAILS,
+    EPD_POWER_DOWN_WAIT_DISCHARGE,
+};
+
+static uint32_t bbepPowerMillis(void)
+{
+#ifdef ARDUINO
+    return millis();
+#else
+    return (uint32_t)(esp_timer_get_time() / 1000ULL);
+#endif
+}
+
+bool EPDiyV7EinkPowerService(void *pBBEP)
+{
+    FASTEPDSTATE *pState = (FASTEPDSTATE *)pBBEP;
+    if (pState->powerDownPhase == EPD_POWER_DOWN_IDLE) return false;
+
+    const uint32_t now = bbepPowerMillis();
+    if (pState->powerDownPhase == EPD_POWER_DOWN_WAIT_RAILS) {
+        uint8_t u8PG = 0xff;
+        bbepI2CReadRegister(0x68, TPS_REG_PG, &u8PG, 1);
+        pState->powerDownLastPG = u8PG;
+        const bool bRailsOff = (u8PG & 0xfa) == 0;
+        const bool bTimedOut =
+            (uint32_t)(now - pState->powerDownStartedMs) >= 200;
+        if (bRailsOff || bTimedOut) {
+            pState->powerDownFault = bTimedOut ? 1 : 0;
+            pState->powerDownPhase = EPD_POWER_DOWN_WAIT_DISCHARGE;
+            pState->powerDownDeadlineMs = now + 110;
+#ifdef ARDUINO
+            Serial.printf("EPD power: OFF ED115OC1 rails=%s PG=0x%02X "
+                          "after=%lums; discharge pending=110ms\n",
+                          bRailsOff ? "0" : "TIMEOUT", u8PG,
+                          (unsigned long)(now - pState->powerDownStartedMs));
+#endif
+        }
+    }
+
+    if (pState->powerDownPhase == EPD_POWER_DOWN_WAIT_DISCHARGE &&
+        (int32_t)(now - pState->powerDownDeadlineMs) >= 0) {
+        uint8_t ucTemp[2] = {TPS_REG_ENABLE, 0x00};
+        bbepI2CWrite(0x68, ucTemp, 2); // EPD_VDD (V3P3) off
+        delayMicroseconds(100);
+        bbepPCA9535DigitalWrite(3, 0); // WAKEUP off / SLEEP
+        const bool bFault = pState->powerDownFault != 0;
+        pState->powerDownPhase = EPD_POWER_DOWN_IDLE;
+#ifdef ARDUINO
+        Serial.printf("EPD power: OFF ED115OC1 complete%s\n",
+                      bFault ? " after rail timeout" : "");
+#endif
+        return false;
+    }
+    return true;
+}
 
 int EPDiyV7EinkPower(void *pBBEP, int bOn)
 {
@@ -712,18 +796,33 @@ uint8_t ucTemp[4];
 uint8_t u8Value = 0; // I/O bits for the PCA9535
 int vcom;
 static uint32_t u32PowerUpAttempt = 0;
+const bool bED103TC2 = (pState->native_width == 1872 &&
+                        pState->native_height == 1404);
+const bool bED115OC1 = (pState->native_width == 2760 &&
+                        pState->native_height == 2070);
 
     if (bOn == pState->pwr_on) return BBEP_SUCCESS;
     if (bOn) {
         const uint32_t u32Attempt = ++u32PowerUpAttempt;
-        const bool bED103TC2 = (pState->native_width == 1872 &&
-                                pState->native_height == 1404);
         const uint8_t u8UPSEQ0 = bED103TC2 ? 0xe1 : 0xe4;
         const uint8_t u8UPSEQ1 = bED103TC2 ? 0xaa : 0x55;
+        const bool bResumePowerDown =
+            bED115OC1 &&
+            pState->powerDownPhase != EPD_POWER_DOWN_IDLE;
 #ifdef ARDUINO
         Serial.printf("EPD power: ON attempt=%lu begin\n",
                       (unsigned long)u32Attempt);
 #endif
+        if (bResumePowerDown) {
+            // VDD and WAKEUP are still high.  Cancelling the software tail
+            // leaves PWRUP free to request a new cycle; the TPS completes its
+            // current rail-down sequence before automatically powering up.
+            pState->powerDownPhase = EPD_POWER_DOWN_IDLE;
+            pState->powerDownFault = 0;
+#ifdef ARDUINO
+            Serial.println("EPD power: ED115OC1 resume pending power-down");
+#endif
+        } else {
         if (bED103TC2) {
             // ED103TC2 bring-up workaround: force a known SLEEP -> STANDBY
             // transition before programming E1/AA.  A previous failed power-up
@@ -737,17 +836,27 @@ static uint32_t u32PowerUpAttempt = 0;
             vTaskDelay(110); // allow the TPS active-discharge interval to finish
         }
 
-        //  u8Value |= 4; // STV on DEBUG - not sure why it's not used
-        bbepPCA9535DigitalWrite(7, 1); // OE on
-        bbepPCA9535DigitalWrite(5, 1); // GMOD on
+        // ED115OC1 requires VDD before every high-voltage rail and no data
+        // activity until VCOM is stable.  Keep its panel drivers disabled
+        // during power sequencing.  ED103TC2 retains the previously verified
+        // behavior for now.
+        bbepPCA9535DigitalWrite(7, bED115OC1 ? 0 : 1); // OE
+        bbepPCA9535DigitalWrite(5, bED115OC1 ? 0 : 1); // GMOD
+        bbepPCA9535DigitalWrite(1, 0); // PWRUP must be low in STANDBY
+        bbepPCA9535DigitalWrite(2, 0); // VCOM CTRL off while programming
         bbepPCA9535DigitalWrite(3, 1); // WAKEUP on
 
-        if (bED103TC2) {
+        if (bED103TC2 || bED115OC1) {
             vTaskDelay(4); // enter STANDBY and enable I2C before programming sequence
 
-            uint8_t u8SeqReadback[2] = {0, 0};
+            const uint8_t u8DWNSEQ0 = bED115OC1 ? 0x1b : 0x1e;
+            const uint8_t u8DWNSEQ1 = bED115OC1 ? 0x00 : 0xe0;
+            const int iSeqBytes = 4;
+            uint8_t u8SeqReadback[4] = {0, 0, 0, 0};
             int iWrite0OK = 0;
             int iWrite1OK = 0;
+            int iWriteDwn0OK = 1;
+            int iWriteDwn1OK = 1;
             int iReadAddrOK = 0;
             int iReadCount = 0;
             int iSeqTry = 0;
@@ -760,27 +869,49 @@ static uint32_t u32PowerUpAttempt = 0;
                 ucTemp[1] = u8UPSEQ1;
                 iWrite1OK = bbepI2CWrite(0x68, ucTemp, 2);
 
+                if (bED115OC1) {
+                    ucTemp[0] = TPS_REG_DWNSEQ0;
+                    ucTemp[1] = u8DWNSEQ0;
+                    iWriteDwn0OK = bbepI2CWrite(0x68, ucTemp, 2);
+
+                    ucTemp[0] = TPS_REG_DWNSEQ1;
+                    ucTemp[1] = u8DWNSEQ1;
+                    iWriteDwn1OK = bbepI2CWrite(0x68, ucTemp, 2);
+                }
+
                 uint8_t u8Register = TPS_REG_UPSEQ0;
                 iReadAddrOK = bbepI2CWrite(0x68, &u8Register, 1);
-                iReadCount = bbepI2CRead(0x68, u8SeqReadback, 2);
+                iReadCount = bbepI2CRead(0x68, u8SeqReadback, iSeqBytes);
                 if (u8SeqReadback[0] == u8UPSEQ0 &&
-                    u8SeqReadback[1] == u8UPSEQ1) {
+                    u8SeqReadback[1] == u8UPSEQ1 &&
+                    (!bED115OC1 ||
+                     (u8SeqReadback[2] == u8DWNSEQ0 &&
+                      u8SeqReadback[3] == u8DWNSEQ1))) {
                     break;
                 }
                 vTaskDelay(2);
             }
 #ifdef ARDUINO
-            Serial.printf("EPD power: sequence=ED103TC2 "
+            Serial.printf("EPD power: sequence=%s "
                           "UPSEQ0=0x%02X UPSEQ1=0x%02X "
-                          "readback=0x%02X/0x%02X try=%d "
-                          "ack=%d/%d/%d read=%d\n",
+                          "DWNSEQ0=0x%02X DWNSEQ1=0x%02X "
+                          "readback=0x%02X/0x%02X/0x%02X/0x%02X try=%d "
+                          "ack=%d/%d/%d/%d/%d read=%d\n",
+                          bED103TC2 ? "ED103TC2" : "ED115OC1",
                           u8UPSEQ0, u8UPSEQ1,
-                          u8SeqReadback[0], u8SeqReadback[1], iSeqTry,
-                          iWrite0OK, iWrite1OK, iReadAddrOK, iReadCount);
+                          u8DWNSEQ0, u8DWNSEQ1,
+                          u8SeqReadback[0], u8SeqReadback[1],
+                          u8SeqReadback[2], u8SeqReadback[3], iSeqTry,
+                          iWrite0OK, iWrite1OK,
+                          iWriteDwn0OK, iWriteDwn1OK,
+                          iReadAddrOK, iReadCount);
 #endif
 
             if (u8SeqReadback[0] != u8UPSEQ0 ||
-                u8SeqReadback[1] != u8UPSEQ1) {
+                u8SeqReadback[1] != u8UPSEQ1 ||
+                (bED115OC1 &&
+                 (u8SeqReadback[2] != u8DWNSEQ0 ||
+                  u8SeqReadback[3] != u8DWNSEQ1))) {
 #ifdef ARDUINO
                 Serial.println("EPD power: sequence programming FAILED; high voltage not started");
 #endif
@@ -789,14 +920,45 @@ static uint32_t u32PowerUpAttempt = 0;
             }
         } else {
 #ifdef ARDUINO
-            // ED115OC1 timing matches the TPS reset defaults.  Go directly
-            // from SLEEP to ACTIVE as before; no 110-ms TC2 reset is needed.
-            Serial.println("EPD power: sequence=ED115OC1/default UPSEQ0=0xE4 UPSEQ1=0x55");
+            Serial.println("EPD power: sequence=panel-default");
 #endif
         }
 
+        if (bED115OC1) {
+            // Program VCOM before it can be enabled, then turn on the TPS V3P3
+            // switch (EPD_VDD) at least 100 us before any high-voltage rail.
+            vcom = pState->iVCOM / -10;
+            ucTemp[0] = 3;
+            ucTemp[1] = (uint8_t)vcom;
+            ucTemp[2] = (uint8_t)(vcom >> 8);
+            bbepI2CWrite(0x68, ucTemp, 3);
+
+            ucTemp[0] = TPS_REG_ENABLE;
+            ucTemp[1] = 0x20; // V3P3_EN only; all high-voltage rails remain off
+            bbepI2CWrite(0x68, ucTemp, 2);
+            delayMicroseconds(100); // ED115OC1 Tdn/Tne requirement
+        }
+        }
+
+        if (bResumePowerDown) {
+            // Do not mistake the previous cycle's still-high PWRGOOD for the
+            // new cycle.  Wait only until the first rail actually drops; the
+            // TPS then finishes its ordered power-down and honors the new
+            // PWRUP rising edge automatically.
+            int iOldGoodTimeout = 0;
+            while (iOldGoodTimeout < 200 && bbepPCA9535DigitalRead(0)) {
+                iOldGoodTimeout++;
+                vTaskDelay(1);
+            }
+#ifdef ARDUINO
+            Serial.printf("EPD power: ED115OC1 old PWRGOOD=0 after=%d\n",
+                          iOldGoodTimeout);
+#endif
+        }
         bbepPCA9535DigitalWrite(1, 1); // PWRUP on
-        bbepPCA9535DigitalWrite(2, 1); // VCOM CTRL on
+        if (!bED115OC1) {
+            bbepPCA9535DigitalWrite(2, 1); // legacy/TC2 VCOM CTRL timing
+        }
         vTaskDelay(3); // allow time to power up
         int iPinTimeout = 0;
         while (iPinTimeout < 1000 && !bbepPCA9535DigitalRead(0)) {
@@ -827,15 +989,29 @@ static uint32_t u32PowerUpAttempt = 0;
                       (unsigned long)u32Attempt, iPinTimeout);
 #endif
 
-        ucTemp[0] = TPS_REG_ENABLE;
-        ucTemp[1] = 0x3f; // enable output
-        bbepI2CWrite(0x68, ucTemp, 2);
-        // set VCOM (usually -1.6V = -1600mV = 160 value used in registers
-        vcom = pState->iVCOM / -10; // convert to TPS format
-        ucTemp[0] = 3; // vcom voltage register 3+4 = L + H
-        ucTemp[1] = (uint8_t)vcom;
-        ucTemp[2] = (uint8_t)(vcom >> 8);
-        bbepI2CWrite(0x68, ucTemp, 3);
+        if (bED115OC1) {
+            // VGG is now valid.  Observe Tgv before VCOM, then enable VCOM at
+            // the value programmed in STANDBY and leave ample settling time
+            // before enabling the panel drivers/data path (Tvd >= 100 us).
+            delayMicroseconds(100);
+            bbepPCA9535DigitalWrite(2, 1); // VCOM CTRL on
+            ucTemp[0] = TPS_REG_ENABLE;
+            ucTemp[1] = 0x3f; // V3P3 + VCOM + all four high-voltage rails
+            bbepI2CWrite(0x68, ucTemp, 2);
+            delayMicroseconds(1000);
+            bbepPCA9535DigitalWrite(7, 1); // OE on after all supplies are stable
+            bbepPCA9535DigitalWrite(5, 1); // GMOD on after all supplies are stable
+        } else {
+            ucTemp[0] = TPS_REG_ENABLE;
+            ucTemp[1] = 0x3f; // enable output
+            bbepI2CWrite(0x68, ucTemp, 2);
+            // Set VCOM for the legacy/TC2 path after the rails are enabled.
+            vcom = pState->iVCOM / -10;
+            ucTemp[0] = 3;
+            ucTemp[1] = (uint8_t)vcom;
+            ucTemp[2] = (uint8_t)(vcom >> 8);
+            bbepI2CWrite(0x68, ucTemp, 3);
+        }
 
         int iTimeout = 0;
         u8Value = 0;
@@ -860,31 +1036,53 @@ static uint32_t u32PowerUpAttempt = 0;
     } else { // power off
         bbepPCA9535DigitalWrite(7, 0); // OE off
         bbepPCA9535DigitalWrite(5, 0); // GMOD off
-        bbepPCA9535DigitalWrite(1, 0); // PWRUP off
-        bbepPCA9535DigitalWrite(2, 0); // VCOM CTRL off
-        // Keep WAKEUP asserted until the TPS has completed its power-down
-        // sequence.  Dropping WAKEUP immediately can reset the PMIC while the
-        // panel rails are still discharging, and a rapid subsequent refresh
-        // may then observe stale power-good state.
-        int iTimeout = 0;
-        while (iTimeout < 400 && bbepPCA9535DigitalRead(0)) {
-            iTimeout++;
-            vTaskDelay(1);
-        }
-        bbepPCA9535DigitalWrite(3, 0); // WAKEUP off
-        pState->pwr_on = 0;
-        if (iTimeout >= 400) {
-            uint8_t u8PG = 0;
-            bbepI2CReadRegister(0x68, TPS_REG_PG, &u8PG, 1);
+        if (bED115OC1) {
+            // bbepClear(BB_CLEAR_NEUTRAL) already leaves 230 us after the last
+            // row; retain an explicit guard before VCOM starts discharging.
+            delayMicroseconds(100);
+
+            // ED115OC1: VCOM first, then VGG -> VPOS -> VEE -> VNEG as
+            // programmed in DWNSEQ0=1B.  EPD_VDD stays on throughout.
+            ucTemp[0] = TPS_REG_ENABLE;
+            ucTemp[1] = 0x2f; // VCOM_EN off; V3P3 and high-voltage rails retained
+            bbepI2CWrite(0x68, ucTemp, 2);
+            bbepPCA9535DigitalWrite(2, 0); // VCOM CTRL off
+            bbepPCA9535DigitalWrite(1, 0); // start high-voltage power-down
+
+            // Finish rail monitoring, the TPS 100-ms active-discharge tail,
+            // and VDD removal from the main loop.  Refresh returns now.
+            pState->powerDownLastPG = 0xff;
+            pState->powerDownFault = 0;
+            pState->powerDownStartedMs = bbepPowerMillis();
+            pState->powerDownPhase = EPD_POWER_DOWN_WAIT_RAILS;
+            pState->pwr_on = 0;
 #ifdef ARDUINO
-            Serial.printf("EPD power: OFF TIMEOUT PCA_PWRGOOD=1 "
-                          "TPS_PG=0x%02X\n", u8PG);
+            Serial.println("EPD power: OFF ED115OC1 asynchronous begin");
 #endif
-            return BBEP_IO_ERROR;
-        }
+        } else {
+            // Keep the verified ED103TC2/legacy power-down behavior unchanged.
+            bbepPCA9535DigitalWrite(1, 0); // PWRUP off
+            bbepPCA9535DigitalWrite(2, 0); // VCOM CTRL off
+            int iTimeout = 0;
+            while (iTimeout < 400 && bbepPCA9535DigitalRead(0)) {
+                iTimeout++;
+                vTaskDelay(1);
+            }
+            bbepPCA9535DigitalWrite(3, 0); // WAKEUP off
+            pState->pwr_on = 0;
+            if (iTimeout >= 400) {
+                uint8_t u8PG = 0;
+                bbepI2CReadRegister(0x68, TPS_REG_PG, &u8PG, 1);
 #ifdef ARDUINO
-        Serial.printf("EPD power: OFF ready after=%d\n", iTimeout);
+                Serial.printf("EPD power: OFF TIMEOUT PCA_PWRGOOD=1 "
+                              "TPS_PG=0x%02X\n", u8PG);
 #endif
+                return BBEP_IO_ERROR;
+            }
+#ifdef ARDUINO
+            Serial.printf("EPD power: OFF ready after=%d\n", iTimeout);
+#endif
+        }
     }
     return BBEP_SUCCESS;
 } /* EPDiyV7EinkPower() */
@@ -1509,8 +1707,10 @@ int bbepSetDefinedPanel(FASTEPDSTATE *pState, int iPanel)
             bbepSetCustomMatrix(pState, u8FivePointTwoMatrix, sizeof(u8FivePointTwoMatrix));
             break;
         case BBEP_DISPLAY_ED1150C1:
-            bbepSetPanelSize(pState, 2760, 2070, BB_PANEL_FLAG_NONE, -2000);
-            bbepSetCustomMatrix(pState, u8FivePointTwoMatrix, sizeof(u8FivePointTwoMatrix));//原来是u8FivePointTwoMatrix
+            // Experimental ED115OC1 VCOM value matching current FastEPD upstream.
+            // This is a comparison test, not a substitute for panel-specific calibration.
+            bbepSetPanelSize(pState, 2760, 2070, BB_PANEL_FLAG_NONE, -1000);
+            bbepSetCustomMatrix(pState, u8ED115OC1Matrix, sizeof(u8ED115OC1Matrix));
             break;
     } // switch on panel
     return BBEP_SUCCESS;
@@ -1742,6 +1942,12 @@ int bbepEinkPower(FASTEPDSTATE *pState, int bOn)
 
     return (*(pState->pfnEinkPower))(pState, bOn);
 } /* bbepEinkPower() */
+
+bool bbepEinkPowerService(FASTEPDSTATE *pState)
+{
+    if (!pState || pState->powerDownPhase == EPD_POWER_DOWN_IDLE) return false;
+    return EPDiyV7EinkPowerService(pState);
+} /* bbepEinkPowerService() */
 //
 // Fix a rectangle's coordinates for the current rotation and mirroring flags
 // returns FALSE (0) if okay, TRUE (1) if invalid

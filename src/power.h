@@ -12,6 +12,10 @@ void power_manager_init();
 // Record user activity and restart the 10-second idle timeout.
 void power_note_activity();
 
+// True when the display should be powered down. This uses the same 10-second
+// activity clock as light sleep, even when runtime light sleep is disabled.
+bool power_display_off_due();
+
 // Enter light sleep at the next safe main-loop idle point.
 void power_request_light_sleep();
 

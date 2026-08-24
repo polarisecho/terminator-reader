@@ -440,13 +440,15 @@ void refresh_full() {
     t2_btn_capture_begin();
     g_disp->setMode(BB_MODE_4BPP);
     g_bar_plane_ready = false;
-    g_disp->clearWhite(false);
+    g_disp->clearWhite(true);
     g_disp->setMode(BB_MODE_4BPP);
     render_menu();
     render_thumbnail();
     if (g_info_visible) render_info_panel();
     if (g_confirm_visible) render_confirm_panel();
-    g_disp->fullUpdate(false, false);
+    // The selector is a second physical update; let that final partial update
+    // request power-down instead of cycling the rails between both stages.
+    g_disp->fullUpdate(false, true);
     g_disp->backupPlane();
     t2_btn_capture_end();
     // Keep the selector out of the 4bpp page. Only after the full refresh has

@@ -22,7 +22,10 @@ void loop() {
         app_process_captured_buttons();
         reader_document_poll();
         app_settings_poll();
-        if (power_manager_poll()) {
+        epaper.servicePower();
+        if (power_display_off_due()) epaper.einkPower(0);
+        const bool epd_power_busy = epaper.servicePower();
+        if (!epd_power_busy && power_manager_poll()) {
             // Consume the wake button immediately while PCA9535 INT is still
             // asserted and the mechanical button is likely still held.
             sysmode_handle_btn();

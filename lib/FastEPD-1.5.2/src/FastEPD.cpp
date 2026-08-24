@@ -391,6 +391,11 @@ int FASTEPD::einkPower(int bOn)
     return bbepEinkPower(&_state, bOn);
 } /* einkPower() */
 
+bool FASTEPD::servicePower(void)
+{
+    return bbepEinkPowerService(&_state);
+} /* servicePower() */
+
 int FASTEPD::clearWhite(bool bKeepOn)
 {
     if (bbepEinkPower(&_state, 1) != BBEP_SUCCESS) return BBEP_IO_ERROR;

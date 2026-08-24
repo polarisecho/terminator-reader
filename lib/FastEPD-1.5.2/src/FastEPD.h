@@ -223,6 +223,14 @@ typedef struct tag_fastepdstate
     BB_UPDATE_CALLBACK *pfnUpdateCallback;
     void *pUpdateCallbackUser;
     uint16_t updateCallbackDivider;
+    // Non-blocking ED115OC1 power-down state.  The main loop services this
+    // after a refresh so the TPS active-discharge interval does not stall UI.
+    uint8_t powerDownPhase;
+    uint8_t powerDownFault;
+    uint8_t powerDownLastPG;
+    uint8_t powerDownReserved;
+    uint32_t powerDownStartedMs;
+    uint32_t powerDownDeadlineMs;
 } FASTEPDSTATE;
 
 #ifdef __cplusplus
@@ -256,6 +264,9 @@ class FASTEPD
     uint8_t *previousBuffer(void) { return _state.pPrevious;}
     uint8_t *currentBuffer(void) { return _state.pCurrent;}
     int einkPower(int bOn);
+    // Progress an asynchronous panel power-down. Returns true while pending.
+    bool servicePower(void);
+    bool powerTransitionPending(void) const { return _state.powerDownPhase != 0; }
     void deInit(void) {if (_state.pfnIODeInit) (*_state.pfnIODeInit)(&_state);}
     int fullUpdate(int iClearMode = CLEAR_SLOW, bool bKeepOn = false, BB_RECT *pRect = NULL);
     int partialUpdate(bool bKeepOn, int iStartRow = 0, int iEndRow = 4095);

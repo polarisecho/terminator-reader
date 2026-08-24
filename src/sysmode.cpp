@@ -171,7 +171,9 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
     utf8font_set_mode_callback(sys_get_mode);
     epaper.setMode(BB_MODE_1BPP);
     Serial.println("EPD clearWhite begin");
-    epd_rc = epaper.clearWhite(false);
+    // Keep power through the framebuffer drawing stage. The following full
+    // update is the final boot operation and owns the power-down request.
+    epd_rc = epaper.clearWhite(true);
     Serial.printf("EPD clearWhite rc=%d\n", epd_rc);
     epaper.fillCircle(logo_middle_x+cos(radians(LOGO_ANGLE_BASE))*logo_ring_radius, logo_middle_y+sin(radians(LOGO_ANGLE_BASE))*logo_ring_radius, logo_dot_radius, BBEP_BLACK);
     epaper.fillCircle(logo_middle_x+cos(radians(LOGO_ANGLE_BASE))*logo_ring_radius, logo_middle_y+sin(radians(LOGO_ANGLE_BASE))*logo_ring_radius, logo_dot_inner_radius, BBEP_WHITE);

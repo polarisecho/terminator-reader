@@ -52,6 +52,12 @@ void power_note_activity() {
     g_immediate_sleep = false;
 }
 
+bool power_display_off_due() {
+    const uint32_t now = millis();
+    return g_immediate_sleep ||
+           (uint32_t)(now - g_last_activity_ms) >= IDLE_SLEEP_MS;
+}
+
 void power_request_light_sleep() {
 #if !READER_ENABLE_LIGHT_SLEEP
     return;

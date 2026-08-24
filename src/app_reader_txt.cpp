@@ -999,7 +999,7 @@ static void turn_page(int new_page) {
         g_disp->fillScreen(0x0f);
         render_page_content(new_page);
     } else {
-        g_disp->clearWhite(false);
+        g_disp->clearWhite(true);
         render_page_content(new_page);
     }
 
@@ -1130,7 +1130,7 @@ void reader_txt_show_current() {
     g_disp->setMode(BB_MODE_4BPP);
     const bool external = is_external_page(g_cur_page);
     if (external) g_disp->fillScreen(0x0f);
-    else g_disp->clearWhite(false);
+    else g_disp->clearWhite(true);
     render_page_content(g_cur_page);
     const bool had_loading_overlay = loading_ui_take_shown();
     g_disp->fullUpdate(had_loading_overlay || external

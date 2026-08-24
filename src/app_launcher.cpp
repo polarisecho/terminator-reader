@@ -169,7 +169,7 @@ void app_launcher_show() {
         // framebuffer-only redraw can leave that image visible, so wash the
         // panel once when entering the launcher for the first time.
         g_launcher_disp->setMode(BB_MODE_1BPP);
-        g_launcher_disp->clearWhite(false);
+        g_launcher_disp->clearWhite(true);
         g_launcher_first_show = false;
     }
     draw_launcher();

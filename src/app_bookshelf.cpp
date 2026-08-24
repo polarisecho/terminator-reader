@@ -618,7 +618,7 @@ void refresh_tab_cursor(int old_cursor) {
 
 void draw_page_4bpp() {
     g_disp->setMode(BB_MODE_4BPP);
-    if (!loading_ui_was_shown()) g_disp->clearWhite(false);
+    if (!loading_ui_was_shown()) g_disp->clearWhite(true);
     g_disp->setMode(BB_MODE_4BPP);
     g_disp->fillScreen(0x0f);
     if (g_secondary) {

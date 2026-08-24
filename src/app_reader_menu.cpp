@@ -178,7 +178,7 @@ static void refresh_full() {
     if (!g_disp) return;
     t2_btn_capture_begin();
     unsigned long t0 = millis();
-    g_disp->clearWhite(false);
+    g_disp->clearWhite(true);
     unsigned long t1 = millis();
     g_disp->setMode(BB_MODE_1BPP);
 

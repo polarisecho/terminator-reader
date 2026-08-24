@@ -277,7 +277,7 @@ static bool open_image(const char* path, ImageType type,
         t2_btn_capture_begin();
         g_disp->setMode(BB_MODE_4BPP);
         g_disp->fillScreen(0x0f);
-        g_disp->fullUpdate(CLEAR_WHITE, false);
+        g_disp->fullUpdate(CLEAR_WHITE, true);
         g_disp->backupPlane();
         t2_btn_capture_end();
         Serial.printf("IMG: pre-clear WHITE cache=%s %s\n",
@@ -393,7 +393,7 @@ static void handle_txt_set_action(TxtSetAction act) {
                 app_set_mode(APP_MODE_READER);
                 g_disp->setMode(BB_MODE_4BPP);
                 if (loading_ui_was_shown()) g_disp->fillScreen(0x0f);
-                else g_disp->clearWhite(false);
+                else g_disp->clearWhite(true);
                 reader_document_render();
                 const bool had_loading_overlay = loading_ui_take_shown();
                 g_disp->fullUpdate(had_loading_overlay ? CLEAR_SLOW
@@ -459,7 +459,7 @@ static bool open_reader_document(const char* full_path,
         return false;
     }
     if (loading_ui_was_shown()) g_disp->fillScreen(0x0f);
-    else g_disp->clearWhite(false);
+    else g_disp->clearWhite(true);
     reader_document_render();
     const bool had_loading_overlay = loading_ui_take_shown();
     g_disp->fullUpdate(had_loading_overlay ? CLEAR_SLOW : CLEAR_NONE, false);
@@ -877,7 +877,7 @@ void app_handle_btn(uint8_t btn_state) {
                                 if (loading_ui_was_shown())
                                     g_disp->fillScreen(0x0f);
                                 else
-                                    g_disp->clearWhite(false);
+                                    g_disp->clearWhite(true);
                                 reader_document_render();
                                 const uint32_t render_ms = millis() - render_start;
                                 const uint32_t update_start = millis();

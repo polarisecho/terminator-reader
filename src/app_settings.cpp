@@ -386,7 +386,7 @@ void render() {
 void refresh_full() {
     if (!g_disp) return;
     t2_btn_capture_begin();
-    g_disp->clearWhite(false);
+    g_disp->clearWhite(true);
     g_disp->setMode(BB_MODE_1BPP);
     render();
     draw_bar(g_select, BBEP_BLACK);
