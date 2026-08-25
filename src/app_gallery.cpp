@@ -353,20 +353,32 @@ void draw_page() {
 
 void selection_bounds(int selected, int page, int* x, int* y, int* w,
                       int* h) {
+    if (!thumbnail_mode()) {
+        // Text mode uses the same compact marker style as the file/folder
+        // lists: an 80-pixel square immediately before the row label.
+        const int marker = 80;
+        *w = marker;
+        *h = marker;
+        if (selected == 0) {
+            *x = 120 - marker;
+            *y = kBackY + (kBackH - marker) / 2;
+        } else {
+            const int visible = selected - 1 - page * per_page();
+            *x = 180 - marker;
+            *y = kGridY + visible * 100 + (100 - marker) / 2;
+        }
+        return;
+    }
+
     if (selected == 0) {
         *x = 100; *y = kBackY - 5; *w = screen_w() - 200; *h = kBackH;
         return;
     }
     const int visible = selected - 1 - page * per_page();
-    if (thumbnail_mode()) {
-        *x = card_x(visible) - kSelectionPad;
-        *y = card_y(visible) - kSelectionPad;
-        *w = thumb_w() + 2 * kSelectionPad;
-        *h = thumb_h() + title_h() + 2 * kSelectionPad;
-    } else {
-        *x = 120; *y = kGridY + visible * 100;
-        *w = screen_w() - 240; *h = 90;
-    }
+    *x = card_x(visible) - kSelectionPad;
+    *y = card_y(visible) - kSelectionPad;
+    *w = thumb_w() + 2 * kSelectionPad;
+    *h = thumb_h() + title_h() + 2 * kSelectionPad;
 }
 
 void draw_selection(int selected, int page, uint8_t color) {
@@ -374,9 +386,14 @@ void draw_selection(int selected, int page, uint8_t color) {
     selection_bounds(selected, page, &x, &y, &w, &h);
     for (int i = 0; i < kSelectionWidth; ++i)
         g_disp->drawRect(x + i, y + i, w - i * 2, h - i * 2, color);
+    if (color == BBEP_WHITE)
+        g_disp->seed1bppPreviousBlackFrameMask(
+            x, y, w, h, kSelectionWidth);
 }
 
 void partial_x(int left, int right) {
+    // Selection callers pass exact logical clip endpoints. The rotated
+    // conversion includes the neighboring scan line at each endpoint.
     left = max(0, left); right = min(screen_w() - 1, right);
     int start = 0, end = screen_h() - 1;
     if (g_disp->getRotation() == 90 || g_disp->getRotation() == 270) {
@@ -410,7 +427,9 @@ void refresh_selection(int old_selected, int old_page) {
     selection_bounds(g_selected, g_page, &nx, &ny, &nw, &nh);
     draw_selection(old_selected, old_page, BBEP_WHITE);
     draw_selection(g_selected, g_page, BBEP_BLACK);
-    partial_x(min(ox, nx), max(ox + ow, nx + nw));
+    // The mask reaches one pixel outside the old frame; keep the hardware clip
+    // another pixel beyond that changed region.
+    partial_x(min(ox, nx) - 1, max(ox + ow, nx + nw) + 1);
 }
 
 } // namespace

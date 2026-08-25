@@ -70,6 +70,9 @@ static void draw_selection_frame(FASTEPD& disp, int item, uint8_t color) {
                       item_w - inset * 2, item_h - inset * 2,
                       color);
     }
+    if (color == BBEP_WHITE)
+        disp.seed1bppPreviousBlackFrameMask(
+            x, y, item_w, item_h, selection_width);
 }
 
 static void refresh_selection(int previous, int current) {
@@ -91,9 +94,15 @@ static void refresh_selection(int previous, int current) {
     } else {
         const int previous_y = launcher_item_y(disp, previous);
         const int current_y = launcher_item_y(disp, current);
-        start = min(previous_y, current_y);
-        end = max(previous_y, current_y) + launcher_item_height(disp) - 1;
+        // The cleanup mask extends one pixel above and below the erased frame.
+        start = min(previous_y, current_y) - 1;
+        end = max(previous_y, current_y) + launcher_item_height(disp);
     }
+    // Keep the partial-update clip one pixel beyond every changed mask pixel.
+    --start;
+    ++end;
+    start = max(0, start);
+    end = min(disp.height() - 1, end);
     disp.partialUpdate(false, start, end);
     t2_btn_capture_end();
 }

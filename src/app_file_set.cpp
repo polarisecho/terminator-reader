@@ -92,6 +92,9 @@ void draw_bar(int item, uint8_t color) {
     g_disp->fillRect(bar_x(), y, bar_w(), bar_w(), color);
     g_disp->fillRect(bar_x() + 3, y + 3, bar_w() - 6, bar_w() - 6,
                      BBEP_WHITE);
+    if (color == BBEP_WHITE)
+        g_disp->seed1bppPreviousBlackFrameMask(
+            bar_x(), y, bar_w(), bar_w(), 3);
 }
 
 void refresh_bar() {
@@ -109,13 +112,16 @@ void refresh_bar() {
     draw_bar(g_selected, BBEP_BLACK);
     int start, end;
     if (g_disp->getRotation() == 0) {
-        start = min(item_y(g_previous), item_y(g_selected));
+        start = min(item_y(g_previous), item_y(g_selected)) - 1;
         end = max(item_y(g_previous), item_y(g_selected)) + g_line_h - 1;
     } else {
         start = screen_w() - bar_x() - bar_w() - 1;
         end = screen_w() - bar_x();
     }
-    g_disp->partialUpdate(false, start, end);
+    --start;
+    ++end;
+    g_disp->partialUpdate(false, max(0, start),
+                          min(g_disp->height() - 1, end));
     t2_btn_capture_end();
     g_previous = g_selected;
 }

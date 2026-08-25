@@ -21,7 +21,13 @@ static int bar_x() { return g_x-50; }
 static int bar_w() { int w = g_line_h * 8 / 10;  return w; }
 static int list_text_x() { return bar_x() + bar_w() + 20; }
 static int bar_y(int sel, int page) { return g_y + g_line_h + (sel - page * g_per_page) * g_line_h; }
-static void draw_bar(int idx, int page, uint8_t c) { g_disp->fillRect(bar_x(), bar_y(idx, page), bar_w(), bar_w(), c);g_disp->fillRect(bar_x()+3, bar_y(idx, page)+3, bar_w()-6, bar_w()-6, BBEP_WHITE); }
+static void draw_bar(int idx, int page, uint8_t c) {
+    const int x = bar_x(), y = bar_y(idx, page), w = bar_w();
+    g_disp->fillRect(x, y, w, w, c);
+    g_disp->fillRect(x + 3, y + 3, w - 6, w - 6, BBEP_WHITE);
+    if (c == BBEP_WHITE)
+        g_disp->seed1bppPreviousBlackFrameMask(x, y, w, w, 3);
+}
 
 static void format_size(char* out, size_t out_sz, size_t bytes) {
     if (bytes < 1024) {
@@ -208,14 +214,17 @@ static void refresh_partial() {
     if (rot == 0) {
         int y0 = bar_y(g_select_prev, g_page);
         int y1 = bar_y(g_select, g_page);
-        s = (y0 < y1 ? y0 : y1);
+        s = (y0 < y1 ? y0 : y1) - 1;
         e = (y0 < y1 ? y1 : y0) + g_line_h - 1;
     } else {
         int lw = g_disp->width();
         s = lw - bar_x() - bar_w() - 1;
         e = lw - bar_x();
     }
-    g_disp->partialUpdate(false, s, e);
+    --s;
+    ++e;
+    g_disp->partialUpdate(false, max(0, s),
+                          min(g_disp->height() - 1, e));
     t2_btn_capture_end();
     g_select_prev = g_select;
 }

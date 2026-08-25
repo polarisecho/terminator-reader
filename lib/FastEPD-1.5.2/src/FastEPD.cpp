@@ -79,6 +79,46 @@ void FASTEPD::seed1bppOverlayBlackRect(int x, int y, int w, int h)
     _state.pCurrent = current;
 }
 
+void FASTEPD::seed1bppPreviousBlackRect(int x, int y, int w, int h)
+{
+    if (_state.mode != BB_MODE_1BPP || !_state.pCurrent ||
+        !_state.pPrevious || w <= 0 || h <= 0) return;
+
+    // Draw through the normal rotation-aware path, but target only the saved
+    // comparison plane. The current plane remains white, so partialUpdate()
+    // generates an actual black-to-white transition for this rectangle.
+    uint8_t* current = _state.pCurrent;
+    _state.pCurrent = _state.pPrevious;
+    bbepRectangle(&_state, x, y, x + w - 1, y + h - 1, BBEP_BLACK, 1);
+    _state.pCurrent = current;
+}
+
+void FASTEPD::seed1bppPreviousBlackFrameMask(int x, int y, int w, int h,
+                                             int frameWidth)
+{
+    if (_state.native_width != 2760 || _state.native_height != 2070 ||
+        _state.mode != BB_MODE_1BPP || !_state.pCurrent ||
+        !_state.pPrevious || w <= 0 || h <= 0 || frameWidth <= 0) return;
+
+    uint8_t* current = _state.pCurrent;
+    _state.pCurrent = _state.pPrevious;
+
+    // One-pixel perimeter outside the old frame.
+    bbepRectangle(&_state, x - 1, y - 1, x + w, y + h,
+                  BBEP_BLACK, 0);
+
+    // One-pixel perimeter in the empty area immediately inside its stroke.
+    const int ix1 = x + frameWidth;
+    const int iy1 = y + frameWidth;
+    const int ix2 = x + w - frameWidth - 1;
+    const int iy2 = y + h - frameWidth - 1;
+    if (ix2 >= ix1 && iy2 >= iy1) {
+        bbepRectangle(&_state, ix1, iy1, ix2, iy2, BBEP_BLACK, 0);
+    }
+
+    _state.pCurrent = current;
+}
+
 int FASTEPD::setCustomMatrix(const uint8_t *pMatrix, size_t matrix_size)
 {
     return bbepSetCustomMatrix(&_state, pMatrix, matrix_size);

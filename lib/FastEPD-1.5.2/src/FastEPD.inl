@@ -65,27 +65,31 @@ const uint8_t u8FivePointTwoMatrix[] = {
 /* 14 */  0, 0, 0, 0, 1, 1, 2, 2, 2, 0,
 /* 15 */  2, 2, 2, 2, 2, 2, 2, 2, 2, 0
 };
-// Experimental ED115OC1/Pearl matrix. Keep every gray transition identical
-// to the existing 5.2-inch matrix, but avoid repeatedly over-driving an
-// already-white background.  A white destination gets one final lightening
-// pass (matching the conservative endpoint used by the 10.3-inch matrix)
-// instead of nine consecutive lightening passes.
+// ED115OC1/Pearl matrix. The 10.3-inch gray transitions give a substantially
+// more ordered 16-level ramp on this panel than the 5.2-inch source matrix.
+// Keep this as a panel-specific copy so it can be tuned independently later.
+// Pure white deliberately receives only one final lightening pass; this is the
+// endpoint that eliminated the OC1 white-background memory/gray-shadow issue.
+// OC1 low-gray experiment: levels 2-7 retain their original final drive state
+// and neutralize one earlier darkening pulse instead. This reduces accumulated
+// black drive without repeating the previous all-white threshold jump.
+// Levels 0, 1 and 8-15 remain the verified 10.3-inch sequences.
 const uint8_t u8ED115OC1Matrix[] = {
 /* 0 */  0, 1, 1, 1, 1, 1, 1, 1, 1, 0,
-/* 1 */  0, 0, 0, 1, 1, 2, 1, 1, 1, 0,
-/* 2 */  0, 0, 0, 1, 1, 1, 1, 2, 1, 0,
-/* 3 */  0, 0, 0, 0, 0, 1, 2, 1, 1, 0,
-/* 4 */  0, 1, 1, 1, 2, 2, 2, 1, 1, 0,
-/* 5 */  0, 0, 0, 1, 1, 1, 1, 1, 2, 0,
-/* 6 */  0, 0, 0, 0, 1, 1, 1, 1, 2, 0,
-/* 7 */  0, 0, 0, 1, 1, 1, 2, 2, 1, 0,
-/* 8 */  0, 1, 1, 1, 1, 1, 2, 1, 2, 0,
-/* 9 */  0, 0, 0, 1, 1, 1, 2, 1, 2, 0,
-/* 10 */  0, 0, 0, 0, 1, 1, 2, 1, 2, 0,
-/* 11 */  0, 0, 1, 1, 1, 1, 1, 2, 2, 0,
-/* 12 */  0, 0, 0, 0, 0, 1, 2, 1, 2, 0,
-/* 13 */  0, 0, 1, 1, 1, 2, 1, 2, 2, 0,
-/* 14 */  0, 0, 0, 0, 1, 1, 2, 2, 2, 0,
+/* 1 */  0, 0, 0, 0, 0, 2, 1, 1, 1, 0,
+/* 2 */  0, 1, 1, 0, 1, 1, 1, 2, 1, 0,
+/* 3 */  0, 0, 0, 0, 0, 1, 1, 2, 1, 0,
+/* 4 */  0, 0, 0, 0, 0, 0, 1, 2, 1, 0,
+/* 5 */  0, 0, 0, 1, 1, 1, 2, 2, 1, 0,
+/* 6 */  0, 0, 0, 0, 0, 1, 2, 2, 1, 0,
+/* 7 */  0, 0, 0, 0, 1, 1, 1, 1, 2, 0,
+/* 8 */  1, 1, 1, 1, 1, 2, 1, 1, 2, 0,
+/* 9 */  0, 0, 0, 1, 1, 2, 1, 1, 2, 0,
+/* 10 */  0, 0, 1, 1, 1, 1, 2, 1, 2, 0,
+/* 11 */  0, 0, 0, 0, 1, 1, 2, 1, 2, 0,
+/* 12 */  0, 0, 0, 0, 0, 0, 2, 1, 2, 0,
+/* 13 */  0, 0, 0, 2, 2, 2, 1, 2, 2, 0,
+/* 14 */  0, 0, 0, 1, 2, 1, 2, 2, 2, 0,
 /* 15 */  0, 0, 0, 0, 0, 0, 0, 0, 2, 0
 };
 // For (Inkplate 5V2) 5.2" 1280x720 display

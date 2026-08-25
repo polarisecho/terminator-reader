@@ -521,32 +521,36 @@ void draw_footer() {
 }
 
 void draw_focus(uint8_t color) {
+    int x = 0, y = 0, w = 0, h = 0;
     if (g_focus == FOCUS_BOOK) {
         const int visible = g_selected - g_page * kPerPage;
         if (visible < 0 || visible >= kPerPage) return;
-        const int x = card_x(visible) - kSelectionPad;
-        const int y = card_y(visible) - kSelectionPad;
-        const int w = kCoverW + 2 * kSelectionPad;
-        const int h = kCoverH + kTitleH + kTimeH + 2 * kSelectionPad;
-        for (int inset = 0; inset < kSelectionWidth; ++inset)
-            g_disp->drawRect(x + inset, y + inset, w - inset * 2,
-                             h - inset * 2, color);
+        x = card_x(visible) - kSelectionPad;
+        y = card_y(visible) - kSelectionPad;
+        w = kCoverW + 2 * kSelectionPad;
+        h = kCoverH + kTitleH + kTimeH + 2 * kSelectionPad;
     } else if (g_focus == FOCUS_BACK) {
-        const int x = kMarginX;
-        const int w = screen_w() - 2 * kMarginX;
-        for (int inset = 0; inset < kSelectionWidth; ++inset)
-            g_disp->drawRect(x + inset, kBackY + 8 + inset,
-                             w - inset * 2, kBackH - 16 - inset * 2, color);
+        x = kMarginX;
+        y = kBackY + 8;
+        w = screen_w() - 2 * kMarginX;
+        h = kBackH - 16;
     } else if (g_focus == FOCUS_TAB) {
-        const int x = tab_left(g_tab_cursor) + 10;
-        for (int inset = 0; inset < kSelectionWidth; ++inset)
-            g_disp->drawRect(x + inset, kTabStripTop + 8 + inset,
-                             tab_width(g_tab_cursor) - 20 - inset * 2,
-                             kTabH - 16 - inset * 2, color);
+        x = tab_left(g_tab_cursor) + 10;
+        y = kTabStripTop + 8;
+        w = tab_width(g_tab_cursor) - 20;
+        h = kTabH - 16;
     }
+    for (int inset = 0; inset < kSelectionWidth; ++inset)
+        g_disp->drawRect(x + inset, y + inset, w - inset * 2,
+                         h - inset * 2, color);
+    if (color == BBEP_WHITE)
+        g_disp->seed1bppPreviousBlackFrameMask(
+            x, y, w, h, kSelectionWidth);
 }
 
 void partial_logical_x(int left, int right) {
+    // Focus bounds use a right-exclusive endpoint. The rotated conversion
+    // includes the neighboring scan line at each endpoint.
     if (left > right) { const int t = left; left = right; right = t; }
     left = max(0, left);
     right = min(screen_w() - 1, right);
@@ -592,7 +596,7 @@ void refresh_focus(Focus old_focus, int old_selected, int old_page) {
     g_focus = current_focus; g_selected = current_selected; g_page = current_page;
     draw_focus(focus_frame_color(true));
     focus_bounds(g_focus, g_selected, g_page, &l1, &r1);
-    partial_logical_x(min(l0, l1), max(r0, r1));
+    partial_logical_x(min(l0, l1) - 1, max(r0, r1) + 1);
 }
 
 void refresh_tab_cursor(int old_cursor) {
@@ -613,7 +617,8 @@ void refresh_tab_cursor(int old_cursor) {
         g_disp->fillRect(tab_left(current) + 20, line_y,
                          tab_width(current) - 40, 7, BBEP_BLACK);
     }
-    partial_logical_x(min(old_left, new_left), max(old_right, new_right));
+    partial_logical_x(min(old_left, new_left) - 1,
+                      max(old_right, new_right) + 1);
 }
 
 void draw_page_4bpp() {
@@ -690,7 +695,7 @@ void refresh_full() {
         left = min(left, mode_left);
         right = max(right, mode_right);
     }
-    partial_logical_x(left, right);
+    partial_logical_x(left - 1, right + 1);
     t2_btn_capture_end();
     if (app_is_shift()) sysmode_refresh_shift_indicator(*g_disp);
 }

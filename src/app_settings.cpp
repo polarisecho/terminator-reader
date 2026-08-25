@@ -241,9 +241,11 @@ void draw_bar(int item, uint8_t color) {
     if (!choice_panel() && item / rows_per_page() != g_page) return;
     const int x = selection_bar_x();
     const int y = selection_y(item);
-    g_disp->fillRect(x, y, bar_w(), g_line_h * 4 / 5, color);
-    g_disp->fillRect(x + 4, y + 4, bar_w() - 8,
-                     g_line_h * 4 / 5 - 8, BBEP_WHITE);
+    const int w = bar_w(), h = g_line_h * 4 / 5;
+    g_disp->fillRect(x, y, w, h, color);
+    g_disp->fillRect(x + 4, y + 4, w - 8, h - 8, BBEP_WHITE);
+    if (color == BBEP_WHITE)
+        g_disp->seed1bppPreviousBlackFrameMask(x, y, w, h, 4);
 }
 
 void partial_logical_x(int x, int width) {
@@ -401,7 +403,7 @@ void refresh_selection() {
     g_disp->setMode(BB_MODE_1BPP);
     draw_bar(g_previous, BBEP_WHITE);
     draw_bar(g_select, BBEP_BLACK);
-    partial_logical_x(selection_bar_x(), bar_w() + 1);
+    partial_logical_x(selection_bar_x() - 1, bar_w() + 2);
     t2_btn_capture_end();
     g_previous = g_select;
 }

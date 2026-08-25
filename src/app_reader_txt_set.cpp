@@ -69,9 +69,11 @@ static int bar_x() { return g_x - bar_w() - g_ui.px(10); }
 static int bar_y(int idx) { return item_y(idx); }
 
 static void draw_bar(int idx, uint8_t c) {
-    g_disp->fillRect(bar_x(), bar_y(idx), bar_w(), bar_h(), c);
-    g_disp->fillRect(bar_x()+4, bar_y(idx)+4,
-                     bar_w()-8, bar_h()-8, BBEP_WHITE);
+    const int x = bar_x(), y = bar_y(idx), w = bar_w(), h = bar_h();
+    g_disp->fillRect(x, y, w, h, c);
+    g_disp->fillRect(x + 4, y + 4, w - 8, h - 8, BBEP_WHITE);
+    if (c == BBEP_WHITE)
+        g_disp->seed1bppPreviousBlackFrameMask(x, y, w, h, 4);
 }
 
 static int bookmark_x() { return g_x + g_ui.px(520); }
@@ -168,6 +170,9 @@ static void draw_toc_bar(int index, uint8_t color) {
     const int y = toc_row_y(index);
     g_disp->fillRect(x, y, bar_w(), bar_h(), color);
     g_disp->fillRect(x + 4, y + 4, bar_w() - 8, bar_h() - 8, BBEP_WHITE);
+    if (color == BBEP_WHITE)
+        g_disp->seed1bppPreviousBlackFrameMask(
+            x, y, bar_w(), bar_h(), 4);
 }
 
 static int toc_page_right() { return scr_w() - g_ui.px(50); }
@@ -310,7 +315,8 @@ static void refresh_toc_selection(int old_first) {
     const int right = max(toc_bar_x(g_toc_prev), toc_bar_x(g_toc_select)) + bar_w();
     const int update_right = max(
         right, toc_header_current_x() + toc_header_number_w());
-    partial_logical_x(left, update_right - left + 1);
+    // One more guard pixel outside the one-pixel cleanup mask.
+    partial_logical_x(left - 1, update_right - left + 3);
     t2_btn_capture_end();
 }
 
@@ -344,11 +350,12 @@ static void partial_logical_x(int x, int width) {
 }
 
 static void draw_bookmark_bar(int idx, uint8_t color) {
-    const int bw = bookmark_bar_w();
-    const int by = bookmark_y(idx);
-    g_disp->fillRect(bookmark_bar_x(), by, bw, bw * 8 / 6, color);
-    g_disp->fillRect(bookmark_bar_x() + 4, by + 4,
-                     bw - 8, bw * 8 / 6 - 8, BBEP_WHITE);
+    const int x = bookmark_bar_x(), y = bookmark_y(idx);
+    const int w = bookmark_bar_w(), h = w * 8 / 6;
+    g_disp->fillRect(x, y, w, h, color);
+    g_disp->fillRect(x + 4, y + 4, w - 8, h - 8, BBEP_WHITE);
+    if (color == BBEP_WHITE)
+        g_disp->seed1bppPreviousBlackFrameMask(x, y, w, h, 4);
 }
 
 static void render_bookmark_panel() {
@@ -475,7 +482,7 @@ static void refresh_bookmark_selection() {
     t2_btn_capture_begin();
     draw_bookmark_bar(g_bookmark_prev, BBEP_WHITE);
     draw_bookmark_bar(g_bookmark_select, BBEP_BLACK);
-    partial_logical_x(bookmark_bar_x(), bookmark_bar_w() + 1);
+    partial_logical_x(bookmark_bar_x() - 1, bookmark_bar_w() + 3);
     t2_btn_capture_end();
     g_bookmark_prev = g_bookmark_select;
 }
@@ -603,7 +610,7 @@ static void refresh_partial() {
     if (rot == 0) {
         int y0 = bar_y(g_select_prev);
         int y1 = bar_y(g_select);
-        s = (y0 < y1 ? y0 : y1);
+        s = (y0 < y1 ? y0 : y1) - 1;
         e = (y0 < y1 ? y1 : y0) + g_line_h - 1;
     } else {
         const int lw = g_disp->width();
@@ -612,6 +619,8 @@ static void refresh_partial() {
         s = lw - bar_x() - bar_w() - 1;
         e = lw - bar_x();
     }
+    --s;
+    ++e;
     Serial.printf("txt_set partial: box_x=%d..%d native=%d..%d\n",
                   bar_x(), bar_x() + bar_w() - 1, s, e);
     finish_partial(s, e);

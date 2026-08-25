@@ -285,6 +285,13 @@ class FASTEPD
     // 4bpp update. Unregistered pixels are assumed white. Both 1bpp planes are
     // seeded identically, so later overlay drawing creates correct transitions.
     void seed1bppOverlayBlackRect(int x, int y, int w, int h);
+    // Mark only the saved comparison plane as black. If the current plane is
+    // white here, partialUpdate() emits a deliberate black-to-white pulse.
+    void seed1bppPreviousBlackRect(int x, int y, int w, int h);
+    // Force one-pixel black-to-white cleanup bands immediately outside and
+    // inside a known empty selection frame. No-op on panels other than ED115OC1.
+    void seed1bppPreviousBlackFrameMask(int x, int y, int w, int h,
+                                        int frameWidth);
     void invertRect(int x, int y, int w, int h);
     void drawRoundRect(int x, int y, int w, int h, int r, uint8_t color);
     void fillRoundRect(int x, int y, int w, int h, int r, uint8_t color);
