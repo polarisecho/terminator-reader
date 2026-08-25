@@ -149,7 +149,7 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
     // ED115OC1 timing trial promoted from the LUT debugger. Other displays,
     // including ED103TC2, retain the selected board's default bus speed.
     const uint32_t panel_bus_speed =
-        (READER_DISPLAY_PANEL == BBEP_DISPLAY_ED1150C1) ? 24000000U : 0U;
+        (READER_DISPLAY_PANEL == BBEP_DISPLAY_ED1150C1) ? 20000000U : 0U;
     Serial.printf("EPD initPanel begin board=%d bus=%luHz\n",
                   READER_PANEL_BOARD,
                   static_cast<unsigned long>(panel_bus_speed));
