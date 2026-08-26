@@ -32,6 +32,8 @@ enum View : uint8_t {
     VIEW_GALLERY_SIZE,
     VIEW_FOLDER,
     VIEW_MISC,
+    VIEW_DEBUG,
+    VIEW_DEBUG_GRAYSCALE,
 };
 
 FASTEPD* g_disp = nullptr;
@@ -110,13 +112,15 @@ const char* title() {
         case VIEW_GALLERY_SIZE: return "图库默认大小";
         case VIEW_FOLDER: return "文件夹设置";
         case VIEW_MISC: return "其他设置";
+        case VIEW_DEBUG: return "调试";
+        case VIEW_DEBUG_GRAYSCALE: return "灰阶测试";
     }
     return "设置";
 }
 
 int item_count() {
     switch (g_view) {
-        case VIEW_ROOT: return 6;
+        case VIEW_ROOT: return 7;
         case VIEW_NETWORK_TRANSFER: return 1;
         case VIEW_SYSTEM: return 3;
         case VIEW_WIFI: return 1;
@@ -130,6 +134,8 @@ int item_count() {
         case VIEW_GALLERY_SIZE: return 2;
         case VIEW_FOLDER:
         case VIEW_MISC: return 1;
+        case VIEW_DEBUG: return 2;
+        case VIEW_DEBUG_GRAYSCALE: return 1;
     }
     return 1;
 }
@@ -139,7 +145,7 @@ const char* item_text(int index, char* out, size_t out_size) {
     switch (g_view) {
         case VIEW_ROOT: {
             static const char* const v[] = {
-                "返回", "系统设置", "阅读器", "图库", "文件夹", "其他"
+                "返回", "系统设置", "阅读器", "图库", "文件夹", "其他", "调试"
             };
             return v[index];
         }
@@ -204,6 +210,10 @@ const char* item_text(int index, char* out, size_t out_size) {
         }
         case VIEW_FOLDER:
         case VIEW_MISC: return "返回";
+        case VIEW_DEBUG:
+            return index == 0 ? "返回" : "灰阶测试";
+        case VIEW_DEBUG_GRAYSCALE:
+            return "返回";
     }
     return "";
 }
@@ -387,6 +397,70 @@ void render() {
 
 void refresh_full() {
     if (!g_disp) return;
+    if (g_view == VIEW_DEBUG_GRAYSCALE) {
+        t2_btn_capture_begin();
+        g_disp->setMode(BB_MODE_4BPP);
+        g_disp->fillScreen(15);
+
+        const int width = g_disp->width();
+        const int height = g_disp->height();
+        const int margin_y = max(2, g_ui.px(12));
+        const int row_h = max(1, (height - 2 * margin_y) / 16);
+        const int label_w = max(g_ui.px(115),
+                                utf8font_measure_text("15") + g_ui.px(16));
+        const int gap = max(2, g_ui.px(8));
+        const int contact_w = min(width / 4, g_ui.px(440));
+        const int gray_x = label_w;
+        const int contact_x = width - contact_w;
+        const int gray_w = max(1, contact_x - gap - gray_x);
+
+        char label[8];
+        for (int gray = 0; gray < 16; ++gray) {
+            const int y0 = margin_y + gray * row_h;
+            const int y1 = (gray == 15) ? height - margin_y
+                                        : margin_y + (gray + 1) * row_h;
+            const int rh = max(1, y1 - y0);
+
+            snprintf(label, sizeof(label), "%d", gray);
+            utf8font_drawSingleLine_buf(label, g_ui.px(4), y0,
+                                        label_w - gap, rh,
+                                        g_disp->currentBuffer(), width,
+                                        height);
+            g_disp->fillRect(gray_x, y0, gray_w, rh, gray);
+
+            // Each row compares this gray with the next one. The final row
+            // closes the loop with 15/0. A comb-shaped boundary exercises
+            // direct contact in both directions; the four rightmost pixels
+            // reproduce the A/B/A single-pixel glitch seen in cached images.
+            const int other = gray == 15 ? 0 : gray + 1;
+            const int split = contact_x + contact_w / 2;
+            const int tooth = max(2, contact_w / 8);
+            g_disp->fillRect(contact_x, y0, split - contact_x, rh, gray);
+            g_disp->fillRect(split, y0, width - split, rh, other);
+            const int bands = 6;
+            for (int band = 0; band < bands; ++band) {
+                const int by0 = y0 + band * rh / bands;
+                const int by1 = y0 + (band + 1) * rh / bands;
+                if ((band & 1) == 0)
+                    g_disp->fillRect(split - tooth, by0, tooth,
+                                     max(1, by1 - by0), other);
+                else
+                    g_disp->fillRect(split, by0, tooth,
+                                     max(1, by1 - by0), gray);
+            }
+            if (contact_w >= 8) {
+                g_disp->fillRect(width - 4, y0, 1, rh, gray);
+                g_disp->fillRect(width - 3, y0, 1, rh, other);
+                g_disp->fillRect(width - 2, y0, 1, rh, gray);
+                g_disp->fillRect(width - 1, y0, 1, rh, other);
+            }
+        }
+
+        g_disp->fullUpdate(CLEAR_FAST, false);
+        g_disp->backupPlane();
+        t2_btn_capture_end();
+        return;
+    }
     t2_btn_capture_begin();
     g_disp->clearWhite(true);
     g_disp->setMode(BB_MODE_1BPP);
@@ -657,7 +731,9 @@ View parent_view() {
         case VIEW_GALLERY_GRAY:
         case VIEW_GALLERY_SIZE: return VIEW_GALLERY;
         case VIEW_FOLDER:
-        case VIEW_MISC: return VIEW_ROOT;
+        case VIEW_MISC:
+        case VIEW_DEBUG: return VIEW_ROOT;
+        case VIEW_DEBUG_GRAYSCALE: return VIEW_DEBUG;
         case VIEW_ROOT: return VIEW_ROOT;
     }
     return VIEW_ROOT;
@@ -742,7 +818,8 @@ bool app_settings_enter() {
             else if (g_select == 2) set_view(VIEW_READER);
             else if (g_select == 3) set_view(VIEW_GALLERY);
             else if (g_select == 4) set_view(VIEW_FOLDER);
-            else set_view(VIEW_MISC);
+            else if (g_select == 5) set_view(VIEW_MISC);
+            else set_view(VIEW_DEBUG);
             break;
         case VIEW_SYSTEM:
             if (g_select == 0) set_view(VIEW_ROOT);
@@ -823,6 +900,13 @@ bool app_settings_enter() {
             break;
         case VIEW_FOLDER:
         case VIEW_MISC: set_view(VIEW_ROOT); break;
+        case VIEW_DEBUG:
+            if (g_select == 0) set_view(VIEW_ROOT);
+            else set_view(VIEW_DEBUG_GRAYSCALE);
+            break;
+        case VIEW_DEBUG_GRAYSCALE:
+            set_view(VIEW_DEBUG);
+            break;
     }
     return false;
 }
