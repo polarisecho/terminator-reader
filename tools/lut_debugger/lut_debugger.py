@@ -169,9 +169,19 @@ class LutDebugger(tk.Tk):
             messagebox.showerror("未找到串口", "请连接设备后点击“重新扫描”。")
             return
         try:
-            self.serial_port = serial.Serial(
-                port, BAUD, timeout=0.2, write_timeout=2
-            )
+            # Configure modem-control lines before opening. USB/UART bridges
+            # commonly wire DTR/RTS to ESP32 EN/BOOT; pyserial's defaults can
+            # otherwise reset the main firmware just after the user enters the
+            # on-device grayscale test page.
+            opened = serial.Serial()
+            opened.port = port
+            opened.baudrate = BAUD
+            opened.timeout = 0.2
+            opened.write_timeout = 2
+            opened.dtr = False
+            opened.rts = False
+            opened.open()
+            self.serial_port = opened
         except serial.SerialException as exc:
             messagebox.showerror("连接失败", str(exc))
             return
