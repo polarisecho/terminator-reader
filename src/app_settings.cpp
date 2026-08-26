@@ -61,6 +61,7 @@ uint8_t g_gallery_type = 0;
 bool g_gallery_show_filename = false;
 bool g_gallery_linear_gray = false;
 bool g_gallery_fullscreen = true;
+bool g_gallery_fs_dither = false;
 bool g_wifi_debug_pending = false;
 uint32_t g_wifi_debug_started = 0;
 
@@ -128,7 +129,7 @@ int item_count() {
         case VIEW_FOOTER_RIGHT: return 3;
         case VIEW_FOOTER_CENTER: return 4;
         case VIEW_FONT: return 3;
-        case VIEW_GALLERY: return 6;
+        case VIEW_GALLERY: return 7;
         case VIEW_GALLERY_TYPE: return 3;
         case VIEW_GALLERY_GRAY: return 2;
         case VIEW_GALLERY_SIZE: return 2;
@@ -188,6 +189,11 @@ const char* item_text(int index, char* out, size_t out_size) {
             if (index == 4) {
                 snprintf(out, out_size, "显示文件名  [%s]",
                          g_gallery_show_filename ? "开" : "关");
+                return out;
+            }
+            if (index == 5) {
+                snprintf(out, out_size, "Floyd-Steinberg抖动  [%s]",
+                         g_gallery_fs_dither ? "开" : "关");
                 return out;
             }
             return "清除图库缓存";
@@ -753,6 +759,7 @@ void app_settings_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
         g_gallery_show_filename = g_prefs.getBool("gallery_name", false);
         g_gallery_linear_gray = g_prefs.getBool("gallery_linear", false);
         g_gallery_fullscreen = g_prefs.getBool("gallery_full", true);
+        g_gallery_fs_dither = g_prefs.getBool("gallery_fs", false);
         power_set_auto_sleep_enabled(g_prefs.getBool("auto_sleep", true));
     }
     g_wifi_enabled = false;
@@ -875,9 +882,15 @@ bool app_settings_enter() {
                 if (g_prefs_ready)
                     g_prefs.putBool("gallery_name", g_gallery_show_filename);
                 refresh_item_line(4);
-            } else {
+            } else if (g_select == 5) {
+                g_gallery_fs_dither = !g_gallery_fs_dither;
+                if (g_prefs_ready)
+                    g_prefs.putBool("gallery_fs", g_gallery_fs_dither);
                 img_clear_all_gallery_caches();
                 refresh_item_line(5);
+            } else {
+                img_clear_all_gallery_caches();
+                refresh_item_line(6);
             }
             break;
         case VIEW_GALLERY_TYPE:
@@ -954,6 +967,7 @@ int app_settings_gallery_display_type() { return g_gallery_type; }
 bool app_settings_gallery_show_filename() { return g_gallery_show_filename; }
 bool app_settings_gallery_default_linear_gray() { return g_gallery_linear_gray; }
 bool app_settings_gallery_default_fullscreen() { return g_gallery_fullscreen; }
+bool app_settings_gallery_floyd_steinberg() { return g_gallery_fs_dither; }
 
 bool app_settings_apply_reader_fonts() {
     const int body = app_settings_reader_body_font_size();

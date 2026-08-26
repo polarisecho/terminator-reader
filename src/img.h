@@ -13,6 +13,10 @@ int  img_get_rotation();
 // should disable it after rendering so normal image-path policy is preserved.
 void img_set_force_linear_gray(bool enabled);
 
+// Experimental Floyd-Steinberg error diffusion. PNG is processed by scanline;
+// JPEG MCU callbacks are first collected into a complete MCU-height strip.
+void img_set_floyd_steinberg(bool enabled);
+
 // Scale small images up as well as large images down, preserving aspect ratio.
 void img_set_force_fullscreen(bool enabled);
 

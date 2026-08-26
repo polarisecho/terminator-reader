@@ -239,7 +239,8 @@ void draw_folder(const GalleryEntry& entry, int x, int y) {
 void draw_image(const GalleryEntry& entry, int x, int y) {
     img_set_cache_variant(mode() == 1 ? "gallery-small" : "gallery-large");
     image_set_apply(entry.path, 0,
-                    app_settings_gallery_default_linear_gray(), true);
+                    app_settings_gallery_default_linear_gray(), true,
+                    app_settings_gallery_floyd_steinberg());
     img_set_force_fullscreen(true);
     img_set_target_rect(x + kFrame, y + kFrame,
                         thumb_w() - 2 * kFrame, thumb_h() - 2 * kFrame);
@@ -249,6 +250,7 @@ void draw_image(const GalleryEntry& entry, int x, int y) {
         : img_show_jpg_cached(*g_disp, entry.path);
     img_clear_target_rect();
     img_set_force_linear_gray(false);
+    img_set_floyd_steinberg(false);
     if (!rendered) draw_x(x, y, thumb_w(), thumb_h());
     for (int i = 0; i < kFrame; ++i)
         g_disp->drawRect(x + i, y + i, thumb_w() - i * 2,
@@ -275,7 +277,8 @@ bool page_needs_thumbnails() {
         const int visible = i - start;
         const int x = card_x(visible), y = card_y(visible);
         image_set_apply(g_entries[i].path, 0,
-                        app_settings_gallery_default_linear_gray(), true);
+                        app_settings_gallery_default_linear_gray(), true,
+                        app_settings_gallery_floyd_steinberg());
         // Thumbnail generation always fills its own aspect-fit box. The
         // opened image's original/full-screen preference is unrelated.
         img_set_force_fullscreen(true);
@@ -287,6 +290,7 @@ bool page_needs_thumbnails() {
         if (needs_cache) break;
     }
     img_set_force_linear_gray(false);
+    img_set_floyd_steinberg(false);
     img_set_cache_variant(nullptr);
     return needs_cache;
 }

@@ -23,7 +23,8 @@ ImageSetResult image_set_back();
 // Load a per-image override and apply it to img.cpp. Defaults are used until
 // the user explicitly saves an override for that source path.
 void image_set_apply(const char* path, int default_angle,
-                     bool default_linear_gray, bool default_fullscreen);
+                     bool default_linear_gray, bool default_fullscreen,
+                     bool floyd_steinberg = false);
 // Persist a quick UP/DOWN rotation while preserving the image's gray and
 // sizing choices (or their supplied defaults when no override exists yet).
 void image_set_store_angle(const char* path, int angle,

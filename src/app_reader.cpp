@@ -233,11 +233,13 @@ static bool render_current_image() {
     g_disp->fillScreen(0x0F);
     image_set_apply(g_image_path, 0,
                     app_settings_gallery_default_linear_gray(),
-                    app_settings_gallery_default_fullscreen());
+                    app_settings_gallery_default_fullscreen(),
+                    app_settings_gallery_floyd_steinberg());
     const bool decoded = g_image_type == IMAGE_TYPE_JPG
         ? img_show_jpg_cached(*g_disp, g_image_path)
         : img_show_png_cached(*g_disp, g_image_path);
     img_set_force_linear_gray(false);
+    img_set_floyd_steinberg(false);
     if (!decoded) {
         const int error = img_get_last_error();
         img_draw_error_placeholder(*g_disp, g_image_path, error);
@@ -266,7 +268,8 @@ static bool open_image(const char* path, ImageType type,
     img_set_cache_variant(nullptr);
     image_set_apply(g_image_path, 0,
                     app_settings_gallery_default_linear_gray(),
-                    app_settings_gallery_default_fullscreen());
+                    app_settings_gallery_default_fullscreen(),
+                    app_settings_gallery_floyd_steinberg());
     img_clear_target_rect();
     const bool cache_ready = img_cache_ready(g_image_path);
     g_image_finish_with_none = return_mode == APP_MODE_GALLERY && cache_ready;

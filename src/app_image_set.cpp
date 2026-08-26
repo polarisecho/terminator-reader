@@ -289,7 +289,8 @@ void image_set_init(FASTEPD& disp, int x, int y, int right, int line_height) {
 }
 
 void image_set_apply(const char* path, int default_angle,
-                     bool default_linear_gray, bool default_fullscreen) {
+                     bool default_linear_gray, bool default_fullscreen,
+                     bool floyd_steinberg) {
     int angle = default_angle;
     bool linear = default_linear_gray;
     bool fullscreen = default_fullscreen;
@@ -297,6 +298,7 @@ void image_set_apply(const char* path, int default_angle,
     img_set_rotation(angle);
     img_set_force_linear_gray(linear);
     img_set_force_fullscreen(fullscreen);
+    img_set_floyd_steinberg(floyd_steinberg);
 }
 
 void image_set_store_angle(const char* path, int angle,

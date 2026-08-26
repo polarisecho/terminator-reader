@@ -42,6 +42,7 @@ bool app_settings_gallery_show_filename();
 // override. false=nonlinear gray scale 1, true=linear.
 bool app_settings_gallery_default_linear_gray();
 bool app_settings_gallery_default_fullscreen();
+bool app_settings_gallery_floyd_steinberg();
 // Loads the selected reader font pair just before a document is opened.
 // Existing page indexes carry a font-size signature and rebuild lazily.
 bool app_settings_apply_reader_fonts();

@@ -17,6 +17,7 @@
 // ── 图片渲染旋转接口（见 img.h�?──
 static int g_img_rotation = 0;
 static bool g_force_linear_gray = false;
+static bool g_floyd_steinberg = false;
 // Small images use the same aspect-fit policy as large images by default.
 static bool g_force_fullscreen = true;
 static bool g_target_rect_enabled = false;
@@ -31,6 +32,9 @@ void img_set_rotation(int rot) {
 int img_get_rotation() { return g_img_rotation; }
 void img_set_force_linear_gray(bool enabled) {
     g_force_linear_gray = enabled;
+}
+void img_set_floyd_steinberg(bool enabled) {
+    g_floyd_steinberg = enabled;
 }
 void img_set_force_fullscreen(bool enabled) {
     g_force_fullscreen = enabled;
@@ -96,6 +100,16 @@ struct JpegDrawContext {
   // 快速通道：rot=0 且无缩放时跳�?switch/mod/div
   bool fast_1x;     // img_rot==0 and both maps are identity
   int  native_pitch;// native 缓冲�?pitch（预计算�?
+  int32_t* src_rx;  // destination x -> rotated source x
+  int32_t* src_ry;  // destination y -> rotated source y
+  int dst_w, dst_h;
+  const int16_t* gray_level_fp;
+  int16_t* fs_curr;
+  int16_t* fs_next;
+  int fs_line_len;
+  uint8_t* fs_stripe;
+  int fs_stripe_y;
+  int fs_stripe_h;
 };
 
 // Aggressive white-biased nonlinear curve. These boundaries are deliberately
@@ -116,6 +130,10 @@ static const uint8_t kGrayTo4bppThresholds[16] = {
 // 256-entry LUT：避免每像素 16 次比�?
 static uint8_t kGrayLUT[256];
 static uint8_t kLinearGrayLUT[256];
+// Desired gray level in 8.8 fixed point. Error diffusion quantizes this to
+// the same 0..15 framebuffer values while preserving the local average.
+static int16_t kGrayLevelFP[256];
+static int16_t kLinearGrayLevelFP[256];
 static uint8_t kR5Lum[32], kG6Lum[64], kB5Lum[32];
 static bool     kGrayLUT_done = false;
 static void init_gray_lut() {
@@ -128,6 +146,33 @@ static void init_gray_lut() {
         }
         kGrayLUT[i] = v;
         kLinearGrayLUT[i] = (uint8_t)(i >> 4);
+        kLinearGrayLevelFP[i] = (int16_t)((i * 15 * 256 + 127) / 255);
+    }
+    // Interpolate between the centers of the nonlinear quantizer's bins.
+    // This retains its tone curve, but lets neighboring pixels share the
+    // fractional part instead of forcing every pixel to one hard level.
+    int centers_x2[16];
+    int lo = 0;
+    for (int level = 0; level < 16; ++level) {
+        const int hi = kGrayTo4bppThresholds[level];
+        centers_x2[level] = lo + hi;
+        lo = hi + 1;
+    }
+    for (int gray = 0; gray < 256; ++gray) {
+        const int gx2 = gray * 2;
+        if (gx2 <= centers_x2[0]) {
+            kGrayLevelFP[gray] = 0;
+            continue;
+        }
+        if (gx2 >= centers_x2[15]) {
+            kGrayLevelFP[gray] = 15 * 256;
+            continue;
+        }
+        int level = 0;
+        while (level < 15 && gx2 > centers_x2[level + 1]) ++level;
+        const int span = centers_x2[level + 1] - centers_x2[level];
+        const int frac = ((gx2 - centers_x2[level]) * 256 + span / 2) / span;
+        kGrayLevelFP[gray] = (int16_t)(level * 256 + frac);
     }
     // 77/150/28 sum to 255. Splitting RGB565 luminance into three tiny LUTs
     // avoids six integer divisions for every PNG pixel.
@@ -159,6 +204,14 @@ static const uint8_t* gray_lut_for_path(const char* path) {
     return img_path_uses_linear_gray(path) ? kLinearGrayLUT : kGrayLUT;
 }
 
+static bool img_path_uses_fs_dither(const char* path) {
+    if (!g_floyd_steinberg || !path) return false;
+    const char* ext = strrchr(path, '.');
+    return ext && (strcasecmp(ext, ".png") == 0 ||
+                   strcasecmp(ext, ".jpg") == 0 ||
+                   strcasecmp(ext, ".jpeg") == 0);
+}
+
 struct PngDrawContext {
   PNG* png;          // 用于 getLineAsRGB565
   uint8_t* buffer;
@@ -175,7 +228,33 @@ struct PngDrawContext {
   int32_t* src_ry;  // destination y -> rotated source y
   int dst_w, dst_h;
   uint16_t* line;   // RGB565 行缓�?
+  const int16_t* gray_level_fp;
+  int16_t* fs_curr;
+  int16_t* fs_next;
+  int fs_line_len;
 };
+
+static uint8_t fs_quantize(const int16_t* gray_level_fp,
+                           int16_t* fs_curr, int16_t* fs_next,
+                           int pos, uint8_t gray) {
+  int value = (int)gray_level_fp[gray] + fs_curr[pos + 1];
+  value = max(0, min(15 * 256, value));
+  const int level = max(0, min(15, (value + 128) >> 8));
+  const int error = value - level * 256;
+  fs_curr[pos + 2] += (int16_t)((error * 7) / 16);
+  fs_next[pos]     += (int16_t)((error * 3) / 16);
+  fs_next[pos + 1] += (int16_t)((error * 5) / 16);
+  fs_next[pos + 2] += (int16_t)(error / 16);
+  return (uint8_t)level;
+}
+
+static void fs_finish_line(int16_t** fs_curr, int16_t** fs_next,
+                           int fs_line_len) {
+  int16_t* old = *fs_curr;
+  *fs_curr = *fs_next;
+  *fs_next = old;
+  memset(*fs_next, 0, (size_t)(fs_line_len + 2) * sizeof(int16_t));
+}
 
 static bool compute_geometry(int iw, int ih, int scr_w, int scr_h,
                              int rotation, RenderGeometry* out) {
@@ -321,6 +400,54 @@ static void put_pixel_native(uint8_t* buf, int scr_w, int scr_h, int rotation,
   buf[idx] = cur;
 }
 
+static void jpeg_flush_fs_stripe(JpegDrawContext* ctx) {
+  if (!ctx || !ctx->fs_stripe || ctx->fs_stripe_y < 0 ||
+      ctx->fs_stripe_h <= 0) return;
+
+  for (int row = 0; row < ctx->fs_stripe_h; ++row) {
+    const int sy = ctx->fs_stripe_y + row;
+    if (sy < 0 || sy >= ctx->ih) continue;
+    const uint8_t* source_row = ctx->fs_stripe + (size_t)row * ctx->iw;
+    int fixed_dst;
+    if (ctx->img_rot == 90)
+      fixed_dst = ctx->map_rx[sy];
+    else if (ctx->img_rot == 180)
+      fixed_dst = ctx->map_ry[ctx->ih - 1 - sy];
+    else if (ctx->img_rot == 270)
+      fixed_dst = ctx->map_rx[ctx->ih - 1 - sy];
+    else
+      fixed_dst = ctx->map_ry[sy];
+    if (fixed_dst < 0) continue;
+
+    if (ctx->img_rot == 90 || ctx->img_rot == 270) {
+      const int dx = fixed_dst;
+      for (int dy = 0; dy < ctx->dst_h; ++dy) {
+        const int ry = ctx->src_ry[dy];
+        const int sx = (ctx->img_rot == 90) ? (ctx->iw - 1 - ry) : ry;
+        const uint8_t pix = fs_quantize(
+            ctx->gray_level_fp, ctx->fs_curr, ctx->fs_next,
+            dy, source_row[sx]);
+        put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h, ctx->rotation,
+                         ctx->dst_x + dx, ctx->dst_y + dy, pix);
+      }
+    } else {
+      const int dy = fixed_dst;
+      for (int dx = 0; dx < ctx->dst_w; ++dx) {
+        const int rx = ctx->src_rx[dx];
+        const int sx = (ctx->img_rot == 180) ? (ctx->iw - 1 - rx) : rx;
+        const uint8_t pix = fs_quantize(
+            ctx->gray_level_fp, ctx->fs_curr, ctx->fs_next,
+            dx, source_row[sx]);
+        put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h, ctx->rotation,
+                         ctx->dst_x + dx, ctx->dst_y + dy, pix);
+      }
+    }
+    fs_finish_line(&ctx->fs_curr, &ctx->fs_next, ctx->fs_line_len);
+  }
+  ctx->fs_stripe_y = -1;
+  ctx->fs_stripe_h = 0;
+}
+
 static int jpeg_draw(JPEGDRAW* pDraw) {
   loading_ui_poll();
   JpegDrawContext* ctx = static_cast<JpegDrawContext*>(pDraw->pUser);
@@ -330,6 +457,31 @@ static int jpeg_draw(JPEGDRAW* pDraw) {
   int w = pDraw->iWidthUsed, h = pDraw->iHeight;
   if (w <= 0 || h <= 0) return 1;
   const uint8_t* src = reinterpret_cast<const uint8_t*>(pDraw->pPixels);
+
+  // JPEGDEC emits one MCU-height strip as one or more left-to-right blocks.
+  // Collect the blocks, then diffuse errors over complete image scanlines so
+  // no artificial seam is introduced at a decoder block boundary.
+  if (ctx->fs_stripe) {
+    if (ctx->fs_stripe_y >= 0 && start_y != ctx->fs_stripe_y)
+      jpeg_flush_fs_stripe(ctx);
+    if (ctx->fs_stripe_y < 0) {
+      ctx->fs_stripe_y = start_y;
+      ctx->fs_stripe_h = min(h, ctx->ih - start_y);
+    }
+    const int copy_x = max(0, start_x);
+    const int source_skip = copy_x - start_x;
+    const int copy_w = min(w - source_skip, ctx->iw - copy_x);
+    if (copy_w > 0) {
+      const int rows = min(h, ctx->fs_stripe_h);
+      for (int row = 0; row < rows; ++row) {
+        memcpy(ctx->fs_stripe + (size_t)row * ctx->iw + copy_x,
+               src + (size_t)row * src_pitch + source_skip,
+               (size_t)copy_w);
+      }
+    }
+    if (start_x + w >= ctx->iw) jpeg_flush_fs_stripe(ctx);
+    return 1;
+  }
 
   // ── 快速通道：无旋转、无缩放 ──
   if (ctx->fast_1x) {
@@ -532,19 +684,31 @@ static int png_draw(PNGDRAW* pDraw) {
     for (int dy = 0; dy < ctx->dst_h; ++dy) {
       int ry = ctx->src_ry[dy];
       int sx = (ctx->img_rot == 90) ? (ctx->iw - 1 - ry) : ry;
-      uint8_t pix = ctx->gray_lut[rgb565_to_gray(ctx->line[sx])];
+      const uint8_t gray = rgb565_to_gray(ctx->line[sx]);
+      uint8_t pix = ctx->gray_level_fp
+          ? fs_quantize(ctx->gray_level_fp, ctx->fs_curr, ctx->fs_next,
+                        dy, gray)
+          : ctx->gray_lut[gray];
       put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h, ctx->rotation,
                        ctx->dst_x + dx, ctx->dst_y + dy, pix);
     }
+    if (ctx->gray_level_fp)
+      fs_finish_line(&ctx->fs_curr, &ctx->fs_next, ctx->fs_line_len);
   } else {
     int dy = fixed_dst;
     for (int dx = 0; dx < ctx->dst_w; ++dx) {
       int rx = ctx->src_rx[dx];
       int sx = (ctx->img_rot == 180) ? (ctx->iw - 1 - rx) : rx;
-      uint8_t pix = ctx->gray_lut[rgb565_to_gray(ctx->line[sx])];
+      const uint8_t gray = rgb565_to_gray(ctx->line[sx]);
+      uint8_t pix = ctx->gray_level_fp
+          ? fs_quantize(ctx->gray_level_fp, ctx->fs_curr, ctx->fs_next,
+                        dx, gray)
+          : ctx->gray_lut[gray];
       put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h, ctx->rotation,
                        ctx->dst_x + dx, ctx->dst_y + dy, pix);
     }
+    if (ctx->gray_level_fp)
+      fs_finish_line(&ctx->fs_curr, &ctx->fs_next, ctx->fs_line_len);
   }
   return 1;
 }
@@ -676,19 +840,62 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
   ctx.img_rot = g.img_rot;
   ctx.iw = diw; ctx.ih = dih;
   ctx.map_rx = map_rx; ctx.map_ry = map_ry;
+  ctx.dst_w = g.dst_w; ctx.dst_h = g.dst_h;
   ctx.dst_x = g.dst_x; ctx.dst_y = g.dst_y;
   ctx.fast_1x = (decode_scale == 1 && g.img_rot == 0 &&
                  g.dst_w == iw && g.dst_h == ih);
   int native_w = (g.rotation == 90 || g.rotation == 270) ? g.scr_h : g.scr_w;
   ctx.native_pitch = (native_w + 1) / 2;
+
+  const bool fs_enabled = img_path_uses_fs_dither(path);
+  if (fs_enabled) {
+    ctx.src_rx = build_dest_map(drw, g.dst_w);
+    ctx.src_ry = build_dest_map(drh, g.dst_h);
+    ctx.fs_line_len = (g.img_rot == 90 || g.img_rot == 270)
+        ? g.dst_h : g.dst_w;
+    ctx.fs_curr = (int16_t*)image_ps_malloc(
+        (size_t)(ctx.fs_line_len + 2) * sizeof(int16_t),
+        "JPEG FS current row");
+    ctx.fs_next = (int16_t*)image_ps_malloc(
+        (size_t)(ctx.fs_line_len + 2) * sizeof(int16_t),
+        "JPEG FS next row");
+    // JPEG MCU height is at most 16 output rows. A complete strip is small
+    // enough to retain while JPEGDEC emits its horizontal callback chunks.
+    ctx.fs_stripe = (uint8_t*)image_ps_malloc((size_t)diw * 16,
+                                              "JPEG MCU strip");
+    if (!ctx.src_rx || !ctx.src_ry || !ctx.fs_curr || !ctx.fs_next ||
+        !ctx.fs_stripe) {
+      g_last_image_error = JPEG_ERROR_MEMORY;
+      Serial.println("img: JPEG FS strip alloc failed");
+      free(ctx.src_rx); free(ctx.src_ry);
+      free(ctx.fs_curr); free(ctx.fs_next); free(ctx.fs_stripe);
+      free(map_rx); free(map_ry);
+      jpg->close();
+      delete jpg;
+      return false;
+    }
+    memset(ctx.fs_curr, 0,
+           (size_t)(ctx.fs_line_len + 2) * sizeof(int16_t));
+    memset(ctx.fs_next, 0,
+           (size_t)(ctx.fs_line_len + 2) * sizeof(int16_t));
+    ctx.gray_level_fp = img_path_uses_linear_gray(path)
+        ? kLinearGrayLevelFP : kGrayLevelFP;
+    ctx.fs_stripe_y = -1;
+  }
   jpg->setUserPointer(&ctx);
 
   jpg->setPixelType(EIGHT_BIT_GRAYSCALE);
   uint32_t decode_t0 = millis();
   int rc = jpg->decode(0, 0, decode_option);
+  jpeg_flush_fs_stripe(&ctx);
   uint32_t decode_ms = millis() - decode_t0;
   free(map_rx);
   free(map_ry);
+  free(ctx.src_rx);
+  free(ctx.src_ry);
+  free(ctx.fs_curr);
+  free(ctx.fs_next);
+  free(ctx.fs_stripe);
   if (rc == 0) {
     g_last_image_error = jpg->getLastError();
     Serial.printf("img: decode fail rc=%d err=%d w=%d h=%d bpp=%d\n",
@@ -821,6 +1028,27 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   ctx.dst_w = g.dst_w; ctx.dst_h = g.dst_h;
   ctx.dst_x = g.dst_x; ctx.dst_y = g.dst_y;
   ctx.line = line;
+  const bool fs_enabled = img_path_uses_fs_dither(path);
+  const int fs_line_len = (g.img_rot == 90 || g.img_rot == 270)
+      ? g.dst_h : g.dst_w;
+  if (fs_enabled) {
+    ctx.fs_curr = (int16_t*)image_ps_malloc(
+        (size_t)(fs_line_len + 2) * sizeof(int16_t), "PNG FS current row");
+    ctx.fs_next = (int16_t*)image_ps_malloc(
+        (size_t)(fs_line_len + 2) * sizeof(int16_t), "PNG FS next row");
+    if (!ctx.fs_curr || !ctx.fs_next) {
+      Serial.println("img: PNG FS buffers unavailable; using direct gray");
+      free(ctx.fs_curr);
+      free(ctx.fs_next);
+      ctx.fs_curr = ctx.fs_next = nullptr;
+    } else {
+      memset(ctx.fs_curr, 0, (size_t)(fs_line_len + 2) * sizeof(int16_t));
+      memset(ctx.fs_next, 0, (size_t)(fs_line_len + 2) * sizeof(int16_t));
+      ctx.fs_line_len = fs_line_len;
+      ctx.gray_level_fp = img_path_uses_linear_gray(path)
+          ? kLinearGrayLevelFP : kGrayLevelFP;
+    }
+  }
 
   uint32_t decode_t0 = millis();
   int rc = png->decode(&ctx, PNG_FAST_PALETTE); // no CRC; fast RGB565 palette
@@ -832,6 +1060,8 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   }
 
   free(line);
+  free(ctx.fs_curr);
+  free(ctx.fs_next);
   free(map_rx);
   free(map_ry);
   free(src_rx);
@@ -887,8 +1117,9 @@ static const uint16_t TMP_VERSION = IMG_GRAY_NONLINEAR ? 8 : 5;
 static const uint32_t TMP_FLAG_NATIVE_RECT = 1U;
 static const uint32_t TMP_FLAG_LINEAR_GRAY = 2U;
 static const uint32_t TMP_FLAG_FULLSCREEN = 4U;
+static const uint32_t TMP_FLAG_FS_DITHER = 8U;
 static const uint32_t TMP_FLAG_KNOWN = TMP_FLAG_NATIVE_RECT | TMP_FLAG_LINEAR_GRAY |
-                                       TMP_FLAG_FULLSCREEN;
+                                       TMP_FLAG_FULLSCREEN | TMP_FLAG_FS_DITHER;
 static const uint32_t TMP_DATA_OFFSET = 512U;
 static_assert(sizeof(TmpHdr) <= TMP_DATA_OFFSET, "cache header exceeds aligned block");
 
@@ -1345,7 +1576,8 @@ bool img_cache_ready(const char* img_path) {
     const bool linear_gray = img_path_uses_linear_gray(img_path);
     const uint32_t expected_flags = TMP_FLAG_NATIVE_RECT |
         (linear_gray ? TMP_FLAG_LINEAR_GRAY : 0U) |
-        (g_force_fullscreen ? TMP_FLAG_FULLSCREEN : 0U);
+        (g_force_fullscreen ? TMP_FLAG_FULLSCREEN : 0U) |
+        (img_path_uses_fs_dither(img_path) ? TMP_FLAG_FS_DITHER : 0U);
     const bool valid_rotation = hdr.panel_rot == 0 || hdr.panel_rot == 90 ||
                                 hdr.panel_rot == 180 || hdr.panel_rot == 270;
     const int logical_w = (hdr.panel_rot == 90 || hdr.panel_rot == 270)
@@ -1479,7 +1711,8 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
     const bool linear_gray = img_path_uses_linear_gray(img_path);
     const uint32_t expected_flags = TMP_FLAG_NATIVE_RECT |
         (linear_gray ? TMP_FLAG_LINEAR_GRAY : 0U) |
-        (g_force_fullscreen ? TMP_FLAG_FULLSCREEN : 0U);
+        (g_force_fullscreen ? TMP_FLAG_FULLSCREEN : 0U) |
+        (img_path_uses_fs_dither(img_path) ? TMP_FLAG_FS_DITHER : 0U);
     // ── 1. 读缓�?──
     uint32_t t0 = millis();
     FILE* fc = fopen(cpath, "rb");
@@ -1524,9 +1757,10 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
         }
         fclose(fc);
         if (ok) {
-            Serial.printf("img: cache HIT rect=%dx%d rot=%d gray=%s %ums\n",
+            Serial.printf("img: cache HIT rect=%dx%d rot=%d gray=%s dither=%s %ums\n",
                           hdr.w, hdr.h, g_img_rotation,
                           linear_gray ? "linear" : "nonlinear",
+                          img_path_uses_fs_dither(img_path) ? "FS" : "off",
                           (unsigned)(millis() - t0));
             return true;
         }
@@ -1598,11 +1832,12 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
     }
     uint32_t t_write = millis() - t2;
 
-    Serial.printf("img: render=%ums write=%ums total=%ums cache=%dx%d rot=%d gray=%s\n",
+    Serial.printf("img: render=%ums write=%ums total=%ums cache=%dx%d rot=%d gray=%s dither=%s\n",
                   (unsigned)t_render, (unsigned)t_write,
                   (unsigned)(millis() - t0),
                   rect_ok ? rect.w : 0, rect_ok ? rect.h : 0, g_img_rotation,
-                  linear_gray ? "linear" : "nonlinear");
+                  linear_gray ? "linear" : "nonlinear",
+                  img_path_uses_fs_dither(img_path) ? "FS" : "off");
     return true;
 }
 
