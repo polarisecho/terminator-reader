@@ -69,25 +69,26 @@ const uint8_t u8FivePointTwoMatrix[] = {
 // It keeps one leading neutral pass, six tuned drive passes, and one trailing
 // neutral pass. Detailed calibration history remains on the
 // codex/simple-lut-debugger branch.
-// Pure white deliberately receives only one final lightening pass; this is the
-// endpoint that eliminated the OC1 white-background memory/gray-shadow issue.
+// 2026-08-26 calibration: black-driving phases were moved earlier. The
+// exported 16x8 table is kept verbatim so image and built-in gray tests use
+// the same timing.
 const uint8_t u8ED115OC1Matrix[] = {
-/* 0 */  0, 1, 1, 1, 1, 1, 1, 0,
-/* 1 */  0, 0, 0, 1, 1, 2, 1, 0,
-/* 2 */  0, 0, 0, 0, 1, 2, 1, 0,
-/* 3 */  0, 0, 0, 2, 1, 2, 1, 0,
-/* 4 */  0, 0, 2, 2, 1, 2, 1, 0,
-/* 5 */  0, 0, 2, 1, 2, 2, 1, 0,
-/* 6 */  0, 2, 1, 2, 2, 2, 1, 0,
-/* 7 */  0, 0, 2, 2, 2, 2, 1, 0,
-/* 8 */  0, 0, 1, 1, 1, 1, 2, 0,
+/* 0 */  0, 1, 1, 1, 1, 1, 0, 0,
+/* 1 */  0, 0, 1, 1, 2, 1, 0, 0,
+/* 2 */  0, 0, 0, 1, 2, 1, 0, 0,
+/* 3 */  0, 0, 2, 1, 2, 1, 0, 0,
+/* 4 */  0, 2, 2, 1, 2, 1, 0, 0,
+/* 5 */  0, 2, 1, 2, 2, 1, 0, 0,
+/* 6 */  0, 1, 2, 2, 2, 1, 0, 0,
+/* 7 */  0, 0, 2, 2, 2, 1, 0, 0,
+/* 8 */  0, 0, 0, 1, 1, 1, 2, 0,
 /* 9 */  0, 1, 2, 1, 1, 1, 2, 0,
 /* 10 */  0, 1, 1, 2, 1, 1, 2, 0,
 /* 11 */  0, 0, 0, 2, 1, 1, 2, 0,
 /* 12 */  0, 0, 1, 1, 2, 1, 2, 0,
 /* 13 */  0, 0, 0, 1, 1, 2, 2, 0,
 /* 14 */  0, 1, 0, 0, 2, 2, 2, 0,
-/* 15 */  0, 0, 0, 0, 0, 0, 2, 0
+/* 15 */  0, 0, 0, 0, 0, 2, 2, 0
 };
 // For (Inkplate 5V2) 5.2" 1280x720 display
 const uint8_t u8Ink5V2Matrix[] = {
