@@ -64,16 +64,6 @@ bool g_gallery_fullscreen = true;
 bool g_wifi_debug_pending = false;
 uint32_t g_wifi_debug_started = 0;
 
-constexpr int kLutDebugGrayLevels = 16;
-constexpr int kLutDebugPasses = 8;
-constexpr int kLutDebugMatrixBytes =
-    kLutDebugGrayLevels * kLutDebugPasses;
-constexpr int kLutDebugCommandBytes = 4 + kLutDebugMatrixBytes;
-char g_lut_debug_command[kLutDebugCommandBytes + 2];
-size_t g_lut_debug_command_length = 0;
-uint8_t g_lut_debug_matrix[kLutDebugMatrixBytes];
-bool g_lut_debug_serial_enabled = false;
-
 bool station_connected() {
     if (WiFi.status() != WL_CONNECTED) return false;
     const IPAddress ip = WiFi.localIP();
@@ -405,168 +395,70 @@ void render() {
                              footer_y, w - 5, g_line_h);
 }
 
-void draw_grayscale_test_buffer() {
-    g_disp->setMode(BB_MODE_4BPP);
-    g_disp->fillScreen(15);
-
-    const int width = g_disp->width();
-    const int height = g_disp->height();
-    const int margin_y = max(2, g_ui.px(12));
-    const int row_h = max(1, (height - 2 * margin_y) / 16);
-    const int label_w = max(g_ui.px(115),
-                            utf8font_measure_text("15") + g_ui.px(16));
-    const int gap = max(2, g_ui.px(8));
-    const int contact_w = min(width / 4, g_ui.px(440));
-    const int gray_x = label_w;
-    const int contact_x = width - contact_w;
-    const int gray_w = max(1, contact_x - gap - gray_x);
-
-    char label[8];
-    for (int gray = 0; gray < 16; ++gray) {
-        const int y0 = margin_y + gray * row_h;
-        const int y1 = (gray == 15) ? height - margin_y
-                                    : margin_y + (gray + 1) * row_h;
-        const int rh = max(1, y1 - y0);
-
-        snprintf(label, sizeof(label), "%d", gray);
-        utf8font_drawSingleLine_buf(label, g_ui.px(4), y0,
-                                    label_w - gap, rh,
-                                    g_disp->currentBuffer(), width, height);
-        g_disp->fillRect(gray_x, y0, gray_w, rh, gray);
-
-        // Each row compares this gray with the next one. The final row closes
-        // the loop with 15/0. The comb and the four rightmost pixels exercise
-        // direct contact and the A/B/A glitch found in cached gradients.
-        const int other = gray == 15 ? 0 : gray + 1;
-        const int split = contact_x + contact_w / 2;
-        const int tooth = max(2, contact_w / 8);
-        g_disp->fillRect(contact_x, y0, split - contact_x, rh, gray);
-        g_disp->fillRect(split, y0, width - split, rh, other);
-        const int bands = 6;
-        for (int band = 0; band < bands; ++band) {
-            const int by0 = y0 + band * rh / bands;
-            const int by1 = y0 + (band + 1) * rh / bands;
-            if ((band & 1) == 0)
-                g_disp->fillRect(split - tooth, by0, tooth,
-                                 max(1, by1 - by0), other);
-            else
-                g_disp->fillRect(split, by0, tooth,
-                                 max(1, by1 - by0), gray);
-        }
-        if (contact_w >= 8) {
-            g_disp->fillRect(width - 4, y0, 1, rh, gray);
-            g_disp->fillRect(width - 3, y0, 1, rh, other);
-            g_disp->fillRect(width - 2, y0, 1, rh, gray);
-            g_disp->fillRect(width - 1, y0, 1, rh, other);
-        }
-    }
-}
-
-int refresh_grayscale_test() {
-    t2_btn_capture_begin();
-    draw_grayscale_test_buffer();
-    const int rc = g_disp->fullUpdate(CLEAR_FAST, false);
-    g_disp->backupPlane();
-    t2_btn_capture_end();
-    return rc;
-}
-
-void lut_debug_process_command() {
-    if (g_lut_debug_command_length == 4 &&
-        memcmp(g_lut_debug_command, "PING", 4) == 0) {
-        Serial.printf(
-            "LUTDBG READY panel=ED115OC1 levels=16 passes=%d values=0..2 mode=settings\n",
-            kLutDebugPasses);
-        g_lut_debug_command_length = 0;
-        return;
-    }
-    if (g_lut_debug_command_length !=
-            static_cast<size_t>(kLutDebugCommandBytes) ||
-        memcmp(g_lut_debug_command, "LUT ", 4) != 0) {
-        Serial.printf("LUTDBG ERROR malformed expected=LUT+%d-digits got=%u\n",
-                      kLutDebugMatrixBytes,
-                      static_cast<unsigned>(g_lut_debug_command_length));
-        g_lut_debug_command_length = 0;
-        return;
-    }
-    for (int i = 0; i < kLutDebugMatrixBytes; ++i) {
-        const char value = g_lut_debug_command[4 + i];
-        if (value < '0' || value > '2') {
-            Serial.printf("LUTDBG ERROR invalid index=%d value=0x%02X\n", i,
-                          static_cast<unsigned>(
-                              static_cast<uint8_t>(value)));
-            g_lut_debug_command_length = 0;
-            return;
-        }
-        g_lut_debug_matrix[i] = static_cast<uint8_t>(value - '0');
-    }
-
-    while (g_disp->servicePower()) delay(1);
-    const int matrix_rc = g_disp->setCustomMatrix(
-        g_lut_debug_matrix, sizeof(g_lut_debug_matrix));
-    if (matrix_rc != BBEP_SUCCESS) {
-        Serial.printf("LUTDBG ERROR matrix rc=%d\n", matrix_rc);
-        g_lut_debug_command_length = 0;
-        return;
-    }
-
-    Serial.printf("LUTDBG APPLYING panel=ED115OC1 levels=16 passes=%d\n",
-                  kLutDebugPasses);
-    const uint32_t started = millis();
-    const int update_rc = refresh_grayscale_test();
-    Serial.printf("LUTDBG DONE rc=%d ms=%lu\n", update_rc,
-                  static_cast<unsigned long>(millis() - started));
-    g_lut_debug_command_length = 0;
-}
-
-void lut_debug_poll_serial() {
-    if (!g_lut_debug_serial_enabled ||
-        g_view != VIEW_DEBUG_GRAYSCALE) return;
-    power_note_activity();
-    while (Serial.available()) {
-        const char value = static_cast<char>(Serial.read());
-        if (value == '\r') continue;
-        if (value == '\n') {
-            if (g_lut_debug_command_length != 0)
-                lut_debug_process_command();
-            continue;
-        }
-        if (g_lut_debug_command_length <
-            sizeof(g_lut_debug_command) - 1) {
-            g_lut_debug_command[g_lut_debug_command_length++] = value;
-        } else {
-            g_lut_debug_command_length = 0;
-            Serial.println("LUTDBG ERROR command-too-long");
-        }
-    }
-}
-
-void lut_debug_enter() {
-    g_lut_debug_command_length = 0;
-    while (Serial.available()) Serial.read();
-    g_lut_debug_serial_enabled =
-        READER_DISPLAY_PANEL == BBEP_DISPLAY_ED1150C1;
-    if (g_lut_debug_serial_enabled) {
-        Serial.printf(
-            "LUTDBG READY panel=ED115OC1 levels=16 passes=%d values=0..2 mode=settings\n",
-            kLutDebugPasses);
-    } else {
-        Serial.printf("LUTDBG DISABLED display=%d ED115OC1-only\n",
-                      READER_DISPLAY_PANEL);
-    }
-}
-
-void lut_debug_leave() {
-    g_lut_debug_serial_enabled = false;
-    g_lut_debug_command_length = 0;
-    while (Serial.available()) Serial.read();
-    Serial.println("LUTDBG CLOSED mode=settings");
-}
-
 void refresh_full() {
     if (!g_disp) return;
     if (g_view == VIEW_DEBUG_GRAYSCALE) {
-        refresh_grayscale_test();
+        t2_btn_capture_begin();
+        g_disp->setMode(BB_MODE_4BPP);
+        g_disp->fillScreen(15);
+
+        const int width = g_disp->width();
+        const int height = g_disp->height();
+        const int margin_y = max(2, g_ui.px(12));
+        const int row_h = max(1, (height - 2 * margin_y) / 16);
+        const int label_w = max(g_ui.px(115),
+                                utf8font_measure_text("15") + g_ui.px(16));
+        const int gap = max(2, g_ui.px(8));
+        const int contact_w = min(width / 4, g_ui.px(440));
+        const int gray_x = label_w;
+        const int contact_x = width - contact_w;
+        const int gray_w = max(1, contact_x - gap - gray_x);
+
+        char label[8];
+        for (int gray = 0; gray < 16; ++gray) {
+            const int y0 = margin_y + gray * row_h;
+            const int y1 = (gray == 15) ? height - margin_y
+                                        : margin_y + (gray + 1) * row_h;
+            const int rh = max(1, y1 - y0);
+
+            snprintf(label, sizeof(label), "%d", gray);
+            utf8font_drawSingleLine_buf(label, g_ui.px(4), y0,
+                                        label_w - gap, rh,
+                                        g_disp->currentBuffer(), width,
+                                        height);
+            g_disp->fillRect(gray_x, y0, gray_w, rh, gray);
+
+            // Each row compares this gray with the next one. The final row
+            // closes the loop with 15/0. A comb-shaped boundary exercises
+            // direct contact in both directions; the four rightmost pixels
+            // reproduce the A/B/A single-pixel glitch seen in cached images.
+            const int other = gray == 15 ? 0 : gray + 1;
+            const int split = contact_x + contact_w / 2;
+            const int tooth = max(2, contact_w / 8);
+            g_disp->fillRect(contact_x, y0, split - contact_x, rh, gray);
+            g_disp->fillRect(split, y0, width - split, rh, other);
+            const int bands = 6;
+            for (int band = 0; band < bands; ++band) {
+                const int by0 = y0 + band * rh / bands;
+                const int by1 = y0 + (band + 1) * rh / bands;
+                if ((band & 1) == 0)
+                    g_disp->fillRect(split - tooth, by0, tooth,
+                                     max(1, by1 - by0), other);
+                else
+                    g_disp->fillRect(split, by0, tooth,
+                                     max(1, by1 - by0), gray);
+            }
+            if (contact_w >= 8) {
+                g_disp->fillRect(width - 4, y0, 1, rh, gray);
+                g_disp->fillRect(width - 3, y0, 1, rh, other);
+                g_disp->fillRect(width - 2, y0, 1, rh, gray);
+                g_disp->fillRect(width - 1, y0, 1, rh, other);
+            }
+        }
+
+        g_disp->fullUpdate(CLEAR_FAST, false);
+        g_disp->backupPlane();
+        t2_btn_capture_end();
         return;
     }
     t2_btn_capture_begin();
@@ -635,16 +527,10 @@ void refresh_wifi_area() {
 }
 
 void set_view(View view) {
-    const bool leaving_lut_debug =
-        g_view == VIEW_DEBUG_GRAYSCALE && view != VIEW_DEBUG_GRAYSCALE;
-    const bool entering_lut_debug =
-        g_view != VIEW_DEBUG_GRAYSCALE && view == VIEW_DEBUG_GRAYSCALE;
-    if (leaving_lut_debug) lut_debug_leave();
     g_view = view;
     g_select = g_previous = 0;
     g_page = 0;
     refresh_full();
-    if (entering_lut_debug) lut_debug_enter();
 }
 
 void open_choice_panel(View view, int selected) {
@@ -880,7 +766,6 @@ void app_network_transfer_open() {
     refresh_full();
 }
 void app_settings_close() {
-    if (g_view == VIEW_DEBUG_GRAYSCALE) lut_debug_leave();
     if (g_server_ready || g_wifi_enabled) stop_wifi();
     g_view = VIEW_ROOT; g_select = g_previous = g_page = 0;
 }
@@ -1027,7 +912,6 @@ bool app_settings_enter() {
 }
 
 void app_settings_poll() {
-    lut_debug_poll_serial();
     if (g_wifi_enabled) power_note_activity();
     if (g_server_ready) {
         // The configuration portal must remain reachable while a phone is
