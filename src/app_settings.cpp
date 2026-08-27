@@ -11,9 +11,13 @@
 #include <Preferences.h>
 #include <WebServer.h>
 #include <WiFi.h>
+#include <qrcode.h>
 #include <esp_wifi.h>
 #include <SD_MMC.h>
+#include <errno.h>
+#include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
 
 namespace {
 
@@ -59,43 +63,322 @@ ReaderFooterCenterMode g_footer_center = READER_FOOTER_CENTER_TOTAL_PAGES;
 uint8_t g_font_pair = 0;
 uint8_t g_gallery_type = 0;
 bool g_gallery_show_filename = false;
-bool g_gallery_linear_gray = false;
+// The calibrated OC1 LUT no longer needs the old shadow-lifting workaround.
+// Keep nonlinear mapping selectable for compatibility, but default images to
+// their original continuous 8-bit gray curve.
+bool g_gallery_linear_gray = true;
 bool g_gallery_fullscreen = true;
 bool g_gallery_fs_dither = false;
 bool g_wifi_debug_pending = false;
 uint32_t g_wifi_debug_started = 0;
+
+enum UploadKind : uint8_t { UPLOAD_IMAGE, UPLOAD_BOOK };
+FILE* g_upload_file = nullptr;
+bool g_upload_active = false;
+bool g_upload_ok = false;
+char g_upload_temp[640] = {};
+char g_upload_final[640] = {};
+char g_upload_message[192] = {};
+size_t g_upload_bytes = 0;
+bool g_upload_request_active = false;
+bool g_upload_failure_counted = false;
+unsigned g_upload_success_count = 0;
+unsigned g_upload_failure_count = 0;
+String g_upload_report;
+String g_upload_report_text;
+
+bool ensure_directory(const char* path) {
+    struct stat st = {};
+    if (stat(path, &st) == 0) return S_ISDIR(st.st_mode);
+    return mkdir(path, 0755) == 0;
+}
+
+bool prepare_upload_folders() {
+    return ensure_directory("/sdcard/img") &&
+           ensure_directory("/sdcard/Books") &&
+           ensure_directory("/sdcard/Books/Inbox");
+}
+
+bool upload_extension_allowed(const char* name, UploadKind kind) {
+    const char* ext = name ? strrchr(name, '.') : nullptr;
+    if (!ext) return false;
+    if (kind == UPLOAD_IMAGE)
+        return strcasecmp(ext, ".jpg") == 0 ||
+               strcasecmp(ext, ".jpeg") == 0 ||
+               strcasecmp(ext, ".png") == 0;
+    return strcasecmp(ext, ".txt") == 0 ||
+           strcasecmp(ext, ".epub") == 0;
+}
+
+bool safe_upload_name(const String& supplied, char* out, size_t out_size) {
+    const char* raw = supplied.c_str();
+    const char* slash = strrchr(raw, '/');
+    const char* backslash = strrchr(raw, '\\');
+    const char* base = slash && backslash ? (slash > backslash ? slash : backslash)
+                                           : (slash ? slash : backslash);
+    base = base ? base + 1 : raw;
+    const size_t length = strlen(base);
+    if (!length || length >= out_size || length > 220 || base[0] == '.' ||
+        strstr(base, "..")) return false;
+    for (size_t i = 0; i < length; ++i) {
+        const uint8_t c = (uint8_t)base[i];
+        if (c < 0x20 || c == 0x7f || c == ':' || c == '*' || c == '?' ||
+            c == '"' || c == '\'' || c == '&' || c == '<' || c == '>' ||
+            c == '|') return false;
+    }
+    memcpy(out, base, length + 1);
+    return true;
+}
+
+bool choose_upload_path(const char* folder, const char* filename,
+                        char* out, size_t out_size) {
+    int n = snprintf(out, out_size, "%s/%s", folder, filename);
+    if (n <= 0 || (size_t)n >= out_size) return false;
+    struct stat st = {};
+    if (stat(out, &st) != 0) return true;
+    const char* ext = strrchr(filename, '.');
+    if (!ext) return false;
+    const size_t stem_len = (size_t)(ext - filename);
+    for (int suffix = 1; suffix <= 999; ++suffix) {
+        n = snprintf(out, out_size, "%s/%.*s-%d%s", folder,
+                     (int)stem_len, filename, suffix, ext);
+        if (n > 0 && (size_t)n < out_size && stat(out, &st) != 0)
+            return true;
+    }
+    return false;
+}
+
+void cleanup_current_upload() {
+    if (g_upload_file) fclose(g_upload_file);
+    g_upload_file = nullptr;
+    if (g_upload_temp[0]) remove(g_upload_temp);
+    g_upload_active = false;
+    g_upload_ok = false;
+    g_upload_temp[0] = g_upload_final[0] = 0;
+    g_upload_message[0] = 0;
+    g_upload_bytes = 0;
+    g_upload_failure_counted = false;
+}
+
+void reset_upload_state() {
+    cleanup_current_upload();
+    g_upload_request_active = false;
+    g_upload_success_count = g_upload_failure_count = 0;
+    g_upload_report = "";
+    g_upload_report_text = "";
+}
+
+void append_upload_report(bool ok, const char* filename,
+                          const char* message) {
+    if (g_upload_report.length() > 1800) return;
+    g_upload_report += ok ? "<li>✓ " : "<li>✗ ";
+    if (filename && filename[0]) {
+        g_upload_report += filename;
+        g_upload_report += "：";
+    }
+    g_upload_report += message;
+    g_upload_report += "</li>";
+    if (g_upload_report_text.length() <= 1800) {
+        g_upload_report_text += ok ? "✓ " : "✗ ";
+        if (filename && filename[0]) {
+            g_upload_report_text += filename;
+            g_upload_report_text += "：";
+        }
+        g_upload_report_text += message;
+        g_upload_report_text += "\n";
+    }
+}
+
+void upload_fail(const char* message, const char* filename = nullptr) {
+    if (g_upload_file) fclose(g_upload_file);
+    g_upload_file = nullptr;
+    if (g_upload_temp[0]) remove(g_upload_temp);
+    g_upload_temp[0] = 0;
+    g_upload_active = false;
+    g_upload_ok = false;
+    snprintf(g_upload_message, sizeof(g_upload_message), "%s", message);
+    if (!g_upload_failure_counted) {
+        ++g_upload_failure_count;
+        append_upload_report(false, filename, message);
+        g_upload_failure_counted = true;
+    }
+}
+
+void handle_upload_stream(UploadKind kind) {
+    HTTPUpload& upload = g_server.upload();
+    if (upload.status == UPLOAD_FILE_START) {
+        if (!g_upload_request_active) {
+            reset_upload_state();
+            g_upload_request_active = true;
+        } else {
+            cleanup_current_upload();
+        }
+        char filename[256] = {};
+        if (g_view != VIEW_NETWORK_TRANSFER) {
+            upload_fail("网络传输页面未开启");
+            return;
+        }
+        if (!safe_upload_name(upload.filename, filename, sizeof(filename))) {
+            upload_fail("文件名不合法");
+            return;
+        }
+        if (!upload_extension_allowed(filename, kind)) {
+            upload_fail(kind == UPLOAD_IMAGE
+                ? "图片仅支持 JPG、JPEG、PNG"
+                : "书籍仅支持 TXT、EPUB", filename);
+            return;
+        }
+        if (!prepare_upload_folders()) {
+            upload_fail("无法创建目标文件夹", filename);
+            return;
+        }
+        const char* folder = kind == UPLOAD_IMAGE
+            ? "/sdcard/img" : "/sdcard/Books/Inbox";
+        if (!choose_upload_path(folder, filename, g_upload_final,
+                                sizeof(g_upload_final))) {
+            upload_fail("无法生成保存文件名", filename);
+            return;
+        }
+        const int n = snprintf(g_upload_temp, sizeof(g_upload_temp),
+                               "%s.uploading", g_upload_final);
+        if (n <= 0 || (size_t)n >= sizeof(g_upload_temp)) {
+            upload_fail("保存路径过长", filename);
+            return;
+        }
+        g_upload_file = fopen(g_upload_temp, "wb");
+        if (!g_upload_file) {
+            upload_fail("无法写入存储卡", filename);
+            return;
+        }
+        g_upload_active = true;
+        g_upload_bytes = 0;
+        Serial.printf("upload: start kind=%s target=%s\n",
+                      kind == UPLOAD_IMAGE ? "image" : "book",
+                      g_upload_final);
+    } else if (upload.status == UPLOAD_FILE_WRITE) {
+        if (!g_upload_active || !g_upload_file) return;
+        if (fwrite(upload.buf, 1, upload.currentSize, g_upload_file) !=
+            upload.currentSize) {
+            const char* base = strrchr(g_upload_final, '/');
+            upload_fail("写入存储卡失败",
+                        base ? base + 1 : g_upload_final);
+            return;
+        }
+        g_upload_bytes += upload.currentSize;
+        power_note_activity();
+    } else if (upload.status == UPLOAD_FILE_END) {
+        if (!g_upload_active || !g_upload_file) return;
+        const bool closed = fflush(g_upload_file) == 0;
+        fclose(g_upload_file);
+        g_upload_file = nullptr;
+        if (!closed || g_upload_bytes == 0 ||
+            rename(g_upload_temp, g_upload_final) != 0) {
+            const char* base = strrchr(g_upload_final, '/');
+            upload_fail(g_upload_bytes == 0 ? "不能上传空文件"
+                                            : "完成文件保存失败",
+                        base ? base + 1 : g_upload_final);
+            return;
+        }
+        g_upload_temp[0] = 0;
+        g_upload_active = false;
+        g_upload_ok = true;
+        const char* base = strrchr(g_upload_final, '/');
+        ++g_upload_success_count;
+        append_upload_report(true, base ? base + 1 : g_upload_final,
+                             kind == UPLOAD_IMAGE ? "已加入图库"
+                                                  : "已加入普通书架待看");
+        snprintf(g_upload_message, sizeof(g_upload_message),
+                 "%s已上传：%s（%u 字节）",
+                 kind == UPLOAD_IMAGE ? "图片" : "书籍",
+                 base ? base + 1 : g_upload_final,
+                 (unsigned)g_upload_bytes);
+        Serial.printf("upload: complete bytes=%u target=%s\n",
+                      (unsigned)g_upload_bytes, g_upload_final);
+    } else if (upload.status == UPLOAD_FILE_ABORTED) {
+        const char* base = strrchr(g_upload_final, '/');
+        upload_fail("上传已中断", base ? base + 1 : nullptr);
+    }
+}
+
+void send_upload_result() {
+    if (g_upload_success_count == 0 && g_upload_failure_count == 0) {
+        ++g_upload_failure_count;
+        append_upload_report(false, nullptr, "没有收到文件");
+    }
+    const bool any_ok = g_upload_success_count > 0;
+    const bool all_ok = any_ok && g_upload_failure_count == 0;
+    String summary = "上传完成：成功 " + String(g_upload_success_count) +
+                     " 个，失败 " + String(g_upload_failure_count) + " 个。\n" +
+                     g_upload_report_text;
+    if (g_server.hasArg("ajax")) {
+        g_server.send(any_ok ? 200 : 400, "text/plain; charset=utf-8",
+                      summary);
+        cleanup_current_upload();
+        g_upload_request_active = false;
+        return;
+    }
+    String html = "<!doctype html><meta name=viewport content='width=device-width'>"
+                  "<title>Terminator-V2</title><h2>";
+    html += all_ok ? "上传成功" : (any_ok ? "部分上传成功" : "上传失败");
+    html += "</h2><p>成功 ";
+    html += String(g_upload_success_count);
+    html += " 个，失败 ";
+    html += String(g_upload_failure_count);
+    html += " 个。</p><ul>" + g_upload_report +
+            "</ul><p><a href='/'>继续上传</a></p><script>alert('上传完成：成功 ";
+    html += String(g_upload_success_count);
+    html += " 个，失败 ";
+    html += String(g_upload_failure_count);
+    html += " 个');</script>";
+    g_server.send(any_ok ? 200 : 400, "text/html; charset=utf-8", html);
+    cleanup_current_upload();
+    g_upload_request_active = false;
+}
+
+void send_transfer_page() {
+    g_server.send(200, "text/html; charset=utf-8",
+        "<!doctype html><html><head><meta name=viewport content='width=device-width,initial-scale=1'>"
+        "<title>Terminator-V2 网络传输</title><style>"
+        ":root{color-scheme:light}*{box-sizing:border-box}body{font-family:system-ui,sans-serif;max-width:860px;"
+        "margin:0 auto;padding:24px 16px;background:#eef1f4;color:#17202a}h1{margin:0 0 8px}.sub{color:#5d6873}"
+        ".grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:20px}.card,.status{background:#fff;"
+        "padding:20px;border:1px solid #d9e0e6;border-radius:14px;box-shadow:0 3px 14px #0001}h2{margin-top:0}"
+        "input{display:block;width:100%;padding:12px;border:1px solid #aeb8c2;border-radius:9px;background:#fff}"
+        "button{width:100%;margin-top:14px;padding:12px;border:0;border-radius:9px;background:#17202a;color:#fff;"
+        "font-size:16px;font-weight:700}button:disabled{opacity:.5}small{display:block;margin-top:12px;color:#66717c}"
+        ".status{margin-top:16px}progress{width:100%;height:18px}.result{white-space:pre-wrap;margin-top:10px}"
+        "@media(max-width:640px){.grid{grid-template-columns:1fr}body{padding-top:16px}}</style></head><body>"
+        "<h1>Terminator-V2</h1><div class=sub>本地网络传输 · 数据不会上传到云端</div><div class=grid>"
+        "<section class=card><h2>图片 → 图库</h2><form method=post action='/upload/image' enctype='multipart/form-data'>"
+        "<input type=file name=file accept='.jpg,.jpeg,.png,image/jpeg,image/png' multiple required>"
+        "<button type=submit>上传所选图片</button></form><small>可从相册或文件中多选；仅 JPG、JPEG、PNG</small></section>"
+        "<section class=card><h2>书籍 → 待看</h2><form method=post action='/upload/book' enctype='multipart/form-data'>"
+        "<input type=file name=file accept='.txt,.epub,text/plain,application/epub+zip' multiple required>"
+        "<button type=submit>上传所选书籍</button></form><small>可多选；仅 TXT、EPUB</small></section></div>"
+        "<section class=status><b id=state>等待选择文件</b><progress id=progress max=100 value=0></progress>"
+        "<div id=result class=result></div></section><p class=sub>可连接 Terminator-V2 热点访问 192.168.4.1，"
+        "或在同一 Wi-Fi 下使用阅读器屏幕显示的网址。</p><p id=t class=sub>正在同步手机时间……</p>"
+        "<script>const state=document.getElementById('state'),bar=document.getElementById('progress'),"
+        "result=document.getElementById('result');document.querySelectorAll('form').forEach(f=>f.addEventListener('submit',e=>{"
+        "e.preventDefault();const input=f.querySelector('input[type=file]');if(!input.files.length)return;"
+        "const button=f.querySelector('button');button.disabled=true;bar.value=0;result.textContent='';"
+        "state.textContent='正在上传 '+input.files.length+' 个文件…';const xhr=new XMLHttpRequest();"
+        "xhr.open('POST',f.action+'?ajax=1');xhr.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded*100/e.total);"
+        "bar.value=p;state.textContent='正在上传：'+p+'%';}};xhr.onload=()=>{button.disabled=false;bar.value=100;"
+        "const ok=xhr.status>=200&&xhr.status<300;state.textContent=ok?'上传成功':'上传完成，部分或全部失败';"
+        "result.textContent=xhr.responseText;alert(xhr.responseText);if(ok)f.reset();};xhr.onerror=()=>{button.disabled=false;"
+        "state.textContent='上传失败';result.textContent='网络连接中断，请重试';alert('上传失败：网络连接中断');};"
+        "xhr.send(new FormData(f));}));let d=new Date();fetch('/time?y='+d.getFullYear()+'&mo='+(d.getMonth()+1)"
+        "+'&d='+d.getDate()+'&h='+d.getHours()+'&mi='+d.getMinutes()+'&s='+d.getSeconds()).then(r=>r.text())"
+        ".then(x=>document.getElementById('t').textContent=x).catch(()=>document.getElementById('t').textContent='时间同步失败');"
+        "</script></body></html>");
+}
 
 bool station_connected() {
     if (WiFi.status() != WL_CONNECTED) return false;
     const IPAddress ip = WiFi.localIP();
     return ip != IPAddress(0, 0, 0, 0);
 }
-
-static const char* const QR_192_168_4_1[] = {
-    // Version-1 QR for http://192.168.4.1. Generated once so Wi-Fi setup
-    // does not need a QR encoder (and its heap) on the device.
-    "111111100100101111111",
-    "100000101101001000001",
-    "101110100100101011101",
-    "101110101100001011101",
-    "101110100011101011101",
-    "100000101111001000001",
-    "111111101010101111111",
-    "000000000011100000000",
-    "111110111101010101010",
-    "101010000000100011111",
-    "111000110101001010110",
-    "000011011100000011100",
-    "011110111011000001001",
-    "000000001110010111101",
-    "111111101101101010110",
-    "100000100101110011100",
-    "101110101000110001010",
-    "101110101001111010100",
-    "101110101000011000100",
-    "100000101001101100100",
-    "111111101110111100010",
-};
 
 const char* title() {
     switch (g_view) {
@@ -203,7 +486,7 @@ const char* item_text(int index, char* out, size_t out_size) {
             return out;
         }
         case VIEW_GALLERY_GRAY: {
-            static const char* const v[] = {"线性", "非线性色阶1"};
+            static const char* const v[] = {"线性（推荐）", "非线性色阶1（兼容）"};
             const int selected = g_gallery_linear_gray ? 0 : 1;
             snprintf(out, out_size, "[%c] %s", index == selected ? 'x' : ' ', v[index]);
             return out;
@@ -277,13 +560,18 @@ void partial_logical_x(int x, int width) {
     g_disp->partialUpdate(false, max(0, start), max(start, end));
 }
 
-void draw_qr(int x, int y, int module) {
-    constexpr int side = 21;
+void draw_qr_text(const char* text, int x, int y, int module) {
+    if (!text || !text[0]) return;
+    constexpr uint8_t version = 2;
+    uint8_t data[qrcode_getBufferSize(version)];
+    QRCode code;
+    qrcode_initText(&code, data, version, ECC_LOW, text);
+    const int side = code.size;
     g_disp->fillRect(x - 4 * module, y - 4 * module,
                      (side + 8) * module, (side + 8) * module, BBEP_WHITE);
     for (int r = 0; r < side; ++r)
         for (int c = 0; c < side; ++c)
-            if (QR_192_168_4_1[r][c] == '1')
+            if (qrcode_getModule(&code, c, r))
                 g_disp->fillRect(x + c * module, y + r * module,
                                  module, module, BBEP_BLACK);
 }
@@ -344,27 +632,66 @@ void render() {
         utf8font_drawSingleLine_buf("http://192.168.4.1", info_x,
                                     info_y + 3 * g_line_h, g_right, g_line_h,
                                     buf, w, h);
-        draw_qr(info_x + g_ui.px(170), info_y + 5 * g_line_h,
-                max(8, g_ui.px(12)));
+        draw_qr_text("http://192.168.4.1",
+                     info_x + g_ui.px(170), info_y + 5 * g_line_h,
+                     max(8, g_ui.px(12)));
     }
     if (g_view == VIEW_NETWORK_TRANSFER) {
-        const int info_x = g_x;
+        const int left_x = g_x;
+        const int center_x = w / 2 + g_ui.px(80);
+        const int col_right = w / 2 - g_ui.px(40);
         const int info_y = row_y(0) + 2 * g_line_h;
         const bool connected = station_connected();
-        char line[160];
-        snprintf(line, sizeof(line), "网络状态：%s",
+        char line[192];
+        utf8font_drawSingleLine_buf("路由器WIFI", left_x, info_y,
+                                    col_right, g_line_h, buf, w, h);
+        snprintf(line, sizeof(line), "状态：%s",
                  connected ? "已连接" : "未连接");
-        utf8font_drawSingleLine_buf(line, info_x, info_y, g_right,
+        utf8font_drawSingleLine_buf(line, left_x, info_y + g_line_h,
+                                    col_right,
                                     g_line_h, buf, w, h);
         const String ssid = connected ? WiFi.SSID() : String();
-        snprintf(line, sizeof(line), "WIFI名称：%s",
+        snprintf(line, sizeof(line), "名称：%s",
                  ssid.length() ? ssid.c_str() : "--");
-        utf8font_drawSingleLine_buf(line, info_x, info_y + g_line_h,
-                                    g_right, g_line_h, buf, w, h);
+        utf8font_drawSingleLine_buf(line, left_x, info_y + 2 * g_line_h,
+                                    col_right, g_line_h, buf, w, h);
         const IPAddress ip = connected ? WiFi.localIP()
                                        : IPAddress(0, 0, 0, 0);
-        snprintf(line, sizeof(line), "IP：%s", ip.toString().c_str());
-        utf8font_drawSingleLine_buf(line, info_x, info_y + 2 * g_line_h,
+        snprintf(line, sizeof(line), "http://%s",
+                 ip.toString().c_str());
+        utf8font_drawSentance_buf(line, left_x, info_y + 3 * g_line_h,
+                                  col_right, g_line_h, buf, w, h);
+        if (connected) {
+            char url[40];
+            snprintf(url, sizeof(url), "http://%s", ip.toString().c_str());
+            draw_qr_text(url, left_x + g_ui.px(170),
+                         info_y + 6 * g_line_h, max(7, g_ui.px(10)));
+        } else {
+            utf8font_drawSingleLine_buf("连接后显示二维码", left_x,
+                                        info_y + 6 * g_line_h, col_right,
+                                        g_line_h, buf, w, h);
+        }
+
+        utf8font_drawSingleLine_buf("设备热点WIFI", center_x, info_y,
+                                    g_right, g_line_h, buf, w, h);
+        utf8font_drawSingleLine_buf("状态：已开启", center_x,
+                                    info_y + g_line_h, g_right,
+                                    g_line_h, buf, w, h);
+        utf8font_drawSingleLine_buf("名称：Terminator-V2", center_x,
+                                    info_y + 2 * g_line_h, g_right,
+                                    g_line_h, buf, w, h);
+        utf8font_drawSentance_buf("http://192.168.4.1", center_x,
+                                  info_y + 3 * g_line_h, g_right,
+                                  g_line_h, buf, w, h);
+        draw_qr_text("http://192.168.4.1", center_x + g_ui.px(170),
+                     info_y + 6 * g_line_h, max(7, g_ui.px(10)));
+
+        const int rule_x = w / 2;
+        g_disp->fillRect(rule_x, info_y, max(2, g_ui.px(3)),
+                         min(h - info_y - 2 * g_line_h,
+                             g_ui.px(1100)), BBEP_BLACK);
+        utf8font_drawSingleLine_buf("图片→图库　书籍→普通书架/待看",
+                                    left_x, info_y + 10 * g_line_h,
                                     g_right, g_line_h, buf, w, h);
     }
     if (g_view == VIEW_FOLDER || g_view == VIEW_MISC) {
@@ -606,6 +933,10 @@ void start_wifi() {
     }
     if (!g_routes_ready) {
     g_server.on("/", HTTP_GET, []() {
+        if (g_view == VIEW_NETWORK_TRANSFER) {
+            send_transfer_page();
+            return;
+        }
         g_server.send(200, "text/html; charset=utf-8",
             "<!doctype html><meta name=viewport content='width=device-width'>"
             "<title>Terminator-V2 联网</title><h2>配置 Wi-Fi</h2>"
@@ -652,6 +983,12 @@ void start_wifi() {
                           "Wi-Fi已连接，配置已保存。<br><a href='/'>返回</a>"
                         : "<meta name=viewport content='width=device-width'><h2>连接超时</h2>"
                           "请检查Wi-Fi名称和密码后重试。<br><a href='/'>返回</a>");
+    });
+    g_server.on("/upload/image", HTTP_POST, send_upload_result, []() {
+        handle_upload_stream(UPLOAD_IMAGE);
+    });
+    g_server.on("/upload/book", HTTP_POST, send_upload_result, []() {
+        handle_upload_stream(UPLOAD_BOOK);
     });
     const char* const probes[] = {
         "/favicon.ico", "/generate_204", "/gen_204",
@@ -707,6 +1044,7 @@ void start_saved_station() {
 }
 
 void stop_wifi() {
+    reset_upload_state();
     if (g_server_ready) {
         g_server.stop();
         g_server_ready = false;
@@ -757,7 +1095,7 @@ void app_settings_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
         g_font_pair = min(2, (int)g_prefs.getUChar("font_pair", 0));
         g_gallery_type = min(2, (int)g_prefs.getUChar("gallery_type", 0));
         g_gallery_show_filename = g_prefs.getBool("gallery_name", false);
-        g_gallery_linear_gray = g_prefs.getBool("gallery_linear", false);
+        g_gallery_linear_gray = g_prefs.getBool("gallery_linear", true);
         g_gallery_fullscreen = g_prefs.getBool("gallery_full", true);
         g_gallery_fs_dither = g_prefs.getBool("gallery_fs", false);
         power_set_auto_sleep_enabled(g_prefs.getBool("auto_sleep", true));
@@ -769,7 +1107,8 @@ void app_settings_open() { set_view(VIEW_ROOT); }
 void app_network_transfer_open() {
     g_view = VIEW_NETWORK_TRANSFER;
     g_select = g_previous = g_page = 0;
-    start_saved_station();
+    g_wifi_enabled = true;
+    start_wifi();
     refresh_full();
 }
 void app_settings_close() {

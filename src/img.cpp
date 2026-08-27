@@ -130,8 +130,10 @@ static const uint8_t kGrayTo4bppThresholds[16] = {
 // 256-entry LUT：避免每像素 16 次比�?
 static uint8_t kGrayLUT[256];
 static uint8_t kLinearGrayLUT[256];
-// Desired gray level in 8.8 fixed point. Error diffusion quantizes this to
-// the same 0..15 framebuffer values while preserving the local average.
+// Desired gray level in 8.8 fixed point. Floyd-Steinberg consumes this
+// continuous value directly from the original 8-bit gray input; it must not
+// consume kLinearGrayLUT/kGrayLUT because those have already discarded the
+// fractional level. Only the final per-pixel result is quantized to 4bpp.
 static int16_t kGrayLevelFP[256];
 static int16_t kLinearGrayLevelFP[256];
 static uint8_t kR5Lum[32], kG6Lum[64], kB5Lum[32];

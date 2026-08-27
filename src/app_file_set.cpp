@@ -1,6 +1,7 @@
 #include "app_file_set.h"
 
 #include "btn.h"
+#include "app_settings.h"
 #include "epub_metadata.h"
 #include "FastEPD.h"
 #include "img.h"
@@ -282,9 +283,8 @@ void render_thumbnail() {
     if (g_thumbnail_path[0]) {
         const int old_rotation = img_get_rotation();
         img_set_rotation(90);
-        // Use the normal nonlinear image gray mapping for stronger perceived
-        // contrast on the large e-paper panel.
-        img_set_force_linear_gray(false);
+        img_set_force_linear_gray(app_settings_gallery_default_linear_gray());
+        img_set_floyd_steinberg(app_settings_gallery_floyd_steinberg());
         // Covers are normally larger than this box. Disabling the small-image
         // fullscreen fallback also prevents its whole-screen upscale pass.
         img_set_force_fullscreen(false);
@@ -296,6 +296,7 @@ void render_thumbnail() {
         img_clear_target_rect();
         img_set_force_fullscreen(true);
         img_set_force_linear_gray(false);
+        img_set_floyd_steinberg(false);
         img_set_rotation(old_rotation);
         if (!ok) thumbnail_failure_store(g_book_id, "render");
     }

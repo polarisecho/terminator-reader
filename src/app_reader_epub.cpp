@@ -4,6 +4,7 @@
 #include "epub_zip.h"
 #include "img.h"
 #include "app_image_set.h"
+#include "app_settings.h"
 #include "loading_ui.h"
 #include "FastEPD.h"
 #include "utf8font.h"
@@ -2614,7 +2615,9 @@ void extract_cover(EpubZipArchive& zip, const char* opf_path, const char* opf,
 
 bool draw_cover() {
     if (!g_epub_disp || !g_cover_path[0]) return false;
-    image_set_apply(g_cover_path, 90, true, true);
+    image_set_apply(g_cover_path, 90,
+                    app_settings_gallery_default_linear_gray(), true,
+                    app_settings_gallery_floyd_steinberg());
     g_epub_disp->setMode(BB_MODE_4BPP);
     g_epub_disp->fillScreen(0x0F);
     const char* ext = strrchr(g_cover_path, '.');
@@ -2625,6 +2628,7 @@ bool draw_cover() {
         img_draw_error_placeholder(*g_epub_disp, g_cover_path,
                                    img_get_last_error());
     img_set_force_linear_gray(false);
+    img_set_floyd_steinberg(false);
     return true;
 }
 

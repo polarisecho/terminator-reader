@@ -1,6 +1,7 @@
 #include "app_bookshelf.h"
 
 #include "app_reader.h"
+#include "app_settings.h"
 #include "btn.h"
 #include "epub_metadata.h"
 #include "FastEPD.h"
@@ -375,7 +376,8 @@ void draw_cover(const BookEntry& book, int x, int y) {
     if (prepare_cover(book, cover, sizeof(cover))) {
         const int old_rotation = img_get_rotation();
         img_set_rotation(90);
-        img_set_force_linear_gray(false);
+        img_set_force_linear_gray(app_settings_gallery_default_linear_gray());
+        img_set_floyd_steinberg(app_settings_gallery_floyd_steinberg());
         img_set_force_fullscreen(false);
         img_set_target_rect(x + kCoverFrame, y + kCoverFrame,
                             kCoverW - 2 * kCoverFrame,
@@ -387,6 +389,7 @@ void draw_cover(const BookEntry& book, int x, int y) {
         img_clear_target_rect();
         img_set_force_fullscreen(true);
         img_set_force_linear_gray(false);
+        img_set_floyd_steinberg(false);
         img_set_rotation(old_rotation);
         if (!rendered) thumbnail_failure_store(book.id, "render");
         else mark_cover_ready(book);
