@@ -68,7 +68,7 @@ bool g_gallery_show_filename = false;
 // their original continuous 8-bit gray curve.
 bool g_gallery_linear_gray = true;
 bool g_gallery_fullscreen = true;
-bool g_gallery_fs_dither = false;
+bool g_gallery_fs_dither = true;
 bool g_wifi_debug_pending = false;
 uint32_t g_wifi_debug_started = 0;
 
@@ -1097,7 +1097,19 @@ void app_settings_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
         g_gallery_show_filename = g_prefs.getBool("gallery_name", false);
         g_gallery_linear_gray = g_prefs.getBool("gallery_linear", true);
         g_gallery_fullscreen = g_prefs.getBool("gallery_full", true);
-        g_gallery_fs_dither = g_prefs.getBool("gallery_fs", false);
+        g_gallery_fs_dither = g_prefs.getBool("gallery_fs", true);
+        // One-time migration for the scanner-calibrated OC1 output curve.
+        // Existing devices may have persisted the former false defaults; make
+        // the newly calibrated linear+FS path active once, after which the
+        // user's normal setting changes remain authoritative.
+        if (READER_DISPLAY_PANEL == BBEP_DISPLAY_ED1150C1 &&
+            g_prefs.getUChar("oc1_gray_cal", 0) < 1) {
+            g_gallery_linear_gray = true;
+            g_gallery_fs_dither = true;
+            g_prefs.putBool("gallery_linear", true);
+            g_prefs.putBool("gallery_fs", true);
+            g_prefs.putUChar("oc1_gray_cal", 1);
+        }
         power_set_auto_sleep_enabled(g_prefs.getBool("auto_sleep", true));
     }
     g_wifi_enabled = false;

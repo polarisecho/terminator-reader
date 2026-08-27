@@ -10,6 +10,7 @@
 #include <Arduino.h>
 #include "esp_heap_caps.h"
 #include "FastEPD.h"
+#include "sysmode.h"
 #include "utf8font.h"
 #include "loading_ui.h"
 
@@ -104,6 +105,7 @@ struct JpegDrawContext {
   int32_t* src_ry;  // destination y -> rotated source y
   int dst_w, dst_h;
   const int16_t* gray_level_fp;
+  const int16_t* fs_output_level_fp;
   int16_t* fs_curr;
   int16_t* fs_next;
   int fs_line_len;
@@ -136,6 +138,16 @@ static uint8_t kLinearGrayLUT[256];
 // fractional level. Only the final per-pixel result is quantized to 4bpp.
 static int16_t kGrayLevelFP[256];
 static int16_t kLinearGrayLevelFP[256];
+// ED115OC1 physical output brightness measured from the two opposing 300-DPI
+// scans made on 2026-08-27. Values are normalized into the same 0..15*256
+// domain used by the error diffuser. In particular, the 7->8 jump is
+// 618->1839 rather than one nominal 256-unit step.
+static const int16_t kED115OC1OutputLevelFP[16] = {
+     0,   29,  103,  206,  265,  397,  515,  618,
+  1839, 2016, 2192, 2545, 2987, 3560, 3663, 3840
+};
+static constexpr bool kUseED115OC1ScanCalibration =
+    READER_DISPLAY_PANEL == BBEP_DISPLAY_ED1150C1;
 static uint8_t kR5Lum[32], kG6Lum[64], kB5Lum[32];
 static bool     kGrayLUT_done = false;
 static void init_gray_lut() {
@@ -231,18 +243,36 @@ struct PngDrawContext {
   int dst_w, dst_h;
   uint16_t* line;   // RGB565 行缓�?
   const int16_t* gray_level_fp;
+  const int16_t* fs_output_level_fp;
   int16_t* fs_curr;
   int16_t* fs_next;
   int fs_line_len;
 };
 
 static uint8_t fs_quantize(const int16_t* gray_level_fp,
+                           const int16_t* output_level_fp,
                            int16_t* fs_curr, int16_t* fs_next,
                            int pos, uint8_t gray) {
   int value = (int)gray_level_fp[gray] + fs_curr[pos + 1];
   value = max(0, min(15 * 256, value));
-  const int level = max(0, min(15, (value + 128) >> 8));
-  const int error = value - level * 256;
+  int level;
+  int quantized;
+  if (output_level_fp) {
+    // Quantize in measured brightness space. This lets FS represent any point
+    // inside a large physical gap by changing the spatial ratio of its two
+    // neighboring output levels, while diffusing the actual brightness error.
+    level = 0;
+    while (level < 15 &&
+           value > ((int)output_level_fp[level] +
+                    (int)output_level_fp[level + 1]) / 2) {
+      ++level;
+    }
+    quantized = output_level_fp[level];
+  } else {
+    level = max(0, min(15, (value + 128) >> 8));
+    quantized = level * 256;
+  }
+  const int error = value - quantized;
   fs_curr[pos + 2] += (int16_t)((error * 7) / 16);
   fs_next[pos]     += (int16_t)((error * 3) / 16);
   fs_next[pos + 1] += (int16_t)((error * 5) / 16);
@@ -427,7 +457,8 @@ static void jpeg_flush_fs_stripe(JpegDrawContext* ctx) {
         const int ry = ctx->src_ry[dy];
         const int sx = (ctx->img_rot == 90) ? (ctx->iw - 1 - ry) : ry;
         const uint8_t pix = fs_quantize(
-            ctx->gray_level_fp, ctx->fs_curr, ctx->fs_next,
+            ctx->gray_level_fp, ctx->fs_output_level_fp,
+            ctx->fs_curr, ctx->fs_next,
             dy, source_row[sx]);
         put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h, ctx->rotation,
                          ctx->dst_x + dx, ctx->dst_y + dy, pix);
@@ -438,7 +469,8 @@ static void jpeg_flush_fs_stripe(JpegDrawContext* ctx) {
         const int rx = ctx->src_rx[dx];
         const int sx = (ctx->img_rot == 180) ? (ctx->iw - 1 - rx) : rx;
         const uint8_t pix = fs_quantize(
-            ctx->gray_level_fp, ctx->fs_curr, ctx->fs_next,
+            ctx->gray_level_fp, ctx->fs_output_level_fp,
+            ctx->fs_curr, ctx->fs_next,
             dx, source_row[sx]);
         put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h, ctx->rotation,
                          ctx->dst_x + dx, ctx->dst_y + dy, pix);
@@ -688,7 +720,8 @@ static int png_draw(PNGDRAW* pDraw) {
       int sx = (ctx->img_rot == 90) ? (ctx->iw - 1 - ry) : ry;
       const uint8_t gray = rgb565_to_gray(ctx->line[sx]);
       uint8_t pix = ctx->gray_level_fp
-          ? fs_quantize(ctx->gray_level_fp, ctx->fs_curr, ctx->fs_next,
+          ? fs_quantize(ctx->gray_level_fp, ctx->fs_output_level_fp,
+                        ctx->fs_curr, ctx->fs_next,
                         dy, gray)
           : ctx->gray_lut[gray];
       put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h, ctx->rotation,
@@ -703,7 +736,8 @@ static int png_draw(PNGDRAW* pDraw) {
       int sx = (ctx->img_rot == 180) ? (ctx->iw - 1 - rx) : rx;
       const uint8_t gray = rgb565_to_gray(ctx->line[sx]);
       uint8_t pix = ctx->gray_level_fp
-          ? fs_quantize(ctx->gray_level_fp, ctx->fs_curr, ctx->fs_next,
+          ? fs_quantize(ctx->gray_level_fp, ctx->fs_output_level_fp,
+                        ctx->fs_curr, ctx->fs_next,
                         dx, gray)
           : ctx->gray_lut[gray];
       put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h, ctx->rotation,
@@ -882,6 +916,8 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
            (size_t)(ctx.fs_line_len + 2) * sizeof(int16_t));
     ctx.gray_level_fp = img_path_uses_linear_gray(path)
         ? kLinearGrayLevelFP : kGrayLevelFP;
+    ctx.fs_output_level_fp = kUseED115OC1ScanCalibration
+        ? kED115OC1OutputLevelFP : nullptr;
     ctx.fs_stripe_y = -1;
   }
   jpg->setUserPointer(&ctx);
@@ -1049,6 +1085,8 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
       ctx.fs_line_len = fs_line_len;
       ctx.gray_level_fp = img_path_uses_linear_gray(path)
           ? kLinearGrayLevelFP : kGrayLevelFP;
+      ctx.fs_output_level_fp = kUseED115OC1ScanCalibration
+          ? kED115OC1OutputLevelFP : nullptr;
     }
   }
 
@@ -1113,9 +1151,9 @@ struct TmpHdr {
 #pragma pack(pop)
 
 static const uint32_t TMP_MAGIC = 0x32433449U; // "I4C2" little-endian
-// Keep caches from different gray mappings separate. Version 3 predates the
-// explicit mapping selector, so it is intentionally rebuilt once.
-static const uint16_t TMP_VERSION = IMG_GRAY_NONLINEAR ? 8 : 5;
+// Keep caches from different gray mappings separate. Version 9 adds the
+// ED115OC1 scanner-measured output curve to Floyd-Steinberg quantization.
+static const uint16_t TMP_VERSION = 9;
 static const uint32_t TMP_FLAG_NATIVE_RECT = 1U;
 static const uint32_t TMP_FLAG_LINEAR_GRAY = 2U;
 static const uint32_t TMP_FLAG_FULLSCREEN = 4U;
