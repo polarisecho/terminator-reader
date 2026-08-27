@@ -69,9 +69,11 @@ const uint8_t u8FivePointTwoMatrix[] = {
 // It keeps one leading neutral pass, six tuned drive passes, and one trailing
 // neutral pass. Detailed calibration history remains on the
 // codex/simple-lut-debugger branch.
-// 2026-08-26 calibration: black-driving phases were moved earlier. The
-// exported 16x8 table is kept verbatim so image and built-in gray tests use
-// the same timing.
+// 2026-08-27 scanner-guided calibration exported as
+// ED115OC1_LUT_20260827_203228.json. Levels 8 and 9 were retuned after the
+// previous ramp measured 7=23.5, 8=64, 9=63 and 10=74 on an 8-bit scan.
+// The exported 16x8 table is kept verbatim so image and built-in gray tests
+// use the same timing.
 const uint8_t u8ED115OC1Matrix[] = {
 /* 0 */  0, 1, 1, 1, 1, 1, 0, 0,
 /* 1 */  0, 0, 1, 1, 2, 1, 0, 0,
@@ -81,8 +83,8 @@ const uint8_t u8ED115OC1Matrix[] = {
 /* 5 */  0, 2, 1, 2, 2, 1, 0, 0,
 /* 6 */  0, 1, 2, 2, 2, 1, 0, 0,
 /* 7 */  0, 0, 2, 2, 2, 1, 0, 0,
-/* 8 */  0, 0, 0, 1, 1, 1, 2, 0,
-/* 9 */  0, 1, 2, 1, 1, 1, 2, 0,
+/* 8 */  0, 1, 2, 1, 1, 1, 2, 0,
+/* 9 */  0, 2, 1, 0, 1, 1, 2, 0,
 /* 10 */  0, 1, 1, 2, 1, 1, 2, 0,
 /* 11 */  0, 0, 0, 2, 1, 1, 2, 0,
 /* 12 */  0, 0, 1, 1, 2, 1, 2, 0,
