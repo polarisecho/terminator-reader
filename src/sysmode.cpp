@@ -10,6 +10,7 @@
 #include "ui_layout.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/time.h>
 #include <Wire.h>
 #include <Pcf8563.h>
 #include <Arduino.h>
@@ -315,8 +316,17 @@ bool sysmode_set_rtc_datetime(int year, int month, int day,
         minute > 59 || second < 0 || second > 59) return false;
     g_sys_rtc->setDateTime((uint16_t)year, (uint8_t)month, (uint8_t)day,
                            (uint8_t)hour, (uint8_t)minute, (uint8_t)second);
-    Serial.printf("RTC: browser sync %04d-%02d-%02d %02d:%02d:%02d\n",
-                  year, month, day, hour, minute, second);
+    // The UI reads the external RTC, but FAT timestamps use the ESP32 system
+    // clock. Keep both clocks aligned so new uploads really sort first.
+    const uint64_t timestamp = sysmode_rtc_timestamp();
+    bool system_ok = false;
+    if (timestamp) {
+        timeval tv = {};
+        tv.tv_sec = (time_t)timestamp;
+        system_ok = settimeofday(&tv, nullptr) == 0;
+    }
+    Serial.printf("RTC: browser sync %04d-%02d-%02d %02d:%02d:%02d system=%d\n",
+                  year, month, day, hour, minute, second, system_ok ? 1 : 0);
     return true;
 }
 

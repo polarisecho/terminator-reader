@@ -1003,13 +1003,10 @@ static void turn_page(int new_page) {
         render_page_content(new_page);
     }
 
-    // A cache miss has already performed the complete black/white clear in
-    // clearWhite(). Do not repeat CLEAR_FAST before sending the final page.
-    // A cache hit has not cleared the physical panel, so it still needs it.
-    const bool had_loading_overlay = loading_ui_take_shown();
-    const int clear_mode = (had_loading_overlay || external)
-        ? CLEAR_SLOW : (pre_render_hit ? CLEAR_FAST : CLEAR_NONE);
-    g_disp->fullUpdate(clear_mode, false);
+    loading_ui_take_shown();
+    // Normal TXT/EPUB body page turns favor the shorter waveform. Full-page
+    // menus and document entry points use CLEAR_SLOW separately.
+    g_disp->fullUpdate(CLEAR_FAST, false);
     g_disp->backupPlane();
     loading_ui_end();
     if (pre_render_hit) g_footer_show_rtc = !g_footer_show_rtc;
@@ -1128,14 +1125,10 @@ void reader_txt_show_current() {
     loading_ui_begin();
     t2_btn_capture_begin();
     g_disp->setMode(BB_MODE_4BPP);
-    const bool external = is_external_page(g_cur_page);
-    if (external) g_disp->fillScreen(0x0f);
-    else g_disp->clearWhite(true);
+    g_disp->fillScreen(0x0f);
     render_page_content(g_cur_page);
-    const bool had_loading_overlay = loading_ui_take_shown();
-    g_disp->fullUpdate(had_loading_overlay || external
-                           ? CLEAR_SLOW : CLEAR_NONE,
-                       false);
+    loading_ui_take_shown();
+    g_disp->fullUpdate(CLEAR_SLOW, false);
     g_disp->backupPlane();
     loading_ui_end();
     t2_btn_capture_end();

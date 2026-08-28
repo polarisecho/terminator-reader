@@ -18,6 +18,7 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <utime.h>
 
 namespace {
 
@@ -74,18 +75,29 @@ uint32_t g_wifi_debug_started = 0;
 
 enum UploadKind : uint8_t { UPLOAD_IMAGE, UPLOAD_BOOK };
 FILE* g_upload_file = nullptr;
+// WebServer delivers upload data in ~1436-byte pieces. Let stdio combine those
+// pieces into SD-friendly writes instead of touching the card for every TCP
+// packet. Only one upload is accepted at a time, so one shared buffer is enough.
+alignas(4) char g_upload_io_buffer[32 * 1024] = {};
 bool g_upload_active = false;
 bool g_upload_ok = false;
 char g_upload_temp[640] = {};
 char g_upload_final[640] = {};
 char g_upload_message[192] = {};
 size_t g_upload_bytes = 0;
+size_t g_upload_next_progress = 1024 * 1024;
+uint32_t g_upload_started_ms = 0;
 bool g_upload_request_active = false;
 bool g_upload_failure_counted = false;
 unsigned g_upload_success_count = 0;
 unsigned g_upload_failure_count = 0;
 String g_upload_report;
 String g_upload_report_text;
+String g_chunk_upload_id;
+uint64_t g_chunk_expected_total = 0;
+UploadKind g_chunk_kind = UPLOAD_IMAGE;
+bool g_chunk_request_ok = false;
+bool g_chunk_completed = false;
 
 bool ensure_directory(const char* path) {
     struct stat st = {};
@@ -97,6 +109,45 @@ bool prepare_upload_folders() {
     return ensure_directory("/sdcard/img") &&
            ensure_directory("/sdcard/Books") &&
            ensure_directory("/sdcard/Books/Inbox");
+}
+
+bool prepare_image_upload_folder(const String& supplied,
+                                 char* out, size_t out_size) {
+    if (!out || out_size < 16 || !ensure_directory("/sdcard/img"))
+        return false;
+    String relative = supplied;
+    relative.trim();
+    relative.replace('\\', '/');
+    while (relative.startsWith("/")) relative.remove(0, 1);
+    if (relative.startsWith("sdcard/img/")) relative.remove(0, 11);
+    else if (relative == "sdcard/img") relative = "";
+    else if (relative.startsWith("img/")) relative.remove(0, 4);
+    else if (relative == "img") relative = "";
+    if (!relative.length()) relative = "局域网上传";
+    if (relative.length() > 300) return false;
+
+    String current = "/sdcard/img";
+    int begin = 0;
+    while (begin < (int)relative.length()) {
+        int end = relative.indexOf('/', begin);
+        if (end < 0) end = relative.length();
+        const String part = relative.substring(begin, end);
+        if (!part.length() || part == "." || part == ".." ||
+            part[0] == '.' || part.length() > 220) return false;
+        for (size_t i = 0; i < part.length(); ++i) {
+            const uint8_t c = (uint8_t)part[i];
+            if (c < 0x20 || c == 0x7f || c == ':' || c == '*' || c == '?' ||
+                c == '"' || c == '\'' || c == '&' || c == '<' || c == '>' ||
+                c == '|') return false;
+        }
+        current += '/';
+        current += part;
+        if (current.length() >= out_size || !ensure_directory(current.c_str()))
+            return false;
+        begin = end + 1;
+    }
+    memcpy(out, current.c_str(), current.length() + 1);
+    return true;
 }
 
 bool upload_extension_allowed(const char* name, UploadKind kind) {
@@ -158,6 +209,10 @@ void cleanup_current_upload() {
     g_upload_message[0] = 0;
     g_upload_bytes = 0;
     g_upload_failure_counted = false;
+    g_chunk_upload_id = "";
+    g_chunk_expected_total = 0;
+    g_chunk_request_ok = false;
+    g_chunk_completed = false;
 }
 
 void reset_upload_state() {
@@ -232,8 +287,18 @@ void handle_upload_stream(UploadKind kind) {
             upload_fail("无法创建目标文件夹", filename);
             return;
         }
-        const char* folder = kind == UPLOAD_IMAGE
-            ? "/sdcard/img" : "/sdcard/Books/Inbox";
+        char image_folder[544] = {};
+        const char* folder = "/sdcard/Books/Inbox";
+        if (kind == UPLOAD_IMAGE) {
+            const String requested = g_server.hasArg("folder")
+                ? g_server.arg("folder") : String("局域网上传");
+            if (!prepare_image_upload_folder(requested, image_folder,
+                                             sizeof(image_folder))) {
+                upload_fail("图片目标文件夹不合法或无法创建", filename);
+                return;
+            }
+            folder = image_folder;
+        }
         if (!choose_upload_path(folder, filename, g_upload_final,
                                 sizeof(g_upload_final))) {
             upload_fail("无法生成保存文件名", filename);
@@ -250,10 +315,18 @@ void handle_upload_stream(UploadKind kind) {
             upload_fail("无法写入存储卡", filename);
             return;
         }
+        const bool buffered = setvbuf(g_upload_file, g_upload_io_buffer,
+                                      _IOFBF,
+                                      sizeof(g_upload_io_buffer)) == 0;
         g_upload_active = true;
         g_upload_bytes = 0;
-        Serial.printf("upload: start kind=%s target=%s\n",
+        g_upload_next_progress = 1024 * 1024;
+        g_upload_started_ms = millis();
+        power_note_activity();
+        Serial.printf("upload: start kind=%s buffered=%d chunk=%uKB target=%s\n",
                       kind == UPLOAD_IMAGE ? "image" : "book",
+                      buffered ? 1 : 0,
+                      (unsigned)(sizeof(g_upload_io_buffer) / 1024),
                       g_upload_final);
     } else if (upload.status == UPLOAD_FILE_WRITE) {
         if (!g_upload_active || !g_upload_file) return;
@@ -265,12 +338,28 @@ void handle_upload_stream(UploadKind kind) {
             return;
         }
         g_upload_bytes += upload.currentSize;
+        if (g_upload_bytes == upload.currentSize)
+            Serial.printf("upload: first chunk bytes=%u\n",
+                          (unsigned)upload.currentSize);
+        if (g_upload_bytes >= g_upload_next_progress) {
+            const uint32_t elapsed = millis() - g_upload_started_ms;
+            const uint32_t speed_kib = elapsed
+                ? (uint32_t)((g_upload_bytes / 1024ULL) * 1000ULL / elapsed)
+                : 0;
+            Serial.printf("upload: progress bytes=%u elapsed=%lums speed=%luKiB/s\n",
+                          (unsigned)g_upload_bytes, (unsigned long)elapsed,
+                          (unsigned long)speed_kib);
+            do g_upload_next_progress += 1024 * 1024;
+            while (g_upload_bytes >= g_upload_next_progress);
+        }
         power_note_activity();
     } else if (upload.status == UPLOAD_FILE_END) {
         if (!g_upload_active || !g_upload_file) return;
+        const uint32_t flush_started = millis();
         const bool closed = fflush(g_upload_file) == 0;
         fclose(g_upload_file);
         g_upload_file = nullptr;
+        const uint32_t flush_ms = millis() - flush_started;
         if (!closed || g_upload_bytes == 0 ||
             rename(g_upload_temp, g_upload_final) != 0) {
             const char* base = strrchr(g_upload_final, '/');
@@ -281,6 +370,17 @@ void handle_upload_stream(UploadKind kind) {
         }
         g_upload_temp[0] = 0;
         g_upload_active = false;
+        // Rename preserves the temporary file timestamp. Stamp the final path
+        // from the RTC explicitly so all gallery modes see uploads as newest.
+        const uint64_t uploaded_at = sysmode_rtc_timestamp();
+        if (uploaded_at) {
+            utimbuf times = {};
+            times.actime = (time_t)uploaded_at;
+            times.modtime = (time_t)uploaded_at;
+            if (utime(g_upload_final, &times) != 0)
+                Serial.printf("upload: timestamp failed errno=%d target=%s\n",
+                              errno, g_upload_final);
+        }
         g_upload_ok = true;
         const char* base = strrchr(g_upload_final, '/');
         ++g_upload_success_count;
@@ -292,11 +392,240 @@ void handle_upload_stream(UploadKind kind) {
                  kind == UPLOAD_IMAGE ? "图片" : "书籍",
                  base ? base + 1 : g_upload_final,
                  (unsigned)g_upload_bytes);
-        Serial.printf("upload: complete bytes=%u target=%s\n",
-                      (unsigned)g_upload_bytes, g_upload_final);
+        Serial.printf("upload: complete bytes=%u total=%lums flush=%lums target=%s\n",
+                      (unsigned)g_upload_bytes,
+                      (unsigned long)(millis() - g_upload_started_ms),
+                      (unsigned long)flush_ms, g_upload_final);
     } else if (upload.status == UPLOAD_FILE_ABORTED) {
         const char* base = strrchr(g_upload_final, '/');
         upload_fail("上传已中断", base ? base + 1 : nullptr);
+    }
+}
+
+bool parse_u64_text(const String& text, uint64_t* value) {
+    if (!value) return false;
+    if (!text.length()) return false;
+    char* end = nullptr;
+    const unsigned long long parsed = strtoull(text.c_str(), &end, 10);
+    if (!end || *end) return false;
+    *value = (uint64_t)parsed;
+    return true;
+}
+
+int hex_digit(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+bool decode_upload_header(const String& encoded, String* decoded) {
+    if (!decoded) return false;
+    *decoded = "";
+    decoded->reserve(encoded.length());
+    for (size_t i = 0; i < encoded.length(); ++i) {
+        if (encoded[i] != '%') {
+            *decoded += encoded[i];
+            continue;
+        }
+        if (i + 2 >= encoded.length()) return false;
+        const int high = hex_digit(encoded[i + 1]);
+        const int low = hex_digit(encoded[i + 2]);
+        if (high < 0 || low < 0) return false;
+        *decoded += (char)((high << 4) | low);
+        i += 2;
+    }
+    return true;
+}
+
+void chunk_upload_fail(const char* message) {
+    if (g_upload_file) fclose(g_upload_file);
+    g_upload_file = nullptr;
+    if (g_upload_temp[0]) remove(g_upload_temp);
+    g_upload_temp[0] = g_upload_final[0] = 0;
+    g_upload_active = false;
+    g_chunk_request_ok = false;
+    g_chunk_completed = false;
+    g_chunk_upload_id = "";
+    g_chunk_expected_total = 0;
+    snprintf(g_upload_message, sizeof(g_upload_message), "%s", message);
+    Serial.printf("upload-chunk: fail bytes=%u reason=%s\n",
+                  (unsigned)g_upload_bytes, message);
+}
+
+void handle_raw_upload_chunk() {
+    HTTPRaw& raw = g_server.raw();
+    if (raw.status == RAW_START) {
+        g_chunk_request_ok = false;
+        g_chunk_completed = false;
+        uint64_t offset = 0, total = 0;
+        String filename_header, folder_header;
+        const bool decoded_name = decode_upload_header(
+            g_server.header("X-Upload-Name"), &filename_header);
+        const bool decoded_folder = decode_upload_header(
+            g_server.header("X-Upload-Folder"), &folder_header);
+        if (g_view != VIEW_NETWORK_TRANSFER ||
+            !g_server.hasHeader("X-Upload-Id") ||
+            !g_server.hasHeader("X-Upload-Kind") ||
+            !decoded_name || !decoded_folder || !filename_header.length() ||
+            !parse_u64_text(g_server.header("X-Upload-Offset"), &offset) ||
+            !parse_u64_text(g_server.header("X-Upload-Total"), &total) ||
+            !total || offset > total) {
+            snprintf(g_upload_message, sizeof(g_upload_message),
+                     "分块上传参数不合法");
+            Serial.printf("upload-chunk: bad params id=%d kind=%d name=%d "
+                          "offset=%s total=%s\n",
+                          g_server.hasHeader("X-Upload-Id") ? 1 : 0,
+                          g_server.hasHeader("X-Upload-Kind") ? 1 : 0,
+                          decoded_name && filename_header.length() ? 1 : 0,
+                          g_server.header("X-Upload-Offset").c_str(),
+                          g_server.header("X-Upload-Total").c_str());
+            return;
+        }
+        const UploadKind kind = g_server.header("X-Upload-Kind") == "book"
+            ? UPLOAD_BOOK : UPLOAD_IMAGE;
+        const String upload_id = g_server.header("X-Upload-Id");
+        if (!upload_id.length() || upload_id.length() > 80) {
+            snprintf(g_upload_message, sizeof(g_upload_message),
+                     "上传标识不合法");
+            return;
+        }
+
+        if (offset == 0) {
+            reset_upload_state();
+            char filename[256] = {};
+            if (!safe_upload_name(filename_header, filename,
+                                  sizeof(filename)) ||
+                !upload_extension_allowed(filename, kind) ||
+                !prepare_upload_folders()) {
+                snprintf(g_upload_message, sizeof(g_upload_message),
+                         "文件名、格式或目标目录不合法");
+                return;
+            }
+            char image_folder[544] = {};
+            const char* folder = "/sdcard/Books/Inbox";
+            if (kind == UPLOAD_IMAGE) {
+                const String requested = folder_header.length()
+                    ? folder_header : String("局域网上传");
+                if (!prepare_image_upload_folder(requested, image_folder,
+                                                 sizeof(image_folder))) {
+                    snprintf(g_upload_message, sizeof(g_upload_message),
+                             "图片目标文件夹不合法或无法创建");
+                    return;
+                }
+                folder = image_folder;
+            }
+            if (!choose_upload_path(folder, filename, g_upload_final,
+                                    sizeof(g_upload_final)) ||
+                snprintf(g_upload_temp, sizeof(g_upload_temp), "%s.uploading",
+                         g_upload_final) <= 0) {
+                snprintf(g_upload_message, sizeof(g_upload_message),
+                         "无法生成保存路径");
+                return;
+            }
+            g_upload_file = fopen(g_upload_temp, "wb");
+            if (!g_upload_file) {
+                snprintf(g_upload_message, sizeof(g_upload_message),
+                         "无法写入存储卡");
+                return;
+            }
+            const bool buffered = setvbuf(g_upload_file, g_upload_io_buffer,
+                                          _IOFBF,
+                                          sizeof(g_upload_io_buffer)) == 0;
+            g_upload_active = true;
+            g_upload_bytes = 0;
+            g_upload_next_progress = 1024 * 1024;
+            g_upload_started_ms = millis();
+            g_chunk_upload_id = upload_id;
+            g_chunk_expected_total = total;
+            g_chunk_kind = kind;
+            Serial.printf("upload-chunk: start kind=%s total=%llu buffered=%d target=%s\n",
+                          kind == UPLOAD_IMAGE ? "image" : "book",
+                          (unsigned long long)total, buffered ? 1 : 0,
+                          g_upload_final);
+        } else if (!g_upload_active || !g_upload_file ||
+                   upload_id != g_chunk_upload_id || kind != g_chunk_kind ||
+                   total != g_chunk_expected_total ||
+                   offset != (uint64_t)g_upload_bytes) {
+            snprintf(g_upload_message, sizeof(g_upload_message),
+                     "上传分块顺序不匹配，请重新选择文件");
+            return;
+        }
+        g_chunk_request_ok = true;
+        power_note_activity();
+    } else if (raw.status == RAW_WRITE) {
+        if (!g_chunk_request_ok || !g_upload_file || !raw.currentSize) return;
+        if (fwrite(raw.buf, 1, raw.currentSize, g_upload_file) !=
+            raw.currentSize) {
+            chunk_upload_fail("写入存储卡失败");
+            return;
+        }
+        g_upload_bytes += raw.currentSize;
+        if (g_upload_bytes >= g_upload_next_progress) {
+            const uint32_t elapsed = millis() - g_upload_started_ms;
+            const uint32_t speed_kib = elapsed
+                ? (uint32_t)((g_upload_bytes / 1024ULL) * 1000ULL / elapsed)
+                : 0;
+            Serial.printf("upload-chunk: progress bytes=%u speed=%luKiB/s\n",
+                          (unsigned)g_upload_bytes,
+                          (unsigned long)speed_kib);
+            do g_upload_next_progress += 1024 * 1024;
+            while (g_upload_bytes >= g_upload_next_progress);
+        }
+        power_note_activity();
+    } else if (raw.status == RAW_END) {
+        if (!g_chunk_request_ok || !g_upload_file) return;
+        if (g_upload_bytes > g_chunk_expected_total ||
+            fflush(g_upload_file) != 0) {
+            chunk_upload_fail("保存上传分块失败");
+            return;
+        }
+        if (g_upload_bytes < g_chunk_expected_total) {
+            snprintf(g_upload_message, sizeof(g_upload_message),
+                     "设备已写入 %u / %llu 字节", (unsigned)g_upload_bytes,
+                     (unsigned long long)g_chunk_expected_total);
+            return;
+        }
+
+        const bool closed = fclose(g_upload_file) == 0;
+        g_upload_file = nullptr;
+        if (!closed || rename(g_upload_temp, g_upload_final) != 0) {
+            chunk_upload_fail("完成文件保存失败");
+            return;
+        }
+        g_upload_temp[0] = 0;
+        g_upload_active = false;
+        const uint64_t uploaded_at = sysmode_rtc_timestamp();
+        if (uploaded_at) {
+            utimbuf times = {};
+            times.actime = times.modtime = (time_t)uploaded_at;
+            if (utime(g_upload_final, &times) != 0)
+                Serial.printf("upload-chunk: timestamp failed errno=%d\n", errno);
+        }
+        g_chunk_completed = true;
+        snprintf(g_upload_message, sizeof(g_upload_message),
+                 "%s上传完成：%u 字节",
+                 g_chunk_kind == UPLOAD_IMAGE ? "图片" : "书籍",
+                 (unsigned)g_upload_bytes);
+        Serial.printf("upload-chunk: complete bytes=%u total=%lums target=%s\n",
+                      (unsigned)g_upload_bytes,
+                      (unsigned long)(millis() - g_upload_started_ms),
+                      g_upload_final);
+    } else if (raw.status == RAW_ABORTED) {
+        chunk_upload_fail("网络分块接收超时，上传已取消");
+    }
+}
+
+void send_chunk_upload_result() {
+    const bool ok = g_chunk_request_ok;
+    g_server.send(ok ? 200 : 400, "text/plain; charset=utf-8",
+                  g_upload_message[0] ? g_upload_message
+                                      : (ok ? "分块已写入" : "上传失败"));
+    g_chunk_request_ok = false;
+    if (g_chunk_completed) {
+        g_chunk_completed = false;
+        g_chunk_upload_id = "";
+        g_chunk_expected_total = 0;
     }
 }
 
@@ -346,29 +675,62 @@ void send_transfer_page() {
         "input{display:block;width:100%;padding:12px;border:1px solid #aeb8c2;border-radius:9px;background:#fff}"
         "button{width:100%;margin-top:14px;padding:12px;border:0;border-radius:9px;background:#17202a;color:#fff;"
         "font-size:16px;font-weight:700}button:disabled{opacity:.5}small{display:block;margin-top:12px;color:#66717c}"
-        ".status{margin-top:16px}progress{width:100%;height:18px}.result{white-space:pre-wrap;margin-top:10px}"
+        ".dest{display:block;margin-bottom:12px;font-size:14px;color:#56616c}.dest input{margin-top:6px;color:#17202a}"
+        ".status{margin-top:16px}.segments{display:flex;width:100%;height:24px;overflow:hidden;border-radius:8px;"
+        "background:#dfe5ea;margin-top:12px}.seg{position:relative;min-width:4px;background:#e7ebef;border-right:2px solid #fff}"
+        ".seg:last-child{border-right:0}.fill{height:100%;width:0;transition:width .12s linear}.fileline{margin-top:10px;"
+        "font-weight:600;overflow-wrap:anywhere}.legend{display:flex;flex-wrap:wrap;gap:7px;margin-top:10px}.tag{max-width:100%;"
+        "font-size:12px;padding:4px 7px;border-radius:6px;background:#f2f4f6;overflow-wrap:anywhere}.result{white-space:pre-wrap;margin-top:10px}"
         "@media(max-width:640px){.grid{grid-template-columns:1fr}body{padding-top:16px}}</style></head><body>"
         "<h1>Terminator-V2</h1><div class=sub>本地网络传输 · 数据不会上传到云端</div><div class=grid>"
         "<section class=card><h2>图片 → 图库</h2><form method=post action='/upload/image' enctype='multipart/form-data'>"
+        "<label class=dest>目标文件夹（/img/ 下）<input type=text name=folder value='局域网上传' maxlength=300 "
+        "placeholder='局域网上传'></label>"
         "<input type=file name=file accept='.jpg,.jpeg,.png,image/jpeg,image/png' multiple required>"
-        "<button type=submit>上传所选图片</button></form><small>可从相册或文件中多选；仅 JPG、JPEG、PNG</small></section>"
+        "<button type=submit>上传所选图片</button></form><small>支持中文和多级目录；不存在时自动创建。仅 JPG、JPEG、PNG</small></section>"
         "<section class=card><h2>书籍 → 待看</h2><form method=post action='/upload/book' enctype='multipart/form-data'>"
         "<input type=file name=file accept='.txt,.epub,text/plain,application/epub+zip' multiple required>"
         "<button type=submit>上传所选书籍</button></form><small>可多选；仅 TXT、EPUB</small></section></div>"
-        "<section class=status><b id=state>等待选择文件</b><progress id=progress max=100 value=0></progress>"
-        "<div id=result class=result></div></section><p class=sub>可连接 Terminator-V2 热点访问 192.168.4.1，"
+        "<section class=status><b id=state>等待选择文件</b><div id=segments class=segments></div>"
+        "<div id=current class=fileline></div><div id=legend class=legend></div><div id=result class=result></div></section>"
+        "<p class=sub>可连接 Terminator-V2 热点访问 192.168.4.1，"
         "或在同一 Wi-Fi 下使用阅读器屏幕显示的网址。</p><p id=t class=sub>正在同步手机时间……</p>"
-        "<script>const state=document.getElementById('state'),bar=document.getElementById('progress'),"
-        "result=document.getElementById('result');document.querySelectorAll('form').forEach(f=>f.addEventListener('submit',e=>{"
-        "e.preventDefault();const input=f.querySelector('input[type=file]');if(!input.files.length)return;"
-        "const button=f.querySelector('button');button.disabled=true;bar.value=0;result.textContent='';"
-        "state.textContent='正在上传 '+input.files.length+' 个文件…';const xhr=new XMLHttpRequest();"
-        "xhr.open('POST',f.action+'?ajax=1');xhr.upload.onprogress=e=>{if(e.lengthComputable){const p=Math.round(e.loaded*100/e.total);"
-        "bar.value=p;state.textContent='正在上传：'+p+'%';}};xhr.onload=()=>{button.disabled=false;bar.value=100;"
-        "const ok=xhr.status>=200&&xhr.status<300;state.textContent=ok?'上传成功':'上传完成，部分或全部失败';"
-        "result.textContent=xhr.responseText;alert(xhr.responseText);if(ok)f.reset();};xhr.onerror=()=>{button.disabled=false;"
-        "state.textContent='上传失败';result.textContent='网络连接中断，请重试';alert('上传失败：网络连接中断');};"
-        "xhr.send(new FormData(f));}));let d=new Date();fetch('/time?y='+d.getFullYear()+'&mo='+(d.getMonth()+1)"
+        "<script>const state=document.getElementById('state'),segments=document.getElementById('segments'),"
+        "current=document.getElementById('current'),legend=document.getElementById('legend'),result=document.getElementById('result'),"
+        "colors=['#2563eb','#16a34a','#ea580c','#9333ea','#0891b2','#dc2626','#65a30d','#4f46e5'];"
+        "function postChunk(blob,kind,id,name,offset,total,folder,onProgress){return new Promise((resolve,reject)=>{"
+        "const xhr=new XMLHttpRequest();xhr.open('POST','/upload/chunk');xhr.timeout=30000;"
+        "xhr.setRequestHeader('Content-Type','application/octet-stream');xhr.setRequestHeader('X-Upload-Kind',kind);"
+        "xhr.setRequestHeader('X-Upload-Id',id);xhr.setRequestHeader('X-Upload-Name',encodeURIComponent(name));"
+        "xhr.setRequestHeader('X-Upload-Offset',String(offset));xhr.setRequestHeader('X-Upload-Total',String(total));"
+        "xhr.setRequestHeader('X-Upload-Folder',encodeURIComponent(folder||''));"
+        "xhr.upload.onprogress=onProgress;xhr.onload=()=>{if(xhr.status>=200&&xhr.status<300)resolve(xhr.responseText);"
+        "else reject(new Error(xhr.responseText||'设备拒绝了上传分块'));};xhr.onerror=()=>reject(new Error('网络连接中断'));"
+        "xhr.ontimeout=()=>reject(new Error('分块等待设备响应超时'));xhr.send(blob);});}"
+        "async function sendOne(url,file,index,count,fill,seg,folder){const kind=url.indexOf('/book')>=0?'book':'image',"
+        "chunkSize=1436*512,id=Date.now().toString(36)+'-'+index+'-'+Math.random().toString(36).slice(2),total=file.size;"
+        "let offset=0,last='';try{if(!total)throw new Error('不能上传空文件');while(offset<total){const end=Math.min(total,offset+chunkSize),"
+        "blob=file.slice(offset,end),base=offset;state.textContent='正在发送第 '+(index+1)+' / '+count+' 个文件';"
+        "last=await postChunk(blob,kind,id,file.name,offset,total,folder,e=>{if(e.lengthComputable){const sent=base+e.loaded,p=Math.round(sent*100/total);"
+        "fill.style.width=Math.min(95,p*.95)+'%';current.textContent=file.name+' · 手机已发送 '+p+'%';}});offset=end;"
+        "const confirmed=Math.round(offset*100/total);fill.style.width=Math.min(95,confirmed*.95)+'%';"
+        "current.textContent=file.name+' · 设备已写入 '+confirmed+'%';}fill.style.width='100%';return{ok:true,msg:last||file.name+'：完成'};"
+        "}catch(err){seg.style.outline='3px solid #dc2626';seg.style.outlineOffset='-3px';return{ok:false,msg:file.name+'：'+err.message};}}"
+        "document.querySelectorAll('form').forEach(f=>f.addEventListener('submit',async e=>{e.preventDefault();"
+        "const input=f.querySelector('input[type=file]'),files=Array.from(input.files);if(!files.length)return;"
+        "document.querySelectorAll('button').forEach(b=>b.disabled=true);segments.textContent='';legend.textContent='';"
+        "result.textContent='';current.textContent='';state.textContent='准备上传 '+files.length+' 个文件';const fills=[],segs=[];"
+        "files.forEach((file,i)=>{const seg=document.createElement('div'),fill=document.createElement('div'),tag=document.createElement('span');"
+        "seg.className='seg';fill.className='fill';seg.style.flexGrow=String(Math.max(1,file.size));seg.style.flexBasis='0';"
+        "fill.style.background=colors[i%colors.length];seg.appendChild(fill);segments.appendChild(seg);tag.className='tag';"
+        "tag.style.borderLeft='6px solid '+colors[i%colors.length];tag.textContent=(i+1)+'. '+file.name;legend.appendChild(tag);"
+        "fills.push(fill);segs.push(seg);});const folderInput=f.querySelector('input[name=folder]'),folder=folderInput?folderInput.value.trim():'';"
+        "let okCount=0,reports=[];for(let i=0;i<files.length;i++){"
+        "const r=await sendOne(f.action,files[i],i,files.length,fills[i],segs[i],folder);if(r.ok)okCount++;reports.push(r.msg.trim());"
+        "result.textContent=reports.join('\\n');}const failed=files.length-okCount;state.textContent='全部处理完成：成功 '+okCount+'，失败 '+failed;"
+        "current.textContent=failed?'红框文件上传失败，可重新选择后重试':'所有文件均已由设备确认并写入';"
+        "document.querySelectorAll('button').forEach(b=>b.disabled=false);if(!failed)f.reset();alert(state.textContent);}" 
+        "));let d=new Date();fetch('/time?y='+d.getFullYear()+'&mo='+(d.getMonth()+1)"
         "+'&d='+d.getDate()+'&h='+d.getHours()+'&mi='+d.getMinutes()+'&s='+d.getSeconds()).then(r=>r.text())"
         ".then(x=>document.getElementById('t').textContent=x).catch(()=>document.getElementById('t').textContent='时间同步失败');"
         "</script></body></html>");
@@ -690,7 +1052,7 @@ void render() {
         g_disp->fillRect(rule_x, info_y, max(2, g_ui.px(3)),
                          min(h - info_y - 2 * g_line_h,
                              g_ui.px(1100)), BBEP_BLACK);
-        utf8font_drawSingleLine_buf("图片→图库　书籍→普通书架/待看",
+        utf8font_drawSingleLine_buf("图片→图库 书籍→普通书架/待看",
                                     left_x, info_y + 10 * g_line_h,
                                     g_right, g_line_h, buf, w, h);
     }
@@ -795,12 +1157,12 @@ void refresh_full() {
         return;
     }
     t2_btn_capture_begin();
-    g_disp->clearWhite(true);
     g_disp->setMode(BB_MODE_1BPP);
+    g_disp->fillScreen(BBEP_WHITE);
     render();
     draw_bar(g_select, BBEP_BLACK);
     g_previous = g_select;
-    g_disp->fullUpdate(false, false);
+    g_disp->fullUpdate(CLEAR_SLOW, false);
     g_disp->backupPlane();
     t2_btn_capture_end();
 }
@@ -932,6 +1294,12 @@ void start_wifi() {
         if (ssid.length()) WiFi.begin(ssid.c_str(), password.c_str());
     }
     if (!g_routes_ready) {
+    const char* upload_headers[] = {
+        "X-Upload-Id", "X-Upload-Kind", "X-Upload-Name",
+        "X-Upload-Folder", "X-Upload-Offset", "X-Upload-Total"
+    };
+    g_server.collectHeaders(upload_headers,
+                            sizeof(upload_headers) / sizeof(upload_headers[0]));
     g_server.on("/", HTTP_GET, []() {
         if (g_view == VIEW_NETWORK_TRANSFER) {
             send_transfer_page();
@@ -989,6 +1357,12 @@ void start_wifi() {
     });
     g_server.on("/upload/book", HTTP_POST, send_upload_result, []() {
         handle_upload_stream(UPLOAD_BOOK);
+    });
+    // The browser uses bounded raw requests aligned to WebServer's 1436-byte
+    // receive buffer. Unlike the multipart parser, the raw parser has a
+    // receive timeout and cannot wait forever on a half-open phone connection.
+    g_server.on("/upload/chunk", HTTP_POST, send_chunk_upload_result, []() {
+        handle_raw_upload_chunk();
     });
     const char* const probes[] = {
         "/favicon.ico", "/generate_204", "/gen_204",

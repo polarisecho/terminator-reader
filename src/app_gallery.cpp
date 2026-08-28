@@ -413,8 +413,10 @@ void refresh_full() {
     if (page_needs_thumbnails())
         loading_ui_promote(LOADING_UI_GALLERY_INDEX);
     draw_page();
-    const bool overlay = loading_ui_take_shown();
-    g_disp->fullUpdate(overlay ? CLEAR_SLOW : CLEAR_FAST, false);
+    loading_ui_take_shown();
+    // Crossing a gallery page always gets the full anti-ghosting waveform,
+    // whether or not thumbnail generation showed the loading overlay.
+    g_disp->fullUpdate(CLEAR_SLOW, false);
     loading_ui_end();
     g_disp->begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
     draw_selection(g_selected, g_page, BBEP_BLACK);

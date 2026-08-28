@@ -586,12 +586,12 @@ static void render_list() {
 static void refresh_full() {
     if (!g_disp) return;
     t2_btn_capture_begin();
-    g_disp->clearWhite(true);
     g_disp->setMode(BB_MODE_1BPP);
+    g_disp->fillScreen(BBEP_WHITE);
     render_list();
     if (g_view != TXT_SET_VIEW_TOC) draw_bar(g_select, BBEP_BLACK);
     g_select_prev = g_select;
-    g_disp->fullUpdate(false, false);
+    g_disp->fullUpdate(CLEAR_SLOW, false);
     g_disp->backupPlane();
     t2_btn_capture_end();
 }

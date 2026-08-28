@@ -626,8 +626,6 @@ void refresh_tab_cursor(int old_cursor) {
 
 void draw_page_4bpp() {
     g_disp->setMode(BB_MODE_4BPP);
-    if (!loading_ui_was_shown()) g_disp->clearWhite(true);
-    g_disp->setMode(BB_MODE_4BPP);
     g_disp->fillScreen(0x0f);
     if (g_secondary) {
         const FontIndexHeader* font = utf8font_header();
@@ -676,8 +674,8 @@ void refresh_full() {
     if (visible_page_needs_cover_index())
         loading_ui_promote(LOADING_UI_COVER_INDEX);
     draw_page_4bpp();
-    const bool had_loading_overlay = loading_ui_take_shown();
-    g_disp->fullUpdate(had_loading_overlay ? CLEAR_SLOW : CLEAR_NONE, false);
+    loading_ui_take_shown();
+    g_disp->fullUpdate(CLEAR_SLOW, false);
     loading_ui_end();
     g_disp->begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
     // The active tab was physically rendered as a black 4bpp rectangle. Seed

@@ -174,15 +174,12 @@ void app_launcher_show() {
     if (!g_launcher_disp) return;
     t2_btn_capture_begin();
     if (g_launcher_first_show) {
-        // The boot logo was physically driven before this app existed. A
-        // framebuffer-only redraw can leave that image visible, so wash the
-        // panel once when entering the launcher for the first time.
-        g_launcher_disp->setMode(BB_MODE_1BPP);
-        g_launcher_disp->clearWhite(true);
+        // CLEAR_SLOW below replaces the boot image; no separate white drive is
+        // needed before composing the launcher framebuffer.
         g_launcher_first_show = false;
     }
     draw_launcher();
-    g_launcher_disp->fullUpdate(false, false);
+    g_launcher_disp->fullUpdate(CLEAR_SLOW, false);
     g_launcher_disp->backupPlane();
     t2_btn_capture_end();
 }

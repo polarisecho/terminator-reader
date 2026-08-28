@@ -184,16 +184,16 @@ static void refresh_full() {
     if (!g_disp) return;
     t2_btn_capture_begin();
     unsigned long t0 = millis();
-    g_disp->clearWhite(true);
-    unsigned long t1 = millis();
     g_disp->setMode(BB_MODE_1BPP);
+    g_disp->fillScreen(BBEP_WHITE);
+    unsigned long t1 = millis();
 
     unsigned long t2 = millis();
     render_list();
     unsigned long t3 = millis();
     draw_bar(g_select, g_page, BBEP_BLACK);
     g_select_prev = g_select;
-    g_disp->fullUpdate(false, false);
+    g_disp->fullUpdate(CLEAR_SLOW, false);
     g_disp->backupPlane();  // 同步 pPrevious，保证后续局部刷新正确
     t2_btn_capture_end();
     unsigned long t4 = millis();

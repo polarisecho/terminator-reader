@@ -231,9 +231,9 @@ void refresh_full() {
     if (preview_needs_cache())
         loading_ui_promote(LOADING_UI_IMAGE_CACHE, g_path);
     draw_screen();
-    const bool overlay = loading_ui_take_shown();
+    loading_ui_take_shown();
     // The selection bar below is the final refresh and closes the rails.
-    g_disp->fullUpdate(overlay ? CLEAR_SLOW : CLEAR_FAST, true);
+    g_disp->fullUpdate(CLEAR_SLOW, true);
     g_disp->backupPlane();
     loading_ui_end();
     g_disp->begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);

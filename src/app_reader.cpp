@@ -216,7 +216,6 @@ enum ImageType : uint8_t {
 static ImageType g_image_type = IMAGE_TYPE_NONE;
 static char g_image_path[544] = {};
 static AppMode g_image_return_mode = APP_MODE_MENU;
-static bool g_image_finish_with_none = false;
 
 static void clear_current_image() {
     g_image_type = IMAGE_TYPE_NONE;
@@ -245,15 +244,12 @@ static bool render_current_image() {
         img_draw_error_placeholder(*g_disp, g_image_path, error);
         Serial.printf("IMG: placeholder err=%d %s\n", error, g_image_path);
     }
-    const bool had_loading_overlay = loading_ui_take_shown();
-    // A gallery cache hit was already independently cleared to white. It only
-    // needs the image waveform, with no second clearing sequence.
-    const int clear_mode = g_image_finish_with_none && !had_loading_overlay
-        ? CLEAR_NONE : CLEAR_SLOW;
-    g_disp->fullUpdate(clear_mode, false);
+    loading_ui_take_shown();
+    // Cache availability only changes loading time. Always use the full
+    // black/white clearing waveform for the final image.
+    g_disp->fullUpdate(CLEAR_SLOW, false);
     g_disp->backupPlane();
     loading_ui_end();
-    g_image_finish_with_none = false;
     return true;
 }
 
@@ -272,8 +268,23 @@ static bool open_image(const char* path, ImageType type,
                     app_settings_gallery_floyd_steinberg());
     img_clear_target_rect();
     const bool cache_ready = img_cache_ready(g_image_path);
-    g_image_finish_with_none = return_mode == APP_MODE_GALLERY && cache_ready;
-    if (return_mode == APP_MODE_GALLERY || !cache_ready) {
+    const bool gallery_loading = return_mode == APP_MODE_GALLERY;
+    // Cover the complete gallery transition with one loading cycle so the LED
+    // also blinks while a ready cache is restored.
+    if (gallery_loading) loading_ui_begin();
+
+    if (gallery_loading && cache_ready) {
+        // A cache hit does not need the long text overlay. Give it a visible
+        // full-screen black loading transition, driven in the opposite
+        // direction to the white pre-clear used before cache generation.
+        t2_btn_capture_begin();
+        g_disp->setMode(BB_MODE_4BPP);
+        g_disp->fillScreen(0x00);
+        g_disp->fullUpdate(CLEAR_BLACK, true);
+        g_disp->backupPlane();
+        t2_btn_capture_end();
+        Serial.printf("IMG: pre-clear BLACK cache=hit %s\n", g_image_path);
+    } else if (gallery_loading || !cache_ready) {
         // Decoding from SD is noticeably slower than restoring the compact
         // cache. Put a clean white page on the panel before the loading mark,
         // rather than overlaying it on the gallery/file list.
@@ -287,7 +298,9 @@ static bool open_image(const char* path, ImageType type,
                       cache_ready ? "hit" : "miss", g_image_path);
     }
     app_set_mode(APP_MODE_IMAGE);
-    return render_current_image();
+    const bool rendered = render_current_image();
+    if (gallery_loading) loading_ui_end();
+    return rendered;
 }
 
 static void return_from_image() {
@@ -395,13 +408,10 @@ static void handle_txt_set_action(TxtSetAction act) {
                 reader_txt_set_close();
                 app_set_mode(APP_MODE_READER);
                 g_disp->setMode(BB_MODE_4BPP);
-                if (loading_ui_was_shown()) g_disp->fillScreen(0x0f);
-                else g_disp->clearWhite(true);
+                g_disp->fillScreen(0x0f);
                 reader_document_render();
-                const bool had_loading_overlay = loading_ui_take_shown();
-                g_disp->fullUpdate(had_loading_overlay ? CLEAR_SLOW
-                                                       : CLEAR_NONE,
-                                   false);
+                loading_ui_take_shown();
+                g_disp->fullUpdate(CLEAR_SLOW, false);
                 g_disp->backupPlane();
                 reader_document_set_reading_active(true);
                 reader_document_pre_render();
@@ -461,11 +471,10 @@ static bool open_reader_document(const char* full_path,
         app_set_mode(return_mode);
         return false;
     }
-    if (loading_ui_was_shown()) g_disp->fillScreen(0x0f);
-    else g_disp->clearWhite(true);
+    g_disp->fillScreen(0x0f);
     reader_document_render();
-    const bool had_loading_overlay = loading_ui_take_shown();
-    g_disp->fullUpdate(had_loading_overlay ? CLEAR_SLOW : CLEAR_NONE, false);
+    loading_ui_take_shown();
+    g_disp->fullUpdate(CLEAR_SLOW, false);
     g_disp->backupPlane();
     loading_ui_end();
     t2_btn_capture_end();
@@ -877,19 +886,12 @@ void app_handle_btn(uint8_t btn_state) {
                             if (reader_document_open(*g_disp, full, doc_type, viewport)) {
                                 const uint32_t open_ms = millis() - doc_start;
                                 const uint32_t render_start = millis();
-                                if (loading_ui_was_shown())
-                                    g_disp->fillScreen(0x0f);
-                                else
-                                    g_disp->clearWhite(true);
+                                g_disp->fillScreen(0x0f);
                                 reader_document_render();
                                 const uint32_t render_ms = millis() - render_start;
                                 const uint32_t update_start = millis();
-                                const bool had_loading_overlay =
-                                    loading_ui_take_shown();
-                                g_disp->fullUpdate(
-                                    had_loading_overlay ? CLEAR_SLOW
-                                                        : CLEAR_NONE,
-                                    false);
+                                loading_ui_take_shown();
+                                g_disp->fullUpdate(CLEAR_SLOW, false);
                                 const uint32_t update_ms = millis() - update_start;
                                 g_disp->backupPlane();
                                 loading_ui_end();
