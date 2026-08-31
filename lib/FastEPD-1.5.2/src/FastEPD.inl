@@ -768,10 +768,8 @@ bool EPDiyV7EinkPowerService(void *pBBEP)
             pState->powerDownPhase = EPD_POWER_DOWN_WAIT_DISCHARGE;
             pState->powerDownDeadlineMs = now + 110;
 #ifdef ARDUINO
-            Serial.printf("EPD power: OFF ED115OC1 rails=%s PG=0x%02X "
-                          "after=%lums; discharge pending=110ms\n",
-                          bRailsOff ? "0" : "TIMEOUT", u8PG,
-                          (unsigned long)(now - pState->powerDownStartedMs));
+            if (bTimedOut)
+                Serial.printf("EPD power: OFF rail timeout PG=0x%02X\n", u8PG);
 #endif
         }
     }
@@ -782,12 +780,7 @@ bool EPDiyV7EinkPowerService(void *pBBEP)
         bbepI2CWrite(0x68, ucTemp, 2); // EPD_VDD (V3P3) off
         delayMicroseconds(100);
         bbepPCA9535DigitalWrite(3, 0); // WAKEUP off / SLEEP
-        const bool bFault = pState->powerDownFault != 0;
         pState->powerDownPhase = EPD_POWER_DOWN_IDLE;
-#ifdef ARDUINO
-        Serial.printf("EPD power: OFF ED115OC1 complete%s\n",
-                      bFault ? " after rail timeout" : "");
-#endif
         return false;
     }
     return true;
@@ -813,19 +806,12 @@ const bool bED115OC1 = (pState->native_width == 2760 &&
         const bool bResumePowerDown =
             bED115OC1 &&
             pState->powerDownPhase != EPD_POWER_DOWN_IDLE;
-#ifdef ARDUINO
-        Serial.printf("EPD power: ON attempt=%lu begin\n",
-                      (unsigned long)u32Attempt);
-#endif
         if (bResumePowerDown) {
             // VDD and WAKEUP are still high.  Cancelling the software tail
             // leaves PWRUP free to request a new cycle; the TPS completes its
             // current rail-down sequence before automatically powering up.
             pState->powerDownPhase = EPD_POWER_DOWN_IDLE;
             pState->powerDownFault = 0;
-#ifdef ARDUINO
-            Serial.println("EPD power: ED115OC1 resume pending power-down");
-#endif
         } else {
         if (bED103TC2) {
             // ED103TC2 bring-up workaround: force a known SLEEP -> STANDBY
@@ -895,22 +881,6 @@ const bool bED115OC1 = (pState->native_width == 2760 &&
                 }
                 vTaskDelay(2);
             }
-#ifdef ARDUINO
-            Serial.printf("EPD power: sequence=%s "
-                          "UPSEQ0=0x%02X UPSEQ1=0x%02X "
-                          "DWNSEQ0=0x%02X DWNSEQ1=0x%02X "
-                          "readback=0x%02X/0x%02X/0x%02X/0x%02X try=%d "
-                          "ack=%d/%d/%d/%d/%d read=%d\n",
-                          bED103TC2 ? "ED103TC2" : "ED115OC1",
-                          u8UPSEQ0, u8UPSEQ1,
-                          u8DWNSEQ0, u8DWNSEQ1,
-                          u8SeqReadback[0], u8SeqReadback[1],
-                          u8SeqReadback[2], u8SeqReadback[3], iSeqTry,
-                          iWrite0OK, iWrite1OK,
-                          iWriteDwn0OK, iWriteDwn1OK,
-                          iReadAddrOK, iReadCount);
-#endif
-
             if (u8SeqReadback[0] != u8UPSEQ0 ||
                 u8SeqReadback[1] != u8UPSEQ1 ||
                 (bED115OC1 &&
@@ -922,10 +892,6 @@ const bool bED115OC1 = (pState->native_width == 2760 &&
                 bbepPCA9535DigitalWrite(3, 0); // return TPS to SLEEP
                 return BBEP_IO_ERROR;
             }
-        } else {
-#ifdef ARDUINO
-            Serial.println("EPD power: sequence=panel-default");
-#endif
         }
 
         if (bED115OC1) {
@@ -955,8 +921,8 @@ const bool bED115OC1 = (pState->native_width == 2760 &&
                 vTaskDelay(1);
             }
 #ifdef ARDUINO
-            Serial.printf("EPD power: ED115OC1 old PWRGOOD=0 after=%d\n",
-                          iOldGoodTimeout);
+            if (iOldGoodTimeout >= 200)
+                Serial.println("EPD power: old PWRGOOD did not clear");
 #endif
         }
         bbepPCA9535DigitalWrite(1, 1); // PWRUP on
@@ -988,11 +954,6 @@ const bool bED115OC1 = (pState->native_width == 2760 &&
 #endif
             return BBEP_IO_ERROR;
         }
-#ifdef ARDUINO
-        Serial.printf("EPD power: ON attempt=%lu PCA_PWRGOOD=1 after=%d\n",
-                      (unsigned long)u32Attempt, iPinTimeout);
-#endif
-
         if (bED115OC1) {
             // VGG is now valid.  Observe Tgv before VCOM, then enable VCOM at
             // the value programmed in STANDBY and leave ample settling time
@@ -1033,10 +994,6 @@ const bool bED115OC1 = (pState->native_width == 2760 &&
             return BBEP_IO_ERROR;
         }
         pState->pwr_on = 1;
-#ifdef ARDUINO
-        Serial.printf("EPD power: ON attempt=%lu ready TPS_PG=0x%02X\n",
-                      (unsigned long)u32Attempt, u8Value);
-#endif
     } else { // power off
         bbepPCA9535DigitalWrite(7, 0); // OE off
         bbepPCA9535DigitalWrite(5, 0); // GMOD off
@@ -1060,9 +1017,6 @@ const bool bED115OC1 = (pState->native_width == 2760 &&
             pState->powerDownStartedMs = bbepPowerMillis();
             pState->powerDownPhase = EPD_POWER_DOWN_WAIT_RAILS;
             pState->pwr_on = 0;
-#ifdef ARDUINO
-            Serial.println("EPD power: OFF ED115OC1 asynchronous begin");
-#endif
         } else {
             // Keep the verified ED103TC2/legacy power-down behavior unchanged.
             bbepPCA9535DigitalWrite(1, 0); // PWRUP off
@@ -1083,9 +1037,6 @@ const bool bED115OC1 = (pState->native_width == 2760 &&
 #endif
                 return BBEP_IO_ERROR;
             }
-#ifdef ARDUINO
-            Serial.printf("EPD power: OFF ready after=%d\n", iTimeout);
-#endif
         }
     }
     return BBEP_SUCCESS;

@@ -183,7 +183,6 @@ bool scan_tab() {
     ensure_dir(tab_folder(g_tab));
     DIR* dir = opendir(tab_folder(g_tab));
     if (!dir) return false;
-    const uint32_t started = millis();
     for (dirent* entry = readdir(dir); entry; entry = readdir(dir)) {
         if (entry->d_name[0] == '.') continue;
         bool epub = false;
@@ -229,9 +228,6 @@ bool scan_tab() {
     closedir(dir);
     if (g_count > 1)
         qsort(g_books, g_count, sizeof(BookEntry), compare_books);
-    Serial.printf("bookshelf: scan tab=%s books=%d time=%lums\n",
-                  kTabLabels[g_tab], g_count,
-                  static_cast<unsigned long>(millis() - started));
     if (g_selected > g_count) g_selected = g_count;
     g_page = g_selected / kPerPage;
     return true;
@@ -726,7 +722,6 @@ bool app_bookshelf_open(bool secondary) {
     reader_storage_set_secondary(secondary);
     ensure_dir(g_secondary ? "/sdcard/Books2" : "/sdcard/Books");
     for (int tab = 0; tab < 3; ++tab) ensure_dir(tab_folder(tab));
-    Serial.printf("bookshelf: profile=%s\n", g_secondary ? "S2" : "primary");
     g_tab = 1;
     g_tab_cursor = g_tab;
     g_selected = 0;

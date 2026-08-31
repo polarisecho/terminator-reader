@@ -183,29 +183,19 @@ static int g_select_prev = 0;
 static void refresh_full() {
     if (!g_disp) return;
     t2_btn_capture_begin();
-    unsigned long t0 = millis();
     g_disp->setMode(BB_MODE_1BPP);
     g_disp->fillScreen(BBEP_WHITE);
-    unsigned long t1 = millis();
-
-    unsigned long t2 = millis();
     render_list();
-    unsigned long t3 = millis();
     draw_bar(g_select, g_page, BBEP_BLACK);
     g_select_prev = g_select;
     g_disp->fullUpdate(CLEAR_SLOW, false);
     g_disp->backupPlane();  // 同步 pPrevious，保证后续局部刷新正确
     t2_btn_capture_end();
-    unsigned long t4 = millis();
-    Serial.printf(">> full: clear=%lums render=%lums update=%lums total=%lums\n",
-                  t1-t0, t3-t2, t4-t3, t4-t0);
 }
 
 static void refresh_partial() {
     if (!g_disp) return;
     t2_btn_capture_begin();
-    Serial.printf("partial: prev=%d cur=%d page=%d x=%d w=%d\n",
-                  g_select_prev, g_select, g_page, bar_x(), bar_w());
     g_disp->setMode(BB_MODE_1BPP);
     draw_bar(g_select_prev, g_page, BBEP_WHITE);
     draw_bar(g_select, g_page, BBEP_BLACK);
@@ -238,10 +228,7 @@ void menu_reader_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
 }
 
 bool menu_reader_open(const char* path) {
-    unsigned long t0 = millis();
     int n = sd_dir_open(path);
-    unsigned long t1 = millis();
-    Serial.printf(">> dir read: %lums (%d items)\n", t1-t0, n);
     if (n < 0) return false;
     g_select=0; g_page=0;
     g_select_prev = 0;

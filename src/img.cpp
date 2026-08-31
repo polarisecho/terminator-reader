@@ -1508,11 +1508,23 @@ static bool remove_cache_file_for_variant(const char* source,
     return removed;
 }
 
-bool img_clear_caches(const char* img_path) {
+bool img_clear_gallery_thumbnail_caches(const char* img_path) {
+    if (!img_path || !img_path[0]) return false;
+    bool removed = remove_cache_file_for_variant(img_path, "gallery-small");
+    removed = remove_cache_file_for_variant(img_path, "gallery-large") || removed;
+    Serial.printf("img: clear gallery thumbnails status=%d %s\n",
+                  removed ? 1 : 0, img_path);
+    return removed;
+}
+
+bool img_clear_caches(const char* img_path,
+                      bool include_gallery_thumbnails) {
     if (!img_path || !img_path[0]) return false;
     bool removed = remove_cache_file_for_variant(img_path, nullptr);
-    removed = remove_cache_file_for_variant(img_path, "gallery-small") || removed;
-    removed = remove_cache_file_for_variant(img_path, "gallery-large") || removed;
+    removed = remove_cache_file_for_variant(img_path,
+                                            "image-settings-preview") || removed;
+    if (include_gallery_thumbnails)
+        removed = img_clear_gallery_thumbnail_caches(img_path) || removed;
     Serial.printf("img: clear caches status=%d %s\n", removed ? 1 : 0,
                   img_path);
     return removed;

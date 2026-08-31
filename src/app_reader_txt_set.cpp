@@ -621,8 +621,6 @@ static void refresh_partial() {
     }
     --s;
     ++e;
-    Serial.printf("txt_set partial: box_x=%d..%d native=%d..%d\n",
-                  bar_x(), bar_x() + bar_w() - 1, s, e);
     finish_partial(s, e);
     t2_btn_capture_end();
     g_select_prev = g_select;

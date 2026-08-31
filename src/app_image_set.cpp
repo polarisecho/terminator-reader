@@ -1,6 +1,7 @@
 #include "app_image_set.h"
 
 #include "FastEPD.h"
+#include "app_settings.h"
 #include "btn.h"
 #include "img.h"
 #include "loading_ui.h"
@@ -11,12 +12,14 @@
 #include <Preferences.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 
 namespace {
 
 enum View : uint8_t {
-    VIEW_MAIN, VIEW_ANGLE, VIEW_GRAY, VIEW_SIZE, VIEW_DELETE
+    VIEW_MAIN, VIEW_ANGLE, VIEW_GRAY, VIEW_SIZE, VIEW_DITHER, VIEW_DELETE
 };
 
 FASTEPD* g_disp = nullptr;
@@ -29,9 +32,16 @@ char g_path[544] = {};
 int g_angle = 0;
 bool g_linear = false;
 bool g_fullscreen = true;
+bool g_dither = false;
 bool g_allow_delete = false;
 bool g_changed = false;
 bool g_cache_cleared = false;
+bool g_update_thumbnail_on_exit = false;
+// Keep the large thumbnail exactly as it looked when this settings session
+// opened. Editing the image options must not repeatedly decode and rewrite it.
+int g_preview_angle = 0;
+bool g_preview_linear = false;
+bool g_preview_dither = false;
 
 int kPreviewW = 500;
 int kPreviewH = 500 * 4 / 3;
@@ -51,8 +61,10 @@ void configure_layout() {
     kPreviewFrame = max(2, g_ui.px(3));
     kMenuFirstRow = g_ui.compact() ? 8 : 11;
     kPanelBarOffset = g_ui.px(1170);
-    kMainTextRight = g_ui.px(1050);
     kConnectorStart = g_ui.px(850);
+    // Main labels and their inline values stop before the choice-panel
+    // connector. They only need enough room not to overlap it.
+    kMainTextRight = kConnectorStart - g_ui.px(30);
     kConnectorWidth = g_ui.px(300);
     kPanelTextOffset = g_ui.px(1250);
 }
@@ -72,7 +84,7 @@ void pref_key(const char* path, char out[12]) {
 }
 
 bool load_override(const char* path, int* angle, bool* linear,
-                   bool* fullscreen) {
+                   bool* fullscreen, bool* dither) {
     if (!g_prefs_ready || !path || !path[0]) return false;
     char key[12]; pref_key(path, key);
     const uint8_t packed = g_prefs.getUChar(key, 0);
@@ -82,21 +94,26 @@ bool load_override(const char* path, int* angle, bool* linear,
     // 0x40 marks records written after the size option was introduced.
     // Older overrides inherit the caller's default (full screen).
     if (fullscreen && (packed & 0x40)) *fullscreen = (packed & 0x08) != 0;
+    // 0x20 marks records written after the per-image dither option was added.
+    // Older overrides continue to inherit the gallery/reader default.
+    if (dither && (packed & 0x20)) *dither = (packed & 0x10) != 0;
     return true;
 }
 
 void save_override() {
     if (!g_prefs_ready) return;
     char key[12]; pref_key(g_path, key);
-    const uint8_t packed = 0x80 | 0x40 | ((g_angle / 90) & 0x03) |
+    const uint8_t packed = 0x80 | 0x40 | 0x20 |
+                           ((g_angle / 90) & 0x03) |
                            (g_linear ? 0x04 : 0) |
-                           (g_fullscreen ? 0x08 : 0);
+                           (g_fullscreen ? 0x08 : 0) |
+                           (g_dither ? 0x10 : 0);
     g_prefs.putUChar(key, packed);
 }
 
 bool panel() { return g_view != VIEW_MAIN; }
 int count() {
-    if (g_view == VIEW_MAIN) return 6;
+    if (g_view == VIEW_MAIN) return 8;
     if (g_view == VIEW_ANGLE) return 4;
     return 2;
 }
@@ -117,7 +134,11 @@ const char* label(int item, char* out, size_t out_size) {
         if (item == 1) { snprintf(out, out_size, "角度  [%d°]", g_angle); return out; }
         if (item == 2) return g_linear ? "色阶  [线性]" : "色阶  [非线性色阶1]";
         if (item == 3) return g_fullscreen ? "大小  [全屏]" : "大小  [原大小]";
-        if (item == 4) return g_cache_cleared ? "清除缓存  [已清除]" : "清除缓存";
+        if (item == 4) return g_dither ? "使用抖动  [开启]" : "使用抖动  [关闭]";
+        if (item == 5)
+            return g_update_thumbnail_on_exit
+                ? "缩略图缓存  [更新]" : "缩略图缓存  [保持]";
+        if (item == 6) return g_cache_cleared ? "清除缓存  [已清除]" : "清除缓存";
         return g_allow_delete ? "删除" : "删除  [内嵌图片不可用]";
     }
     if (g_view == VIEW_ANGLE) {
@@ -133,6 +154,12 @@ const char* label(int item, char* out, size_t out_size) {
     if (g_view == VIEW_SIZE) {
         static const char* const names[] = {"原大小", "全屏"};
         const int selected = g_fullscreen ? 1 : 0;
+        snprintf(out, out_size, "[%c] %s", item == selected ? 'x' : ' ', names[item]);
+        return out;
+    }
+    if (g_view == VIEW_DITHER) {
+        static const char* const names[] = {"关闭", "开启"};
+        const int selected = g_dither ? 1 : 0;
         snprintf(out, out_size, "[%c] %s", item == selected ? 'x' : ' ', names[item]);
         return out;
     }
@@ -161,9 +188,14 @@ void draw_preview_x() {
 }
 
 void configure_preview() {
+    // Reuse the gallery's existing large thumbnail. The opening values are
+    // deliberately frozen for this settings session, so changing angle/gray/
+    // size/dither only changes the saved override. A requested thumbnail
+    // update is performed once after leaving this screen.
     img_set_cache_variant("gallery-large");
-    img_set_rotation(g_angle);
-    img_set_force_linear_gray(g_linear);
+    img_set_rotation(g_preview_angle);
+    img_set_force_linear_gray(g_preview_linear);
+    img_set_floyd_steinberg(g_preview_dither);
     // The preview always fills its own frame. The original/full-screen choice
     // applies to the opened image, not to this fixed 3:4 settings preview.
     img_set_force_fullscreen(true);
@@ -179,6 +211,7 @@ bool preview_needs_cache() {
     img_clear_target_rect();
     img_set_cache_variant(nullptr);
     img_set_force_linear_gray(false);
+    img_set_floyd_steinberg(false);
     return needs;
 }
 
@@ -191,10 +224,94 @@ void draw_preview() {
     img_clear_target_rect();
     img_set_cache_variant(nullptr);
     img_set_force_linear_gray(false);
+    img_set_floyd_steinberg(false);
     if (!ok) draw_preview_x();
     for (int i = 0; i < kPreviewFrame; ++i)
         g_disp->drawRect(preview_x() + i, preview_y() + i,
                          kPreviewW - i * 2, kPreviewH - i * 2, BBEP_BLACK);
+}
+
+void fit_ellipsis(const char* source, char* out, size_t out_size,
+                  int max_width) {
+    if (!out || out_size == 0) return;
+    out[0] = 0;
+    if (!source || max_width <= 0) return;
+    if (utf8font_measure_text(source) <= max_width) {
+        strncpy(out, source, out_size - 1);
+        out[out_size - 1] = 0;
+        return;
+    }
+    static const char dots[] = "...";
+    const int dots_w = utf8font_measure_text(dots);
+    size_t used = 0;
+    int width = 0;
+    while (*source && used + 4 < out_size) {
+        const uint8_t len = utf8_char_length((uint8_t)*source);
+        if (!len) { ++source; continue; }
+        const int advance = get_glyph_adv_width(
+            decode_utf8_to_codepoint(source, len));
+        if (width + advance + dots_w > max_width || used + len >= out_size)
+            break;
+        memcpy(out + used, source, len);
+        used += len;
+        width += advance;
+        source += len;
+    }
+    memcpy(out + used, dots, sizeof(dots));
+}
+
+void format_file_size(uint64_t bytes, char* out, size_t out_size) {
+    if (bytes < 1024) {
+        snprintf(out, out_size, "%llu B", (unsigned long long)bytes);
+    } else if (bytes < 1024ULL * 1024ULL) {
+        snprintf(out, out_size, "%llu.%llu KB",
+                 (unsigned long long)(bytes / 1024ULL),
+                 (unsigned long long)((bytes % 1024ULL) * 10ULL / 1024ULL));
+    } else {
+        const uint64_t unit = 1024ULL * 1024ULL;
+        snprintf(out, out_size, "%llu.%llu MB",
+                 (unsigned long long)(bytes / unit),
+                 (unsigned long long)((bytes % unit) * 10ULL / unit));
+    }
+}
+
+void draw_image_info() {
+    const int x = preview_x() + kPreviewW + g_ui.px(45);
+    const int right = g_right;
+    if (x >= right) return;
+
+    struct stat st = {};
+    const bool have_stat = stat(g_path, &st) == 0 && S_ISREG(st.st_mode);
+    const char* filename = strrchr(g_path, '/');
+    filename = filename ? filename + 1 : g_path;
+
+    char size_text[48] = "未知";
+    if (have_stat)
+        format_file_size((uint64_t)st.st_size, size_text, sizeof(size_text));
+
+    char time_text[48] = "未知";
+    if (have_stat && st.st_mtime > 0) {
+        const time_t when = (time_t)st.st_mtime;
+        struct tm local = {};
+        if (localtime_r(&when, &local))
+            strftime(time_text, sizeof(time_text), "%Y-%m-%d %H:%M", &local);
+    }
+
+    char line[640], clipped[640];
+    const int max_width = right - x;
+    snprintf(line, sizeof(line), "图片名  %s", filename);
+    fit_ellipsis(line, clipped, sizeof(clipped), max_width);
+    utf8font_drawSingleLine_buf(clipped, x, preview_y() + g_ui.px(35),
+                                right, g_line_h, g_disp->currentBuffer(),
+                                g_disp->width(), g_disp->height());
+    snprintf(line, sizeof(line), "大小  %s", size_text);
+    utf8font_drawSingleLine_buf(line, x, preview_y() + g_ui.px(150),
+                                right, g_line_h, g_disp->currentBuffer(),
+                                g_disp->width(), g_disp->height());
+    snprintf(line, sizeof(line), "上传时间  %s", time_text);
+    utf8font_drawSingleLine_buf(line, x, preview_y() + g_ui.px(265),
+                                right, g_line_h, g_disp->currentBuffer(),
+                                g_disp->width(), g_disp->height());
 }
 
 void draw_screen() {
@@ -207,7 +324,8 @@ void draw_screen() {
     const View saved = g_view;
     if (panel()) g_view = VIEW_MAIN;
     draw_preview();
-    for (int i = 0; i < 6; ++i)
+    draw_image_info();
+    for (int i = 0; i < 8; ++i)
         utf8font_drawSingleLine_buf(label(i, text, sizeof(text)), g_x,
                                     row_y(i), g_x + kMainTextRight, g_line_h,
                                     g_disp->currentBuffer(), g_disp->width(),
@@ -267,6 +385,62 @@ void refresh_selection() {
     g_previous = g_selected;
 }
 
+void refresh_thumbnail_cache_line(bool old_value) {
+    char old_text[64], new_text[64];
+    snprintf(old_text, sizeof(old_text), "缩略图缓存  [%s]",
+             old_value ? "更新" : "保持");
+    snprintf(new_text, sizeof(new_text), "缩略图缓存  [%s]",
+             g_update_thumbnail_on_exit ? "更新" : "保持");
+    const int text_w = max(utf8font_measure_text(old_text),
+                           utf8font_measure_text(new_text));
+    const int width = min(kMainTextRight,
+                          text_w + max(8, g_ui.px(12)));
+    const int y = row_y(5);
+
+    t2_btn_capture_begin();
+    // The physical base page is 4bpp, while this small update is 1bpp. Build a
+    // fresh overlay model containing the selection frame, then describe the
+    // old and new label independently in the comparison/current planes.
+    g_disp->begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
+    draw_bar(g_selected, BBEP_BLACK);
+    g_disp->backupPlane();
+    utf8font_drawSingleLine_buf(old_text, g_x, y, g_x + width, g_line_h,
+                                g_disp->previousBuffer(), g_disp->width(),
+                                g_disp->height());
+    utf8font_drawSingleLine_buf(new_text, g_x, y, g_x + width, g_line_h,
+                                g_disp->currentBuffer(), g_disp->width(),
+                                g_disp->height());
+
+    int start, end;
+    const int rot = g_disp->getRotation();
+    if (rot == 90 || rot == 270) {
+        start = g_disp->width() - g_x - width - 1;
+        end = g_disp->width() - g_x;
+    } else {
+        start = y - 1;
+        end = y + g_line_h;
+    }
+    g_disp->partialUpdate(false, max(0, start - 1),
+                          min(g_disp->height() - 1, end + 1));
+    t2_btn_capture_end();
+}
+
+void invalidate_changed_image_caches() {
+    // Keep gallery-small/gallery-large intact while editing. Only the full
+    // image cache follows the new parameters; the visible preview remains the
+    // frozen large thumbnail until this settings session is closed.
+    img_clear_caches(g_path, false);
+}
+
+ImageSetResult finish_editing() {
+    if (g_changed && g_update_thumbnail_on_exit) {
+        // The returning gallery immediately regenerates whichever thumbnail
+        // size is visible and writes it under its normal cache variant.
+        img_clear_gallery_thumbnail_caches(g_path);
+    }
+    return g_changed ? IMAGE_SET_CHANGED : IMAGE_SET_CLOSE;
+}
+
 void open_panel(View view, int selected) {
     g_parent_selected = g_selected;
     g_view = view;
@@ -294,43 +468,53 @@ void image_set_apply(const char* path, int default_angle,
     int angle = default_angle;
     bool linear = default_linear_gray;
     bool fullscreen = default_fullscreen;
-    load_override(path, &angle, &linear, &fullscreen);
+    bool dither = floyd_steinberg;
+    load_override(path, &angle, &linear, &fullscreen, &dither);
     img_set_rotation(angle);
     img_set_force_linear_gray(linear);
     img_set_force_fullscreen(fullscreen);
-    img_set_floyd_steinberg(floyd_steinberg);
+    img_set_floyd_steinberg(dither);
 }
 
 void image_set_store_angle(const char* path, int angle,
                            bool default_linear_gray,
-                           bool default_fullscreen) {
+                           bool default_fullscreen,
+                           bool default_floyd_steinberg) {
     if (!g_prefs_ready || !path || !path[0]) return;
     bool linear = default_linear_gray;
     bool fullscreen = default_fullscreen;
+    bool dither = default_floyd_steinberg;
     int ignored_angle = 0;
-    load_override(path, &ignored_angle, &linear, &fullscreen);
+    load_override(path, &ignored_angle, &linear, &fullscreen, &dither);
     angle %= 360;
     if (angle < 0) angle += 360;
     char key[12]; pref_key(path, key);
-    const uint8_t packed = 0x80 | 0x40 | ((angle / 90) & 0x03) |
+    const uint8_t packed = 0x80 | 0x40 | 0x20 |
+                           ((angle / 90) & 0x03) |
                            (linear ? 0x04 : 0) |
-                           (fullscreen ? 0x08 : 0);
+                           (fullscreen ? 0x08 : 0) |
+                           (dither ? 0x10 : 0);
     g_prefs.putUChar(key, packed);
-    Serial.printf("image-set: quick angle=%d %s\n", angle, path);
 }
 
 bool image_set_open(const char* path, int default_angle,
                     bool default_linear_gray, bool default_fullscreen,
-                    bool allow_delete) {
+                    bool allow_delete, bool default_floyd_steinberg) {
     if (!g_disp || !path || !path[0]) return false;
     strncpy(g_path, path, sizeof(g_path) - 1);
     g_path[sizeof(g_path) - 1] = 0;
     g_angle = default_angle;
     g_linear = default_linear_gray;
     g_fullscreen = default_fullscreen;
-    load_override(path, &g_angle, &g_linear, &g_fullscreen);
+    g_dither = default_floyd_steinberg;
+    load_override(path, &g_angle, &g_linear, &g_fullscreen, &g_dither);
+    g_preview_angle = g_angle;
+    g_preview_linear = g_linear;
+    g_preview_dither = g_dither;
     g_allow_delete = allow_delete;
     g_changed = g_cache_cleared = false;
+    g_update_thumbnail_on_exit =
+        app_settings_gallery_update_thumbnail_on_edit();
     g_view = VIEW_MAIN;
     g_selected = g_previous = 0;
     refresh_full();
@@ -349,15 +533,23 @@ ImageSetResult image_set_move(int delta) {
 
 ImageSetResult image_set_enter() {
     if (g_view == VIEW_ANGLE) {
-        g_angle = g_selected * 90; save_override(); img_clear_caches(g_path);
+        g_angle = g_selected * 90; save_override();
+        invalidate_changed_image_caches();
         g_changed = true; close_panel(); return IMAGE_SET_STAY;
     }
     if (g_view == VIEW_GRAY) {
-        g_linear = g_selected == 0; save_override(); img_clear_caches(g_path);
+        g_linear = g_selected == 0; save_override();
+        invalidate_changed_image_caches();
         g_changed = true; close_panel(); return IMAGE_SET_STAY;
     }
     if (g_view == VIEW_SIZE) {
-        g_fullscreen = g_selected == 1; save_override(); img_clear_caches(g_path);
+        g_fullscreen = g_selected == 1; save_override();
+        invalidate_changed_image_caches();
+        g_changed = true; close_panel(); return IMAGE_SET_STAY;
+    }
+    if (g_view == VIEW_DITHER) {
+        g_dither = g_selected == 1; save_override();
+        invalidate_changed_image_caches();
         g_changed = true; close_panel(); return IMAGE_SET_STAY;
     }
     if (g_view == VIEW_DELETE) {
@@ -368,11 +560,18 @@ ImageSetResult image_set_enter() {
                       g_path);
         return deleted ? IMAGE_SET_DELETED : IMAGE_SET_STAY;
     }
-    if (g_selected == 0) return g_changed ? IMAGE_SET_CHANGED : IMAGE_SET_CLOSE;
+    if (g_selected == 0) return finish_editing();
     if (g_selected == 1) { open_panel(VIEW_ANGLE, g_angle / 90); return IMAGE_SET_STAY; }
     if (g_selected == 2) { open_panel(VIEW_GRAY, g_linear ? 0 : 1); return IMAGE_SET_STAY; }
     if (g_selected == 3) { open_panel(VIEW_SIZE, g_fullscreen ? 1 : 0); return IMAGE_SET_STAY; }
-    if (g_selected == 4) {
+    if (g_selected == 4) { open_panel(VIEW_DITHER, g_dither ? 1 : 0); return IMAGE_SET_STAY; }
+    if (g_selected == 5) {
+        const bool old_value = g_update_thumbnail_on_exit;
+        g_update_thumbnail_on_exit = !g_update_thumbnail_on_exit;
+        refresh_thumbnail_cache_line(old_value);
+        return IMAGE_SET_STAY;
+    }
+    if (g_selected == 6) {
         img_clear_caches(g_path); g_cache_cleared = g_changed = true;
         refresh_full(); return IMAGE_SET_STAY;
     }
@@ -382,5 +581,5 @@ ImageSetResult image_set_enter() {
 
 ImageSetResult image_set_back() {
     if (panel()) { close_panel(); return IMAGE_SET_STAY; }
-    return g_changed ? IMAGE_SET_CHANGED : IMAGE_SET_CLOSE;
+    return finish_editing();
 }

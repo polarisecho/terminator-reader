@@ -105,7 +105,6 @@ static void return_to_launcher() {
     app_gallery_close();
     reader_storage_set_secondary(false);
     app_set_mode(APP_MODE_LAUNCHER);
-    app_launcher_init(*g_disp);
     app_launcher_show();
     g_btn_prev = t2_btnReadAll() & 0x0F;
 }
@@ -197,13 +196,35 @@ static void open_launcher_item(AppLauncherItem item) {
     }
 }
 
+static void open_launcher_item_settings(AppLauncherItem item) {
+    g_shift = false;
+    app_set_mode(APP_MODE_SET);
+    switch (item) {
+        case APP_LAUNCHER_READER:
+            app_settings_open_section(APP_SETTINGS_READER);
+            break;
+        case APP_LAUNCHER_GALLERY:
+            app_settings_open_section(APP_SETTINGS_GALLERY);
+            break;
+        case APP_LAUNCHER_FOLDER:
+            app_settings_open_section(APP_SETTINGS_FOLDER);
+            break;
+        case APP_LAUNCHER_NETWORK:
+            app_settings_open_section(APP_SETTINGS_SYSTEM);
+            break;
+        case APP_LAUNCHER_SETTINGS:
+        default:
+            app_settings_open();
+            break;
+    }
+}
+
 static void move_reader_chapters_keep_shift(int delta) {
     // Chapter rendering is synchronous. Keep SHIFT logically active, then
     // restore its indicator as a separate 1bpp overlay after the 4bpp page.
     if (reader_document_move_chapters(delta)) {
         reader_txt_invalidate_pre_render();
         sysmode_refresh_shift_indicator(*g_disp);
-        Serial.println("BTN SHIFT retained after chapter jump");
     }
 }
 
@@ -245,9 +266,9 @@ static bool render_current_image() {
         Serial.printf("IMG: placeholder err=%d %s\n", error, g_image_path);
     }
     loading_ui_take_shown();
-    // Cache availability only changes loading time. Always use the full
-    // black/white clearing waveform for the final image.
-    g_disp->fullUpdate(CLEAR_SLOW, false);
+    // Cache availability only changes loading time. Finish the image with one
+    // black/white clearing cycle after either loading path.
+    g_disp->fullUpdate(CLEAR_FAST, false);
     g_disp->backupPlane();
     loading_ui_end();
     return true;
@@ -315,7 +336,8 @@ static void rotate_current_image(int delta) {
     img_set_rotation(img_get_rotation() + delta);
     image_set_store_angle(g_image_path, img_get_rotation(),
                           app_settings_gallery_default_linear_gray(),
-                          app_settings_gallery_default_fullscreen());
+                          app_settings_gallery_default_fullscreen(),
+                          app_settings_gallery_floyd_steinberg());
     Serial.printf("IMG: rotate %s -> %d deg\n",
                   delta > 0 ? "left" : "right", img_get_rotation());
     if (!render_current_image()) {
@@ -501,15 +523,17 @@ void app_handle_btn(uint8_t btn_state) {
 
     // ── 圆形 SHIFT/BACK 键 ──
     if (btn_released(BTN_BACK, cur, prev)) {
-        if (g_mode == APP_MODE_LAUNCHER) return;
+        if (g_mode == APP_MODE_LAUNCHER) {
+            app_toggle_shift();
+            sysmode_refresh_shift_indicator(*g_disp);
+            return;
+        }
         if (g_mode == APP_MODE_IMAGE) {
             return_from_image();
             return;
         }
         if (g_mode == APP_MODE_GALLERY) {
             app_toggle_shift();
-            Serial.printf("BTN GALLERY SHIFT shift=%s\n",
-                          g_shift ? "ON" : "OFF");
             sysmode_refresh_shift_indicator(*g_disp);
             return;
         }
@@ -523,8 +547,6 @@ void app_handle_btn(uint8_t btn_state) {
                 (uint32_t)(now - g_last_shift_press_ms) < 250) return;
             g_last_shift_press_ms = now;
             app_toggle_shift();
-            Serial.printf("BTN SHIFT shift=%s cur=0x%02x prev=0x%02x\n",
-                          g_shift ? "ON" : "OFF", cur, prev);
             sysmode_refresh_shift_indicator(*g_disp);
             reader_txt_invalidate_pre_render();
             // Preserve the held/released state after the slow full refresh so
@@ -554,7 +576,6 @@ void app_handle_btn(uint8_t btn_state) {
             return;
         }
         app_toggle_shift();
-        Serial.printf("BTN BACK shift=%s\n", g_shift ? "ON" : "OFF");
         sysmode_refresh_shift_indicator(*g_disp);
         return;
     }
@@ -562,7 +583,6 @@ void app_handle_btn(uint8_t btn_state) {
     // ── 以下按钮受 shift 影响 ──
 
     if (btn_released(BTN_UP, cur, prev)) {
-        Serial.printf("BTN UP  mode=%d shift=%d\n", g_mode, g_shift);
         switch (g_mode) {
             case APP_MODE_LAUNCHER:
                 app_launcher_select_prev();
@@ -611,7 +631,6 @@ void app_handle_btn(uint8_t btn_state) {
     }
 
     if (btn_released(BTN_DOWN, cur, prev)) {
-        Serial.printf("BTN DOWN mode=%d shift=%d\n", g_mode, g_shift);
         switch (g_mode) {
             case APP_MODE_LAUNCHER:
                 app_launcher_select_next();
@@ -660,10 +679,12 @@ void app_handle_btn(uint8_t btn_state) {
     }
 
     if (btn_released(BTN_OK, cur, prev)) {
-        Serial.printf("BTN OK  mode=%d shift=%d\n", g_mode, g_shift);
         switch (g_mode) {
             case APP_MODE_LAUNCHER:
-                open_launcher_item(app_launcher_selected());
+                if (g_shift)
+                    open_launcher_item_settings(app_launcher_selected());
+                else
+                    open_launcher_item(app_launcher_selected());
                 g_btn_prev = t2_btnReadAll() & 0x0F;
                 break;
             case APP_MODE_IMAGE:
@@ -675,7 +696,8 @@ void app_handle_btn(uint8_t btn_state) {
                     if (path && path[0] && image_set_open(
                             path, 0,
                             app_settings_gallery_default_linear_gray(),
-                            app_settings_gallery_default_fullscreen(), true)) {
+                            app_settings_gallery_default_fullscreen(), true,
+                            app_settings_gallery_floyd_steinberg())) {
                         g_shift = false;
                         g_image_set_return_mode = APP_MODE_GALLERY;
                         app_set_mode(APP_MODE_IMAGE_SET);
@@ -700,8 +722,9 @@ void app_handle_btn(uint8_t btn_state) {
             case APP_MODE_READER:
                 if (g_shift) {
                     const char* path = reader_document_current_image_path();
-                    if (path && path[0] && image_set_open(path, 90, true,
-                                                         true, true)) {
+                    if (path && path[0] && image_set_open(
+                            path, 90, true, true, true,
+                            app_settings_gallery_floyd_steinberg())) {
                         g_shift = false;
                         reader_document_set_reading_active(false);
                         g_image_set_return_mode = APP_MODE_READER;
@@ -948,9 +971,6 @@ void app_process_captured_buttons() {
         // Synchronize both edge trackers so the main loop cannot replay it.
         g_btn_prev = physical;
         sysmode_sync_button_state(physical);
-        Serial.printf("BTN queued: up=%u down=%u delta=%d mode=%d\n",
-                      (unsigned)up, (unsigned)down, delta, (int)g_mode);
-
         if (g_mode == APP_MODE_LAUNCHER) {
             app_launcher_move_selection(delta);
         } else if (g_mode == APP_MODE_MENU) {

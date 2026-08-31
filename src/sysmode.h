@@ -61,7 +61,7 @@ bool sysmode_set_rtc_datetime(int year, int month, int day,
 // Select the controller board and display here (or in build_flags). UI
 // geometry adapts from the actual logical panel size.
 #ifndef READER_PANEL_BOARD
-#define READER_PANEL_BOARD BB_PANEL_EPDIY_V7_16_UARTOUT
+#define READER_PANEL_BOARD BB_PANEL_EPDIY_V7_16
 #endif
 
 #ifndef READER_DISPLAY_PANEL

@@ -17,8 +17,18 @@ enum ReaderFooterCenterMode : uint8_t {
     READER_FOOTER_CENTER_CHAPTER_PERCENT,
 };
 
+enum AppSettingsSection : uint8_t {
+    APP_SETTINGS_SYSTEM = 0,
+    APP_SETTINGS_READER,
+    APP_SETTINGS_GALLERY,
+    APP_SETTINGS_FOLDER,
+};
+
 void app_settings_init(FASTEPD& disp, int x, int y, int max_w, int line_h);
 void app_settings_open();
+// Open one top-level section directly from the launcher. Its Return item and
+// BACK key both return straight to the launcher instead of the settings root.
+void app_settings_open_section(AppSettingsSection section);
 // Minimal launcher placeholder: connect with saved credentials and show
 // station status/IP without starting the configuration hotspot.
 void app_network_transfer_open();
@@ -43,6 +53,9 @@ bool app_settings_gallery_show_filename();
 bool app_settings_gallery_default_linear_gray();
 bool app_settings_gallery_default_fullscreen();
 bool app_settings_gallery_floyd_steinberg();
+// Default for the per-image "thumbnail cache" switch. False preserves the
+// existing gallery thumbnails when image-specific display settings change.
+bool app_settings_gallery_update_thumbnail_on_edit();
 // Loads the selected reader font pair just before a document is opened.
 // Existing page indexes carry a font-size signature and rebuild lazily.
 bool app_settings_apply_reader_fonts();

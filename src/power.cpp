@@ -21,7 +21,6 @@ void power_manager_init() {
     g_initialized = false;
     g_immediate_sleep = false;
     g_last_activity_ms = millis();
-    Serial.println("sleep: disabled by READER_ENABLE_LIGHT_SLEEP=0");
     return;
 #endif
     pinMode((uint8_t)PCA9535_INT_GPIO, INPUT_PULLUP);
@@ -42,9 +41,9 @@ void power_manager_init() {
     g_last_activity_ms = millis();
     g_immediate_sleep = false;
 
-    Serial.printf("sleep: init ext1=%d vddsdio=%d enabled=%d\n",
-                  (int)wake_err, (int)ram_err,
-                  g_initialized ? 1 : 0);
+    if (!g_initialized)
+        Serial.printf("sleep: init failed ext1=%d vddsdio=%d\n",
+                      (int)wake_err, (int)ram_err);
 }
 
 void power_note_activity() {
@@ -69,7 +68,6 @@ void power_set_auto_sleep_enabled(bool enabled) {
     g_auto_sleep_enabled = enabled;
     g_immediate_sleep = false;
     g_last_activity_ms = millis();
-    Serial.printf("sleep: runtime auto=%d\n", enabled ? 1 : 0);
 }
 
 bool power_auto_sleep_enabled() { return g_auto_sleep_enabled; }
@@ -96,23 +94,15 @@ bool power_manager_poll() {
         return false;
     }
 
-    const bool requested = g_immediate_sleep;
     g_immediate_sleep = false;
-    Serial.printf("sleep: light enter reason=%s idle=%lums\n",
-                  requested ? "pre-render" : "10s-idle",
-                  (unsigned long)(now - g_last_activity_ms));
     Serial.flush();
 
-    const uint32_t sleep_start_ms = millis();
     const esp_err_t err = esp_light_sleep_start();
-    const uint32_t slept_ms = millis() - sleep_start_ms;
 
     // millis() continues across light sleep. Start a fresh idle interval so a
     // wake event has time to be consumed before sleeping again.
     g_last_activity_ms = millis();
-    Serial.printf("sleep: wake err=%d cause=%d slept=%lums int=%d\n",
-                  (int)err, (int)esp_sleep_get_wakeup_cause(),
-                  (unsigned long)slept_ms,
-                  digitalRead((uint8_t)PCA9535_INT_GPIO));
+    if (err != ESP_OK)
+        Serial.printf("sleep: light sleep failed err=%d\n", (int)err);
     return err == ESP_OK;
 }

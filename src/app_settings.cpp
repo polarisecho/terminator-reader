@@ -3,6 +3,7 @@
 #include "FastEPD.h"
 #include "btn.h"
 #include "img.h"
+#include "loading_ui.h"
 #include "power.h"
 #include "sysmode.h"
 #include "utf8font.h"
@@ -58,6 +59,7 @@ UiLayout g_ui = {2070};
 int g_select = 0, g_previous = 0, g_page = 0;
 int g_parent_select = 0;
 View g_view = VIEW_ROOT;
+bool g_direct_section = false;
 
 ReaderFooterRightMode g_footer_right = READER_FOOTER_RIGHT_ALTERNATE;
 ReaderFooterCenterMode g_footer_center = READER_FOOTER_CENTER_TOTAL_PAGES;
@@ -70,6 +72,7 @@ bool g_gallery_show_filename = false;
 bool g_gallery_linear_gray = true;
 bool g_gallery_fullscreen = true;
 bool g_gallery_fs_dither = true;
+bool g_gallery_update_thumbnail_on_edit = false;
 bool g_wifi_debug_pending = false;
 uint32_t g_wifi_debug_started = 0;
 
@@ -89,6 +92,7 @@ size_t g_upload_next_progress = 1024 * 1024;
 uint32_t g_upload_started_ms = 0;
 bool g_upload_request_active = false;
 bool g_upload_failure_counted = false;
+bool g_upload_loading_active = false;
 unsigned g_upload_success_count = 0;
 unsigned g_upload_failure_count = 0;
 String g_upload_report;
@@ -98,6 +102,22 @@ uint64_t g_chunk_expected_total = 0;
 UploadKind g_chunk_kind = UPLOAD_IMAGE;
 bool g_chunk_request_ok = false;
 bool g_chunk_completed = false;
+
+void upload_activity_begin() {
+    if (g_upload_loading_active) return;
+    g_upload_loading_active = true;
+    loading_ui_begin();
+}
+
+void upload_activity_poll() {
+    if (g_upload_loading_active) loading_ui_poll();
+}
+
+void upload_activity_end() {
+    if (!g_upload_loading_active) return;
+    g_upload_loading_active = false;
+    loading_ui_end();
+}
 
 bool ensure_directory(const char* path) {
     struct stat st = {};
@@ -200,6 +220,7 @@ bool choose_upload_path(const char* folder, const char* filename,
 }
 
 void cleanup_current_upload() {
+    upload_activity_end();
     if (g_upload_file) fclose(g_upload_file);
     g_upload_file = nullptr;
     if (g_upload_temp[0]) remove(g_upload_temp);
@@ -245,6 +266,7 @@ void append_upload_report(bool ok, const char* filename,
 }
 
 void upload_fail(const char* message, const char* filename = nullptr) {
+    upload_activity_end();
     if (g_upload_file) fclose(g_upload_file);
     g_upload_file = nullptr;
     if (g_upload_temp[0]) remove(g_upload_temp);
@@ -319,6 +341,7 @@ void handle_upload_stream(UploadKind kind) {
                                       _IOFBF,
                                       sizeof(g_upload_io_buffer)) == 0;
         g_upload_active = true;
+        upload_activity_begin();
         g_upload_bytes = 0;
         g_upload_next_progress = 1024 * 1024;
         g_upload_started_ms = millis();
@@ -330,6 +353,7 @@ void handle_upload_stream(UploadKind kind) {
                       g_upload_final);
     } else if (upload.status == UPLOAD_FILE_WRITE) {
         if (!g_upload_active || !g_upload_file) return;
+        upload_activity_poll();
         if (fwrite(upload.buf, 1, upload.currentSize, g_upload_file) !=
             upload.currentSize) {
             const char* base = strrchr(g_upload_final, '/');
@@ -370,6 +394,7 @@ void handle_upload_stream(UploadKind kind) {
         }
         g_upload_temp[0] = 0;
         g_upload_active = false;
+        upload_activity_end();
         // Rename preserves the temporary file timestamp. Stamp the final path
         // from the RTC explicitly so all gallery modes see uploads as newest.
         const uint64_t uploaded_at = sysmode_rtc_timestamp();
@@ -439,6 +464,7 @@ bool decode_upload_header(const String& encoded, String* decoded) {
 }
 
 void chunk_upload_fail(const char* message) {
+    upload_activity_end();
     if (g_upload_file) fclose(g_upload_file);
     g_upload_file = nullptr;
     if (g_upload_temp[0]) remove(g_upload_temp);
@@ -533,6 +559,7 @@ void handle_raw_upload_chunk() {
                                           _IOFBF,
                                           sizeof(g_upload_io_buffer)) == 0;
             g_upload_active = true;
+            upload_activity_begin();
             g_upload_bytes = 0;
             g_upload_next_progress = 1024 * 1024;
             g_upload_started_ms = millis();
@@ -555,6 +582,7 @@ void handle_raw_upload_chunk() {
         power_note_activity();
     } else if (raw.status == RAW_WRITE) {
         if (!g_chunk_request_ok || !g_upload_file || !raw.currentSize) return;
+        upload_activity_poll();
         if (fwrite(raw.buf, 1, raw.currentSize, g_upload_file) !=
             raw.currentSize) {
             chunk_upload_fail("写入存储卡失败");
@@ -595,6 +623,7 @@ void handle_raw_upload_chunk() {
         }
         g_upload_temp[0] = 0;
         g_upload_active = false;
+        upload_activity_end();
         const uint64_t uploaded_at = sysmode_rtc_timestamp();
         if (uploaded_at) {
             utimbuf times = {};
@@ -774,7 +803,7 @@ int item_count() {
         case VIEW_FOOTER_RIGHT: return 3;
         case VIEW_FOOTER_CENTER: return 4;
         case VIEW_FONT: return 3;
-        case VIEW_GALLERY: return 7;
+        case VIEW_GALLERY: return 8;
         case VIEW_GALLERY_TYPE: return 3;
         case VIEW_GALLERY_GRAY: return 2;
         case VIEW_GALLERY_SIZE: return 2;
@@ -841,6 +870,11 @@ const char* item_text(int index, char* out, size_t out_size) {
                          g_gallery_fs_dither ? "开" : "关");
                 return out;
             }
+            if (index == 6) {
+                snprintf(out, out_size, "图片设置修改缩略图缓存  [%s]",
+                         g_gallery_update_thumbnail_on_edit ? "开" : "关");
+                return out;
+            }
             return "清除图库缓存";
         case VIEW_GALLERY_TYPE: {
             static const char* const v[] = {"文字", "小图", "大图"};
@@ -877,6 +911,10 @@ int rows_per_page() {
 int row_y(int item) {
     return g_y + g_line_h + g_line_h / 2 +
            (item - g_page * rows_per_page()) * g_line_h;
+}
+int network_content_left() { return g_ui.px(120); }
+int network_content_right() {
+    return g_disp ? g_disp->width() - g_ui.px(120) : g_right;
 }
 int bar_w() { return g_line_h * 6 / 10; }
 int bar_x() { return g_x - bar_w() - g_ui.px(12); }
@@ -936,6 +974,54 @@ void draw_qr_text(const char* text, int x, int y, int module) {
             if (qrcode_getModule(&code, c, r))
                 g_disp->fillRect(x + c * module, y + r * module,
                                  module, module, BBEP_BLACK);
+}
+
+int draw_wrapped_text(const char* text, int x, int y, int right,
+                      int max_lines, int line_height, uint8_t* buf,
+                      int buf_w, int buf_h) {
+    if (!text || !text[0] || !buf || right <= x || max_lines <= 0) return 0;
+    int line = 0;
+    int cur_x = x;
+    const char* p = text;
+    while (*p && line < max_lines) {
+        if (*p == '\n') {
+            ++line;
+            cur_x = x;
+            ++p;
+            continue;
+        }
+        const uint8_t len = utf8_char_length((uint8_t)*p);
+        if (!len) {
+            ++p;
+            continue;
+        }
+        const uint16_t cp = decode_utf8_to_codepoint(p, len);
+        int advance = get_glyph_adv_width(cp);
+        if (cp == 0x20) advance = line_height / 2;
+        else if (cp == 0x3000) advance = max(1, line_height);
+        if (advance > 0 && cur_x > x && cur_x + advance > right) {
+            ++line;
+            cur_x = x;
+            if (line >= max_lines) break;
+        }
+        const int drawn = cp == 0x3000
+            ? advance
+            : utf8font_draw_glyph_buf(cp, cur_x, y + line * line_height,
+                                      buf, buf_w, buf_h);
+        if (drawn > 0) cur_x += drawn;
+        else if (advance > 0) cur_x += advance;
+        p += len;
+    }
+    return min(max_lines, line + 1);
+}
+
+void draw_wrapped_row(const char* text, int x, int right, int max_lines,
+                      int* y, int line_height, uint8_t* buf,
+                      int buf_w, int buf_h) {
+    if (!y) return;
+    const int used = draw_wrapped_text(text, x, *y, right, max_lines,
+                                       line_height, buf, buf_w, buf_h);
+    *y += max(1, used) * line_height;
 }
 
 void render() {
@@ -999,62 +1085,69 @@ void render() {
                      max(8, g_ui.px(12)));
     }
     if (g_view == VIEW_NETWORK_TRANSFER) {
-        const int left_x = g_x;
-        const int center_x = w / 2 + g_ui.px(80);
-        const int col_right = w / 2 - g_ui.px(40);
+        // This is an information page, so its body does not need the menu's
+        // large selection-marker gutter. Mirror both columns around the
+        // center rule and keep only the normal screen-edge margin.
+        const int edge_margin = network_content_left();
+        const int center_gap = g_ui.px(80);
+        const int left_x = edge_margin;
+        const int col_right = w / 2 - center_gap;
+        const int center_x = w / 2 + center_gap;
+        const int content_right = network_content_right();
         const int info_y = row_y(0) + 2 * g_line_h;
+        const int footer_y = h - g_line_h - 5;
+        const int folder_hint_y = footer_y - 2 * g_line_h;
         const bool connected = station_connected();
         char line[192];
-        utf8font_drawSingleLine_buf("路由器WIFI", left_x, info_y,
-                                    col_right, g_line_h, buf, w, h);
+        int left_y = info_y;
+        int right_y = info_y;
+        draw_wrapped_row("路由器WIFI", left_x, col_right, 1, &left_y,
+                         g_line_h, buf, w, h);
         snprintf(line, sizeof(line), "状态：%s",
                  connected ? "已连接" : "未连接");
-        utf8font_drawSingleLine_buf(line, left_x, info_y + g_line_h,
-                                    col_right,
-                                    g_line_h, buf, w, h);
+        draw_wrapped_row(line, left_x, col_right, 2, &left_y,
+                         g_line_h, buf, w, h);
         const String ssid = connected ? WiFi.SSID() : String();
         snprintf(line, sizeof(line), "名称：%s",
                  ssid.length() ? ssid.c_str() : "--");
-        utf8font_drawSingleLine_buf(line, left_x, info_y + 2 * g_line_h,
-                                    col_right, g_line_h, buf, w, h);
+        draw_wrapped_row(line, left_x, col_right, 2, &left_y,
+                         g_line_h, buf, w, h);
         const IPAddress ip = connected ? WiFi.localIP()
                                        : IPAddress(0, 0, 0, 0);
         snprintf(line, sizeof(line), "http://%s",
                  ip.toString().c_str());
-        utf8font_drawSentance_buf(line, left_x, info_y + 3 * g_line_h,
-                                  col_right, g_line_h, buf, w, h);
+        draw_wrapped_row(line, left_x, col_right, 2, &left_y,
+                         g_line_h, buf, w, h);
+
+        draw_wrapped_row("设备热点WIFI", center_x, content_right, 1, &right_y,
+                         g_line_h, buf, w, h);
+        draw_wrapped_row("状态：已开启", center_x, content_right, 2, &right_y,
+                         g_line_h, buf, w, h);
+        draw_wrapped_row("名称：Terminator-V2", center_x, content_right, 2,
+                         &right_y, g_line_h, buf, w, h);
+        draw_wrapped_row("http://192.168.4.1", center_x, content_right, 2,
+                         &right_y, g_line_h, buf, w, h);
+
+        const int qr_y = max(left_y, right_y) + g_line_h / 2;
         if (connected) {
             char url[40];
             snprintf(url, sizeof(url), "http://%s", ip.toString().c_str());
-            draw_qr_text(url, left_x + g_ui.px(170),
-                         info_y + 6 * g_line_h, max(7, g_ui.px(10)));
+            draw_qr_text(url, left_x + g_ui.px(170), qr_y,
+                         max(7, g_ui.px(10)));
         } else {
-            utf8font_drawSingleLine_buf("连接后显示二维码", left_x,
-                                        info_y + 6 * g_line_h, col_right,
-                                        g_line_h, buf, w, h);
+            draw_wrapped_text("连接后显示二维码", left_x, qr_y, col_right,
+                              2, g_line_h, buf, w, h);
         }
-
-        utf8font_drawSingleLine_buf("设备热点WIFI", center_x, info_y,
-                                    g_right, g_line_h, buf, w, h);
-        utf8font_drawSingleLine_buf("状态：已开启", center_x,
-                                    info_y + g_line_h, g_right,
-                                    g_line_h, buf, w, h);
-        utf8font_drawSingleLine_buf("名称：Terminator-V2", center_x,
-                                    info_y + 2 * g_line_h, g_right,
-                                    g_line_h, buf, w, h);
-        utf8font_drawSentance_buf("http://192.168.4.1", center_x,
-                                  info_y + 3 * g_line_h, g_right,
-                                  g_line_h, buf, w, h);
-        draw_qr_text("http://192.168.4.1", center_x + g_ui.px(170),
-                     info_y + 6 * g_line_h, max(7, g_ui.px(10)));
+        draw_qr_text("http://192.168.4.1", center_x + g_ui.px(170), qr_y,
+                     max(7, g_ui.px(10)));
 
         const int rule_x = w / 2;
         g_disp->fillRect(rule_x, info_y, max(2, g_ui.px(3)),
-                         min(h - info_y - 2 * g_line_h,
-                             g_ui.px(1100)), BBEP_BLACK);
-        utf8font_drawSingleLine_buf("图片→图库 书籍→普通书架/待看",
-                                    left_x, info_y + 10 * g_line_h,
-                                    g_right, g_line_h, buf, w, h);
+                         max(1, folder_hint_y - info_y - g_line_h / 2),
+                         BBEP_BLACK);
+        draw_wrapped_text(
+            "上传目录：图片→/img/局域网上传（图库）；书籍→/Books/Inbox（普通书架/待看）",
+            left_x, folder_hint_y, content_right, 2, g_line_h, buf, w, h);
     }
     if (g_view == VIEW_FOLDER || g_view == VIEW_MISC) {
         utf8font_drawSingleLine_buf("暂无设置", g_x + g_ui.px(700), g_y + g_line_h,
@@ -1213,11 +1306,13 @@ void refresh_radio_marks(int choices) {
 void refresh_wifi_area() {
     t2_btn_capture_begin();
     g_disp->setMode(BB_MODE_1BPP);
-    g_disp->fillRect(g_x, g_y + g_line_h, g_right - g_x,
+    const int refresh_x = g_view == VIEW_NETWORK_TRANSFER
+        ? network_content_left() : g_x;
+    g_disp->fillRect(refresh_x, g_y + g_line_h, g_right - refresh_x,
                      g_disp->height() - g_y - g_line_h, BBEP_WHITE);
     render();
     draw_bar(g_select, BBEP_BLACK);
-    partial_logical_x(g_x, g_right - g_x);
+    partial_logical_x(refresh_x, g_right - refresh_x);
     t2_btn_capture_end();
 }
 
@@ -1472,6 +1567,8 @@ void app_settings_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
         g_gallery_linear_gray = g_prefs.getBool("gallery_linear", true);
         g_gallery_fullscreen = g_prefs.getBool("gallery_full", true);
         g_gallery_fs_dither = g_prefs.getBool("gallery_fs", true);
+        g_gallery_update_thumbnail_on_edit =
+            g_prefs.getBool("gal_thumb_edit", false);
         // One-time migration for the scanner-calibrated OC1 output curve.
         // Existing devices may have persisted the former false defaults; make
         // the newly calibrated linear+FS path active once, after which the
@@ -1489,8 +1586,20 @@ void app_settings_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
     g_wifi_enabled = false;
 }
 
-void app_settings_open() { set_view(VIEW_ROOT); }
+void app_settings_open() {
+    g_direct_section = false;
+    set_view(VIEW_ROOT);
+}
+void app_settings_open_section(AppSettingsSection section) {
+    g_direct_section = true;
+    View view = VIEW_SYSTEM;
+    if (section == APP_SETTINGS_READER) view = VIEW_READER;
+    else if (section == APP_SETTINGS_GALLERY) view = VIEW_GALLERY;
+    else if (section == APP_SETTINGS_FOLDER) view = VIEW_FOLDER;
+    set_view(view);
+}
 void app_network_transfer_open() {
+    g_direct_section = false;
     g_view = VIEW_NETWORK_TRANSFER;
     g_select = g_previous = g_page = 0;
     g_wifi_enabled = true;
@@ -1500,6 +1609,7 @@ void app_network_transfer_open() {
 void app_settings_close() {
     if (g_server_ready || g_wifi_enabled) stop_wifi();
     g_view = VIEW_ROOT; g_select = g_previous = g_page = 0;
+    g_direct_section = false;
 }
 
 void app_settings_move_selection(int delta) {
@@ -1534,6 +1644,7 @@ bool app_settings_back() {
         close_choice_panel();
         return false;
     }
+    if (g_direct_section && parent_view() == VIEW_ROOT) return true;
     if (g_view == VIEW_WIFI) stop_wifi();
     set_view(parent_view());
     return false;
@@ -1554,7 +1665,10 @@ bool app_settings_enter() {
             else set_view(VIEW_DEBUG);
             break;
         case VIEW_SYSTEM:
-            if (g_select == 0) set_view(VIEW_ROOT);
+            if (g_select == 0) {
+                if (g_direct_section) return true;
+                set_view(VIEW_ROOT);
+            }
             else if (g_select == 1) {
                 g_wifi_enabled = true;
                 start_wifi();
@@ -1570,7 +1684,10 @@ bool app_settings_enter() {
             set_view(VIEW_SYSTEM);
             break;
         case VIEW_READER:
-            if (g_select == 0) set_view(VIEW_ROOT);
+            if (g_select == 0) {
+                if (g_direct_section) return true;
+                set_view(VIEW_ROOT);
+            }
             else if (g_select == 1)
                 open_choice_panel(VIEW_FOOTER_RIGHT, (int)g_footer_right);
             else if (g_select == 2)
@@ -1593,7 +1710,10 @@ bool app_settings_enter() {
             close_choice_panel();
             break;
         case VIEW_GALLERY:
-            if (g_select == 0) set_view(VIEW_ROOT);
+            if (g_select == 0) {
+                if (g_direct_section) return true;
+                set_view(VIEW_ROOT);
+            }
             else if (g_select == 1)
                 open_choice_panel(VIEW_GALLERY_TYPE, g_gallery_type);
             else if (g_select == 2)
@@ -1613,9 +1733,16 @@ bool app_settings_enter() {
                     g_prefs.putBool("gallery_fs", g_gallery_fs_dither);
                 img_clear_all_gallery_caches();
                 refresh_item_line(5);
+            } else if (g_select == 6) {
+                g_gallery_update_thumbnail_on_edit =
+                    !g_gallery_update_thumbnail_on_edit;
+                if (g_prefs_ready)
+                    g_prefs.putBool("gal_thumb_edit",
+                                    g_gallery_update_thumbnail_on_edit);
+                refresh_item_line(6);
             } else {
                 img_clear_all_gallery_caches();
-                refresh_item_line(6);
+                refresh_item_line(7);
             }
             break;
         case VIEW_GALLERY_TYPE:
@@ -1637,6 +1764,9 @@ bool app_settings_enter() {
             close_choice_panel();
             break;
         case VIEW_FOLDER:
+            if (g_direct_section) return true;
+            set_view(VIEW_ROOT);
+            break;
         case VIEW_MISC: set_view(VIEW_ROOT); break;
         case VIEW_DEBUG:
             if (g_select == 0) set_view(VIEW_ROOT);
@@ -1651,12 +1781,14 @@ bool app_settings_enter() {
 
 void app_settings_poll() {
     if (g_wifi_enabled) power_note_activity();
+    upload_activity_poll();
     if (g_server_ready) {
         // The configuration portal must remain reachable while a phone is
         // entering credentials. Wi-Fi is an explicit awake state; normal
         // automatic sleep resumes as soon as the switch is turned off.
         power_note_activity();
         g_server.handleClient();
+        upload_activity_poll();
     }
     if (!g_disp || !g_wifi_enabled ||
         (g_view != VIEW_WIFI && g_view != VIEW_NETWORK_TRANSFER)) return;
@@ -1693,6 +1825,9 @@ bool app_settings_gallery_show_filename() { return g_gallery_show_filename; }
 bool app_settings_gallery_default_linear_gray() { return g_gallery_linear_gray; }
 bool app_settings_gallery_default_fullscreen() { return g_gallery_fullscreen; }
 bool app_settings_gallery_floyd_steinberg() { return g_gallery_fs_dither; }
+bool app_settings_gallery_update_thumbnail_on_edit() {
+    return g_gallery_update_thumbnail_on_edit;
+}
 
 bool app_settings_apply_reader_fonts() {
     const int body = app_settings_reader_body_font_size();

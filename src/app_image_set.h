@@ -14,7 +14,8 @@ enum ImageSetResult {
 void image_set_init(FASTEPD& disp, int x, int y, int right, int line_height);
 bool image_set_open(const char* path, int default_angle,
                     bool default_linear_gray, bool default_fullscreen,
-                    bool allow_delete);
+                    bool allow_delete,
+                    bool default_floyd_steinberg = false);
 void image_set_close();
 ImageSetResult image_set_move(int delta);
 ImageSetResult image_set_enter();
@@ -29,4 +30,5 @@ void image_set_apply(const char* path, int default_angle,
 // sizing choices (or their supplied defaults when no override exists yet).
 void image_set_store_angle(const char* path, int angle,
                            bool default_linear_gray,
-                           bool default_fullscreen);
+                           bool default_fullscreen,
+                           bool default_floyd_steinberg = false);

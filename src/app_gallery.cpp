@@ -150,8 +150,6 @@ bool scan_current() {
         qsort(g_entries, g_count, sizeof(GalleryEntry), compare_entries);
     if (g_selected > g_count) g_selected = g_count;
     g_page = g_selected == 0 ? 0 : (g_selected - 1) / per_page();
-    Serial.printf("gallery: scan path=%s count=%d mode=%d\n",
-                  g_path, g_count, mode());
     return true;
 }
 
@@ -414,9 +412,9 @@ void refresh_full() {
         loading_ui_promote(LOADING_UI_GALLERY_INDEX);
     draw_page();
     loading_ui_take_shown();
-    // Crossing a gallery page always gets the full anti-ghosting waveform,
-    // whether or not thumbnail generation showed the loading overlay.
-    g_disp->fullUpdate(CLEAR_SLOW, false);
+    // Gallery navigation favors a single black/white clearing cycle. This
+    // covers page turns, folder entry/exit, and returning from a full image.
+    g_disp->fullUpdate(CLEAR_FAST, false);
     loading_ui_end();
     g_disp->begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
     draw_selection(g_selected, g_page, BBEP_BLACK);
@@ -494,8 +492,6 @@ void app_gallery_move_row(int delta) {
         g_selected = ((g_selected - 1 + step) % g_count + g_count) % g_count + 1;
     }
     g_page = (g_selected - 1) / per_page();
-    Serial.printf("gallery: row move step=%d selected=%d page=%d\n",
-                  delta > 0 ? 1 : -1, g_selected, g_page);
     if (g_page != old_page) refresh_full();
     else refresh_selection(old_selected, old_page);
 }

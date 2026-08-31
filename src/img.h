@@ -33,8 +33,12 @@ void img_set_cache_variant(const char* variant);
 // or a source-matched negative marker counts as ready; normal decode still
 // performs the full header validation.
 bool img_cache_ready(const char* img_path);
-// Remove the normal full-image cache plus both gallery thumbnail variants.
-bool img_clear_caches(const char* img_path);
+// Remove the normal full-image and image-settings preview caches. Gallery
+// thumbnail variants are also removed unless include_gallery_thumbnails=false.
+bool img_clear_caches(const char* img_path,
+                      bool include_gallery_thumbnails = true);
+// Remove only this image's small/large gallery thumbnail caches.
+bool img_clear_gallery_thumbnail_caches(const char* img_path);
 // Remove the complete small/large gallery thumbnail cache trees.
 bool img_clear_all_gallery_caches();
 

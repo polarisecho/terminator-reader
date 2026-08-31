@@ -151,17 +151,13 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
     // including ED103TC2, retain the selected board's default bus speed.
     const uint32_t panel_bus_speed =
         (READER_DISPLAY_PANEL == BBEP_DISPLAY_ED1150C1) ? 20000000U : 0U;
-    Serial.printf("EPD initPanel begin board=%d bus=%luHz\n",
-                  READER_PANEL_BOARD,
-                  static_cast<unsigned long>(panel_bus_speed));
     int epd_rc = epaper.initPanel(READER_PANEL_BOARD, panel_bus_speed);
-    Serial.printf("EPD initPanel rc=%d\n", epd_rc);
+    if (epd_rc != BBEP_SUCCESS)
+        Serial.printf("EPD initPanel failed rc=%d\n", epd_rc);
 
-    Serial.printf("EPD setPanelSize begin display=%d\n",
-                  READER_DISPLAY_PANEL);
     epd_rc = epaper.setPanelSize(READER_DISPLAY_PANEL);
-    Serial.printf("EPD setPanelSize rc=%d size=%dx%d\n", epd_rc,
-                  epaper.width(), epaper.height());
+    if (epd_rc != BBEP_SUCCESS)
+        Serial.printf("EPD setPanelSize failed rc=%d\n", epd_rc);
     epaper.setUpdateCallback(t2_btn_capture_update);
     loading_ui_init(epaper);
 
@@ -177,11 +173,11 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
 
     utf8font_set_mode_callback(sys_get_mode);
     epaper.setMode(BB_MODE_1BPP);
-    Serial.println("EPD clearWhite begin");
     // Keep power through the framebuffer drawing stage. The following full
     // update is the final boot operation and owns the power-down request.
     epd_rc = epaper.clearWhite(true);
-    Serial.printf("EPD clearWhite rc=%d\n", epd_rc);
+    if (epd_rc != BBEP_SUCCESS)
+        Serial.printf("EPD clearWhite failed rc=%d\n", epd_rc);
     epaper.fillCircle(logo_middle_x+cos(radians(LOGO_ANGLE_BASE))*logo_ring_radius, logo_middle_y+sin(radians(LOGO_ANGLE_BASE))*logo_ring_radius, logo_dot_radius, BBEP_BLACK);
     epaper.fillCircle(logo_middle_x+cos(radians(LOGO_ANGLE_BASE))*logo_ring_radius, logo_middle_y+sin(radians(LOGO_ANGLE_BASE))*logo_ring_radius, logo_dot_inner_radius, BBEP_WHITE);
 
@@ -210,9 +206,9 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
         epaper.drawString("NO SD CARD", CENTER_X, epaper.height() - 120);
     }
 
-    Serial.println("EPD boot fullUpdate begin");
     epd_rc = epaper.fullUpdate(false, false);
-    Serial.printf("EPD boot fullUpdate rc=%d\n", epd_rc);
+    if (epd_rc != BBEP_SUCCESS)
+        Serial.printf("EPD boot fullUpdate failed rc=%d\n", epd_rc);
     loading_ui_end();
 }
 
@@ -448,9 +444,17 @@ void sysmode_refresh_shift_indicator(FASTEPD& disp) {
     if (app_is_shift()) {
         utf8font_drawSentance_buf("SHIFT", s_x, s_y, scr_w - 5, font_h,
                                   disp.currentBuffer(), scr_w, scr_h);
+    } else {
+        // This footer slot is reserved exclusively for SHIFT. Force the old
+        // comparison plane black across its one-pixel-expanded bounding box,
+        // so hiding the label emits the same deliberate black-to-white cleanup
+        // pulse used by the known-empty selection frames.
+        disp.seed1bppPreviousBlackRect(s_x - 1, s_y - 1,
+                                       s_w + 3, s_h + 2);
     }
 
-    disp.partialUpdate(false, s, e);
+    disp.partialUpdate(false, max(0, s - 2),
+                       min(disp.height() - 1, e + 2));
     // Stay in 1bpp so a second SHIFT press can erase the existing indicator
     // using the comparison plane. Page rendering explicitly switches to 4bpp.
 }
