@@ -591,7 +591,7 @@ static void refresh_full() {
     render_list();
     if (g_view != TXT_SET_VIEW_TOC) draw_bar(g_select, BBEP_BLACK);
     g_select_prev = g_select;
-    g_disp->fullUpdate(CLEAR_SLOW, false);
+    g_disp->fullUpdate(CLEAR_FAST, false);
     g_disp->backupPlane();
     t2_btn_capture_end();
 }

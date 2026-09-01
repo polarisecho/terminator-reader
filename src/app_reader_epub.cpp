@@ -2681,7 +2681,7 @@ void show_cover() {
     g_epub_disp->fillScreen(0x0F);
     if (!draw_cover()) { loading_ui_end(); return; }
     loading_ui_take_shown();
-    g_epub_disp->fullUpdate(CLEAR_SLOW, false);
+    g_epub_disp->fullUpdate(CLEAR_FAST, false);
     g_epub_disp->backupPlane();
     loading_ui_end();
 }

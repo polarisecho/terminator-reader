@@ -433,7 +433,7 @@ static void handle_txt_set_action(TxtSetAction act) {
                 g_disp->fillScreen(0x0f);
                 reader_document_render();
                 loading_ui_take_shown();
-                g_disp->fullUpdate(CLEAR_SLOW, false);
+                g_disp->fullUpdate(CLEAR_FAST, false);
                 g_disp->backupPlane();
                 reader_document_set_reading_active(true);
                 reader_document_pre_render();
@@ -496,7 +496,7 @@ static bool open_reader_document(const char* full_path,
     g_disp->fillScreen(0x0f);
     reader_document_render();
     loading_ui_take_shown();
-    g_disp->fullUpdate(CLEAR_SLOW, false);
+    g_disp->fullUpdate(CLEAR_FAST, false);
     g_disp->backupPlane();
     loading_ui_end();
     t2_btn_capture_end();
@@ -914,7 +914,7 @@ void app_handle_btn(uint8_t btn_state) {
                                 const uint32_t render_ms = millis() - render_start;
                                 const uint32_t update_start = millis();
                                 loading_ui_take_shown();
-                                g_disp->fullUpdate(CLEAR_SLOW, false);
+                                g_disp->fullUpdate(CLEAR_FAST, false);
                                 const uint32_t update_ms = millis() - update_start;
                                 g_disp->backupPlane();
                                 loading_ui_end();

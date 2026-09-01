@@ -1255,7 +1255,7 @@ void refresh_full() {
     render();
     draw_bar(g_select, BBEP_BLACK);
     g_previous = g_select;
-    g_disp->fullUpdate(CLEAR_SLOW, false);
+    g_disp->fullUpdate(CLEAR_FAST, false);
     g_disp->backupPlane();
     t2_btn_capture_end();
 }

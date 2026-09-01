@@ -1005,7 +1005,7 @@ static void turn_page(int new_page) {
 
     loading_ui_take_shown();
     // Normal TXT/EPUB body page turns favor the shorter waveform. Full-page
-    // menus and document entry points use CLEAR_SLOW separately.
+    // menus and document entry points use CLEAR_FAST separately.
     g_disp->fullUpdate(CLEAR_FAST, false);
     g_disp->backupPlane();
     loading_ui_end();
@@ -1128,7 +1128,7 @@ void reader_txt_show_current() {
     g_disp->fillScreen(0x0f);
     render_page_content(g_cur_page);
     loading_ui_take_shown();
-    g_disp->fullUpdate(CLEAR_SLOW, false);
+    g_disp->fullUpdate(CLEAR_FAST, false);
     g_disp->backupPlane();
     loading_ui_end();
     t2_btn_capture_end();

@@ -454,7 +454,7 @@ void refresh_full() {
     if (g_confirm_visible) render_confirm_panel();
     // The selector is a second physical update; let that final partial update
     // request power-down instead of cycling the rails between both stages.
-    g_disp->fullUpdate(CLEAR_SLOW, true);
+    g_disp->fullUpdate(CLEAR_FAST, true);
     g_disp->backupPlane();
     t2_btn_capture_end();
     // Keep the selector out of the 4bpp page. Only after the full refresh has

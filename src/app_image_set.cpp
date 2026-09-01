@@ -351,7 +351,7 @@ void refresh_full() {
     draw_screen();
     loading_ui_take_shown();
     // The selection bar below is the final refresh and closes the rails.
-    g_disp->fullUpdate(CLEAR_SLOW, true);
+    g_disp->fullUpdate(CLEAR_FAST, true);
     g_disp->backupPlane();
     loading_ui_end();
     g_disp->begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);

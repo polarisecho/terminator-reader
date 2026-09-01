@@ -174,12 +174,12 @@ void app_launcher_show() {
     if (!g_launcher_disp) return;
     t2_btn_capture_begin();
     if (g_launcher_first_show) {
-        // CLEAR_SLOW below replaces the boot image; no separate white drive is
+        // CLEAR_FAST below replaces the boot image; no separate white drive is
         // needed before composing the launcher framebuffer.
         g_launcher_first_show = false;
     }
     draw_launcher();
-    g_launcher_disp->fullUpdate(CLEAR_SLOW, false);
+    g_launcher_disp->fullUpdate(CLEAR_FAST, false);
     g_launcher_disp->backupPlane();
     t2_btn_capture_end();
 }

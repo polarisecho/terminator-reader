@@ -188,7 +188,7 @@ static void refresh_full() {
     render_list();
     draw_bar(g_select, g_page, BBEP_BLACK);
     g_select_prev = g_select;
-    g_disp->fullUpdate(CLEAR_SLOW, false);
+    g_disp->fullUpdate(CLEAR_FAST, false);
     g_disp->backupPlane();  // 同步 pPrevious，保证后续局部刷新正确
     t2_btn_capture_end();
 }

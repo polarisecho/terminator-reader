@@ -671,7 +671,7 @@ void refresh_full() {
         loading_ui_promote(LOADING_UI_COVER_INDEX);
     draw_page_4bpp();
     loading_ui_take_shown();
-    g_disp->fullUpdate(CLEAR_SLOW, false);
+    g_disp->fullUpdate(CLEAR_FAST, false);
     loading_ui_end();
     g_disp->begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
     // The active tab was physically rendered as a black 4bpp rectangle. Seed
