@@ -2,7 +2,10 @@
 #include "loading_ui.h"
 
 #include <Arduino.h>
+#include <ctype.h>
+#include <dirent.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 
@@ -11,6 +14,7 @@ namespace {
 constexpr uint32_t STATE_MAGIC = 0x31534452U; // "RDS1"
 constexpr uint32_t STATS_MAGIC = 0x31535452U; // "RTS1"
 constexpr uint32_t OPEN_MAGIC = 0x314E504FU;  // "OPN1"
+constexpr uint32_t DAILY_MAGIC = 0x31594452U; // "RDY1"
 constexpr uint16_t STORAGE_VERSION = 1;
 constexpr uint32_t BOOKMARK_EMPTY = 0xffffffffU;
 constexpr size_t HASH_WINDOW = 64U * 1024U;
@@ -43,6 +47,14 @@ struct OpenFile {
     uint16_t size;
     uint64_t order;
     uint64_t opened_at;
+    uint32_t checksum;
+};
+
+struct DailyFile {
+    uint32_t magic;
+    uint16_t version;
+    uint16_t size;
+    ReaderDailyRecord record;
     uint32_t checksum;
 };
 #pragma pack(pop)
@@ -137,6 +149,42 @@ bool load_state_file(const char* path, ReaderPersistentState* out) {
     }
     *out = disk.state;
     return true;
+}
+
+bool valid_book_id(const char* id) {
+    if (!id || strlen(id) != 16) return false;
+    for (int i = 0; i < 16; ++i)
+        if (!isxdigit(static_cast<unsigned char>(id[i]))) return false;
+    return true;
+}
+
+bool load_daily_file(const char* path, ReaderDailyRecord* out) {
+    DailyFile disk = {};
+    if (!read_exact(path, &disk, sizeof(disk)) ||
+        disk.magic != DAILY_MAGIC || disk.version != STORAGE_VERSION ||
+        disk.size != sizeof(DailyFile) ||
+        disk.checksum != checksum32(&disk, offsetof(DailyFile, checksum)) ||
+        !valid_book_id(disk.record.book_id)) return false;
+    disk.record.title[sizeof(disk.record.title) - 1] = 0;
+    disk.record.filename[sizeof(disk.record.filename) - 1] = 0;
+    *out = disk.record;
+    return true;
+}
+
+int compare_days_desc(const void* lhs, const void* rhs) {
+    const uint32_t a = *static_cast<const uint32_t*>(lhs);
+    const uint32_t b = *static_cast<const uint32_t*>(rhs);
+    return a == b ? 0 : (a > b ? -1 : 1);
+}
+
+int compare_records_desc(const void* lhs, const void* rhs) {
+    const ReaderDailyRecord* a =
+        static_cast<const ReaderDailyRecord*>(lhs);
+    const ReaderDailyRecord* b =
+        static_cast<const ReaderDailyRecord*>(rhs);
+    if (a->day_number != b->day_number)
+        return a->day_number > b->day_number ? -1 : 1;
+    return strcmp(a->title, b->title);
 }
 
 } // namespace
@@ -319,4 +367,91 @@ bool reader_storage_total_time_save(uint64_t seconds) {
     char path[512];
     snprintf(path, sizeof(path), "%s/stats.bin", data_root());
     return atomic_write(path, &disk, sizeof(disk));
+}
+
+bool reader_storage_daily_add(const char* book_id, uint32_t day_number,
+                              uint64_t seconds, const char* title,
+                              const char* filename) {
+    if (g_secondary || !valid_book_id(book_id) || !seconds ||
+        !day_number) return false;
+
+    char dir[512], path[544], backup[576];
+    snprintf(dir, sizeof(dir), "/sdcard/t2/data/reading-days/%lu",
+             static_cast<unsigned long>(day_number));
+    snprintf(path, sizeof(path), "%s/%s.bin", dir, book_id);
+
+    ReaderDailyRecord record = {};
+    if (!load_daily_file(path, &record)) {
+        snprintf(backup, sizeof(backup), "%s.bak", path);
+        load_daily_file(backup, &record);
+    }
+    if (record.day_number != day_number ||
+        strcmp(record.book_id, book_id) != 0) record = {};
+    record.day_number = day_number;
+    record.reading_seconds += seconds;
+    strncpy(record.book_id, book_id, sizeof(record.book_id) - 1);
+    if (title && title[0])
+        strncpy(record.title, title, sizeof(record.title) - 1);
+    if (filename && filename[0])
+        strncpy(record.filename, filename, sizeof(record.filename) - 1);
+
+    DailyFile disk = {};
+    disk.magic = DAILY_MAGIC;
+    disk.version = STORAGE_VERSION;
+    disk.size = sizeof(DailyFile);
+    disk.record = record;
+    disk.checksum = checksum32(&disk, offsetof(DailyFile, checksum));
+    return atomic_write(path, &disk, sizeof(disk));
+}
+
+size_t reader_storage_daily_load(ReaderDailyRecord* records,
+                                 size_t capacity) {
+    if (!records || capacity == 0) return 0;
+    const char* root = "/sdcard/t2/data/reading-days";
+    DIR* dir = opendir(root);
+    if (!dir) return 0;
+
+    // 4096 reading days is over eleven years and keeps stack use bounded.
+    constexpr size_t MAX_DAYS = 4096;
+    uint32_t* days = static_cast<uint32_t*>(
+        ps_malloc(MAX_DAYS * sizeof(uint32_t)));
+    if (!days) {
+        closedir(dir);
+        return 0;
+    }
+    size_t day_count = 0;
+    for (dirent* entry = readdir(dir); entry; entry = readdir(dir)) {
+        if (day_count >= MAX_DAYS || !isdigit(
+                static_cast<unsigned char>(entry->d_name[0]))) continue;
+        char* end = nullptr;
+        const unsigned long value = strtoul(entry->d_name, &end, 10);
+        if (end && *end == 0 && value > 0 && value <= UINT32_MAX)
+            days[day_count++] = static_cast<uint32_t>(value);
+    }
+    closedir(dir);
+    qsort(days, day_count, sizeof(uint32_t), compare_days_desc);
+
+    size_t count = 0;
+    for (size_t d = 0; d < day_count && count < capacity; ++d) {
+        char day_path[512];
+        snprintf(day_path, sizeof(day_path), "%s/%lu", root,
+                 static_cast<unsigned long>(days[d]));
+        DIR* day_dir = opendir(day_path);
+        if (!day_dir) continue;
+        for (dirent* entry = readdir(day_dir); entry && count < capacity;
+             entry = readdir(day_dir)) {
+            const size_t len = strlen(entry->d_name);
+            if (len != 20 || strcmp(entry->d_name + 16, ".bin") != 0)
+                continue;
+            char path[544];
+            snprintf(path, sizeof(path), "%s/%s", day_path, entry->d_name);
+            ReaderDailyRecord record = {};
+            if (load_daily_file(path, &record) &&
+                record.day_number == days[d]) records[count++] = record;
+        }
+        closedir(day_dir);
+    }
+    free(days);
+    qsort(records, count, sizeof(ReaderDailyRecord), compare_records_desc);
+    return count;
 }

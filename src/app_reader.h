@@ -36,6 +36,8 @@ void app_reader_init(FASTEPD& disp);
 // 模式管理
 AppMode app_get_mode();
 void app_set_mode(AppMode mode);
+bool app_deep_sleep_timeout_allowed();
+bool app_is_reader_mode();
 
 // 统一按钮入口
 // btn_state: t2_btnReadAll() 的返回值（4位，0=按下）

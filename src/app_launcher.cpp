@@ -151,9 +151,12 @@ static void draw_launcher() {
     const int footer_y = screen_h - font_h - 2;
     const int battery_mv = sysmode_read_battery_mv();
     char battery[16];
-    char time_text[16];
+    char time_text[32];
     sysmode_format_footer_battery(battery, sizeof(battery), battery_mv);
-    sysmode_format_rtc_time(time_text, sizeof(time_text));
+    if (sysmode_rtc_needs_sync())
+        snprintf(time_text, sizeof(time_text), "需要同步时间");
+    else
+        sysmode_format_rtc_time(time_text, sizeof(time_text));
     const bool footer_warning =
         sysmode_begin_footer_warning(disp, footer_y, battery_mv);
     sysmode_draw_footer_text(disp, footer_warning, battery, 5, footer_y,

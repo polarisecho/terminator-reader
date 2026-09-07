@@ -5,6 +5,7 @@
 #include "img.h"
 #include "loading_ui.h"
 #include "power.h"
+#include "reader_storage.h"
 #include "sysmode.h"
 #include "utf8font.h"
 #include "ui_layout.h"
@@ -29,6 +30,8 @@ enum View : uint8_t {
     VIEW_SYSTEM,
     VIEW_WIFI,
     VIEW_READER,
+    VIEW_READING_STATS,
+    VIEW_READING_DETAIL,
     VIEW_FOOTER_RIGHT,
     VIEW_FOOTER_CENTER,
     VIEW_FONT,
@@ -60,6 +63,57 @@ int g_select = 0, g_previous = 0, g_page = 0;
 int g_parent_select = 0;
 View g_view = VIEW_ROOT;
 bool g_direct_section = false;
+
+constexpr size_t MAX_DAILY_RECORDS = 128;
+ReaderDailyRecord* g_daily_records = nullptr;
+size_t g_daily_record_count = 0;
+size_t g_daily_detail_index = 0;
+
+void release_daily_records() {
+    free(g_daily_records);
+    g_daily_records = nullptr;
+    g_daily_record_count = 0;
+    g_daily_detail_index = 0;
+}
+
+void load_daily_records() {
+    release_daily_records();
+    g_daily_records = static_cast<ReaderDailyRecord*>(
+        ps_malloc(MAX_DAILY_RECORDS * sizeof(ReaderDailyRecord)));
+    if (!g_daily_records) return;
+    g_daily_record_count = reader_storage_daily_load(
+        g_daily_records, MAX_DAILY_RECORDS);
+}
+
+void format_duration(uint64_t seconds, char* out, size_t out_size) {
+    const uint64_t hours = seconds / 3600ULL;
+    const unsigned minutes = static_cast<unsigned>((seconds % 3600ULL) / 60ULL);
+    if (hours)
+        snprintf(out, out_size, "%llu小时%u分",
+                 static_cast<unsigned long long>(hours), minutes);
+    else if (minutes)
+        snprintf(out, out_size, "%u分钟", minutes);
+    else
+        snprintf(out, out_size, "%llu秒",
+                 static_cast<unsigned long long>(seconds));
+}
+
+void format_reading_day(uint32_t day_number, char* out, size_t out_size) {
+    // Howard Hinnant's inverse civil-date conversion. This stays correct past
+    // 2038 even on toolchains where time_t may be only 32 bits.
+    const int64_t z = static_cast<int64_t>(day_number) + 719468;
+    const int64_t era = (z >= 0 ? z : z - 146096) / 146097;
+    const unsigned doe = static_cast<unsigned>(z - era * 146097);
+    const unsigned yoe =
+        (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    int year = static_cast<int>(yoe) + static_cast<int>(era) * 400;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const unsigned mp = (5 * doy + 2) / 153;
+    const unsigned day = doy - (153 * mp + 2) / 5 + 1;
+    const unsigned month = mp + (mp < 10 ? 3 : -9);
+    year += month <= 2;
+    snprintf(out, out_size, "%04d-%02u-%02u", year, month, day);
+}
 
 ReaderFooterRightMode g_footer_right = READER_FOOTER_RIGHT_ALTERNATE;
 ReaderFooterCenterMode g_footer_center = READER_FOOTER_CENTER_TOTAL_PAGES;
@@ -778,6 +832,8 @@ const char* title() {
         case VIEW_SYSTEM: return "系统设置";
         case VIEW_WIFI: return "联网";
         case VIEW_READER: return "阅读器设置";
+        case VIEW_READING_STATS: return "阅读统计";
+        case VIEW_READING_DETAIL: return "阅读详情";
         case VIEW_FOOTER_RIGHT: return "下方显示 / 右下角";
         case VIEW_FOOTER_CENTER: return "下方显示 / 中间";
         case VIEW_FONT: return "阅读器字体";
@@ -799,7 +855,9 @@ int item_count() {
         case VIEW_NETWORK_TRANSFER: return 1;
         case VIEW_SYSTEM: return 3;
         case VIEW_WIFI: return 1;
-        case VIEW_READER: return 4;
+        case VIEW_READER: return 5;
+        case VIEW_READING_STATS: return 2 + (int)g_daily_record_count;
+        case VIEW_READING_DETAIL: return 1;
         case VIEW_FOOTER_RIGHT: return 3;
         case VIEW_FOOTER_CENTER: return 4;
         case VIEW_FONT: return 3;
@@ -837,9 +895,31 @@ const char* item_text(int index, char* out, size_t out_size) {
         case VIEW_WIFI:
             return "返回";
         case VIEW_READER: {
-            static const char* const v[] = {"返回", "下方显示 / 右下角", "下方显示 / 中间", "字体"};
+            static const char* const v[] = {"返回", "下方显示 / 右下角", "下方显示 / 中间", "字体", "统计"};
             return v[index];
         }
+        case VIEW_READING_STATS:
+            if (index == 0) return "返回";
+            if (index == 1) {
+                char duration[48];
+                format_duration(reader_storage_total_time_load(), duration,
+                                sizeof(duration));
+                snprintf(out, out_size, "总阅读时间  %s", duration);
+                return out;
+            } else if (g_daily_records &&
+                       static_cast<size_t>(index - 2) < g_daily_record_count) {
+                const ReaderDailyRecord& record = g_daily_records[index - 2];
+                char date[16], duration[48];
+                format_reading_day(record.day_number, date, sizeof(date));
+                format_duration(record.reading_seconds, duration,
+                                sizeof(duration));
+                snprintf(out, out_size, "%s  %s  · %s", date,
+                         record.title, duration);
+                return out;
+            }
+            return "暂无记录";
+        case VIEW_READING_DETAIL:
+            return "返回";
         case VIEW_FOOTER_RIGHT: {
             static const char* const v[] = {"默认（时间/阅读时间轮换）", "时间", "阅读时间"};
             snprintf(out, out_size, "[%c] %s", index == (int)g_footer_right ? 'x' : ' ', v[index]);
@@ -912,6 +992,7 @@ int row_y(int item) {
     return g_y + g_line_h + g_line_h / 2 +
            (item - g_page * rows_per_page()) * g_line_h;
 }
+
 int network_content_left() { return g_ui.px(120); }
 int network_content_right() {
     return g_disp ? g_disp->width() - g_ui.px(120) : g_right;
@@ -1164,6 +1245,29 @@ void render() {
                                     g_x, h - 2 * g_line_h, g_right,
                                     g_line_h, buf, w, h);
     }
+    if (g_view == VIEW_READING_DETAIL && g_daily_records &&
+        g_daily_detail_index < g_daily_record_count) {
+        const ReaderDailyRecord& record =
+            g_daily_records[g_daily_detail_index];
+        char date[16], duration[48], detail_line[320];
+        format_reading_day(record.day_number, date, sizeof(date));
+        format_duration(record.reading_seconds, duration, sizeof(duration));
+        int detail_y = row_y(0) + g_line_h * 3 / 2;
+        snprintf(detail_line, sizeof(detail_line),
+                 "日期：%s（凌晨5点结算）", date);
+        draw_wrapped_row(detail_line, g_x, g_right, 1, &detail_y, g_line_h,
+                         buf, w, h);
+        snprintf(detail_line, sizeof(detail_line), "TITLE：%s", record.title);
+        draw_wrapped_row(detail_line, g_x, g_right, 2, &detail_y, g_line_h,
+                         buf, w, h);
+        snprintf(detail_line, sizeof(detail_line), "文件名：%s",
+                 record.filename);
+        draw_wrapped_row(detail_line, g_x, g_right, 2, &detail_y, g_line_h,
+                         buf, w, h);
+        snprintf(detail_line, sizeof(detail_line), "阅读时间：%s", duration);
+        draw_wrapped_row(detail_line, g_x, g_right, 1, &detail_y, g_line_h,
+                         buf, w, h);
+    }
 
     const int footer_y = h - g_line_h - 5;
     const int mv = sysmode_read_battery_mv();
@@ -1317,6 +1421,11 @@ void refresh_wifi_area() {
 }
 
 void set_view(View view) {
+    const View previous = g_view;
+    if (view == VIEW_READING_STATS && previous != VIEW_READING_DETAIL)
+        load_daily_records();
+    else if (view != VIEW_READING_STATS && view != VIEW_READING_DETAIL)
+        release_daily_records();
     g_view = view;
     g_select = g_previous = 0;
     g_page = 0;
@@ -1536,6 +1645,8 @@ View parent_view() {
         case VIEW_SYSTEM: return VIEW_ROOT;
         case VIEW_WIFI: return VIEW_SYSTEM;
         case VIEW_READER: return VIEW_ROOT;
+        case VIEW_READING_STATS: return VIEW_READER;
+        case VIEW_READING_DETAIL: return VIEW_READING_STATS;
         case VIEW_FOOTER_RIGHT:
         case VIEW_FOOTER_CENTER:
         case VIEW_FONT: return VIEW_READER;
@@ -1553,6 +1664,12 @@ View parent_view() {
 }
 
 } // namespace
+
+bool app_settings_blocks_deep_sleep_timeout() {
+    return g_wifi_enabled || g_view == VIEW_NETWORK_TRANSFER ||
+           g_view == VIEW_WIFI || g_view == VIEW_DEBUG ||
+           g_view == VIEW_DEBUG_GRAYSCALE;
+}
 
 void app_settings_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
     g_disp = &disp; g_x = x; g_y = y; g_right = max_w; g_line_h = line_h;
@@ -1610,6 +1727,7 @@ void app_settings_close() {
     if (g_server_ready || g_wifi_enabled) stop_wifi();
     g_view = VIEW_ROOT; g_select = g_previous = g_page = 0;
     g_direct_section = false;
+    release_daily_records();
 }
 
 void app_settings_move_selection(int delta) {
@@ -1692,7 +1810,20 @@ bool app_settings_enter() {
                 open_choice_panel(VIEW_FOOTER_RIGHT, (int)g_footer_right);
             else if (g_select == 2)
                 open_choice_panel(VIEW_FOOTER_CENTER, (int)g_footer_center);
-            else open_choice_panel(VIEW_FONT, g_font_pair);
+            else if (g_select == 3) open_choice_panel(VIEW_FONT, g_font_pair);
+            else set_view(VIEW_READING_STATS);
+            break;
+        case VIEW_READING_STATS:
+            if (g_select == 0) set_view(VIEW_READER);
+            else if (g_select >= 2 && g_daily_records &&
+                     static_cast<size_t>(g_select - 2) <
+                         g_daily_record_count) {
+                g_daily_detail_index = static_cast<size_t>(g_select - 2);
+                set_view(VIEW_READING_DETAIL);
+            }
+            break;
+        case VIEW_READING_DETAIL:
+            set_view(VIEW_READING_STATS);
             break;
         case VIEW_FOOTER_RIGHT:
             g_footer_right = (ReaderFooterRightMode)g_select;

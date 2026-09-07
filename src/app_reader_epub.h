@@ -24,6 +24,7 @@ int reader_epub_toc_page(int index);
 int reader_epub_current_toc();
 bool reader_epub_toc_jump(int index);
 void reader_epub_render();
+void reader_epub_render_screenshot();
 void reader_epub_show_current();
 void reader_epub_pre_render();
 void reader_epub_save_progress();

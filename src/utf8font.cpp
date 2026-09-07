@@ -175,7 +175,8 @@ bool utf8font_load_font(uint8_t font_id, const char* idx_path,
     const uint8_t previous = g_active_font;
     g_active_font = font_id;
     const FontIndexHeader* hdr = utf8font_header();
-    const bool valid = hdr && hdr->version == 0x0200;
+    const bool valid = hdr &&
+        (hdr->version == 0x0200 || hdr->version == 0x0300);
     g_active_font = previous;
     if (!valid) {
         Serial.printf("字库索引版本不匹配 font=%u\n", (unsigned)font_id);
@@ -273,8 +274,16 @@ uint16_t decode_utf8_to_codepoint(const char* s, uint8_t len) {
 }
 
 // 获取索引头
+static size_t font_index_header_size() {
+    if (!g_font_index || g_font_index_size < 8) return 0;
+    uint16_t version = 0;
+    memcpy(&version, g_font_index, sizeof(version));
+    if (version == 0x0300) return g_font_index_size >= 10 ? 10 : 0;
+    return 8;
+}
+
 const FontIndexHeader* utf8font_header() {
-    if (!g_font_index || g_font_index_size < sizeof(FontIndexHeader)) {
+    if (!font_index_header_size()) {
         return nullptr;
     }
     return (const FontIndexHeader*)g_font_index;
@@ -286,9 +295,10 @@ const GlyphInfo* utf8font_find_glyph(uint16_t cp) {
     if (!hdr) return nullptr;
 
     const size_t records_size = (size_t)hdr->glyph_count * sizeof(GlyphInfo);
-    if (g_font_index_size < sizeof(FontIndexHeader) + records_size + sizeof(uint32_t))
+    const size_t header_size = font_index_header_size();
+    if (g_font_index_size < header_size + records_size + sizeof(uint32_t))
         return nullptr;
-    const GlyphInfo* glyphs = (const GlyphInfo*)(g_font_index + sizeof(FontIndexHeader));
+    const GlyphInfo* glyphs = (const GlyphInfo*)(g_font_index + header_size);
     size_t low = 0;
     size_t high = hdr->glyph_count;
     while (low < high) {
@@ -303,28 +313,66 @@ const GlyphInfo* utf8font_find_glyph(uint16_t cp) {
 static uint32_t glyph_data_size(const GlyphInfo* gi) {
     const FontIndexHeader* hdr = utf8font_header();
     if (!hdr || !gi) return 0;
-    const GlyphInfo* glyphs = (const GlyphInfo*)(g_font_index + sizeof(FontIndexHeader));
+    const size_t header_size = font_index_header_size();
+    if (!header_size) return 0;
+    const GlyphInfo* glyphs = (const GlyphInfo*)(g_font_index + header_size);
     const ptrdiff_t index = gi - glyphs;
     if (index < 0 || (size_t)index >= hdr->glyph_count) return 0;
     uint32_t next_offset;
     if ((size_t)index + 1 < hdr->glyph_count) {
         next_offset = glyphs[index + 1].data_offset;
     } else {
-        memcpy(&next_offset, g_font_index + sizeof(FontIndexHeader) +
+        memcpy(&next_offset, g_font_index + header_size +
                (size_t)hdr->glyph_count * sizeof(GlyphInfo), sizeof(next_offset));
     }
     return next_offset >= gi->data_offset ? next_offset - gi->data_offset : 0;
+}
+
+bool utf8font_is_line_break(uint16_t cp) {
+    return cp == '\n' || cp == 0x0085 || cp == 0x2028 || cp == 0x2029;
+}
+
+bool utf8font_is_ignorable(uint16_t cp) {
+    return cp == '\r' || cp == '\v' || cp == 0x00AD ||
+           cp == 0x061C || cp == 0x180E ||
+           (cp >= 0x200B && cp <= 0x200F) ||
+           (cp >= 0x202A && cp <= 0x202E) ||
+           (cp >= 0x2060 && cp <= 0x2064) ||
+           (cp >= 0x2066 && cp <= 0x206F) || cp == 0xFEFF;
+}
+
+// Return -1 for a visible glyph, otherwise the blank advance.  Exact Unicode
+// spacing metrics are unnecessary for this bitmap renderer; use full, half,
+// and narrow-em buckets so uncommon spaces degrade cleanly instead of showing
+// a missing-glyph box.
+static int unicode_blank_advance(uint16_t cp, int em) {
+    em = max(1, em);
+    if (utf8font_is_line_break(cp) || utf8font_is_ignorable(cp) ||
+        cp == '\f') return 0;
+    if (cp == 0x2001 || cp == 0x2003 || cp == 0x3000)
+        return em;
+    if ((cp >= 0x2004 && cp <= 0x2006) ||
+        (cp >= 0x2008 && cp <= 0x200A) ||
+        cp == 0x202F || cp == 0x205F)
+        return max(1, em / 4);
+    if (cp == 0x20 || cp == 0x00A0) {
+        const FontIndexHeader* hdr = utf8font_header();
+        if (hdr && hdr->version == 0x0300 &&
+            g_font_index_size >= 10 && hdr->space_advance)
+            return min(255, (int)hdr->space_advance);
+        return max(1, em / 2);
+    }
+    if (cp == 0x1680 || cp == 0x2000 || cp == 0x2002 || cp == 0x2007)
+        return max(1, em / 2);
+    return -1;
 }
 
 // 获取字形的 advance_width，用于排版
 uint8_t get_glyph_adv_width(uint16_t cp) {
     const FontIndexHeader* hdr = utf8font_header();
     if (!hdr) return 0;
-    if (cp == 0x20) return (uint8_t)max(1, (int)hdr->glyph_height / 2);
-    // U+3000 IDEOGRAPHIC SPACE is intentionally not stored in the bitmap
-    // font because it has no visible pixels.  Treat it as a full-em blank.
-    if (cp == 0x3000)
-        return (uint8_t)min(255, max(1, (int)hdr->glyph_height));
+    const int blank = unicode_blank_advance(cp, hdr->glyph_height);
+    if (blank >= 0) return (uint8_t)min(255, blank);
     if (cp == 0x09) return (uint8_t)min(255, (int)hdr->glyph_height * 2);
     const GlyphInfo* gi = utf8font_find_glyph(cp);
     // Missing characters occupy one full em. The drawing paths render a
@@ -397,7 +445,14 @@ int utf8font_measure_text(const char* str) {
             ++p;
             continue;
         }
-        line_width += get_glyph_adv_width(decode_utf8_to_codepoint(p, len));
+        const uint16_t cp = decode_utf8_to_codepoint(p, len);
+        if (utf8font_is_line_break(cp)) {
+            if (line_width > width) width = line_width;
+            line_width = 0;
+            p += len;
+            continue;
+        }
+        line_width += get_glyph_adv_width(cp);
         p += len;
     }
     return line_width > width ? line_width : width;
@@ -446,7 +501,8 @@ uint8_t utf8font_draw_glyph(uint16_t cp, int x, int y, void (*set_pixel)(int px,
     if (!set_pixel) return 0;
     const FontIndexHeader* hdr = utf8font_header();
     if (!hdr) return 0;
-    if (cp == 0x3000) return get_glyph_adv_width(cp);
+    const int blank = unicode_blank_advance(cp, hdr->glyph_height);
+    if (blank >= 0) return (uint8_t)min(255, blank);
     const GlyphInfo* gi = utf8font_find_glyph(cp);
     const uint32_t data_size = glyph_data_size(gi);
     if (!gi || data_size == 0) {
@@ -533,14 +589,8 @@ uint8_t utf8font_draw_glyph_4bpp(uint16_t cp, int x, int y,
     const FontIndexHeader* hdr = utf8font_header();
     if (!hdr) return 0;
 
-    // 空格：渲染宽度为字体高度的一半，不绘制任何像素
-    if (cp == 0x20) {
-        return hdr->glyph_height / 2;
-    }
-    // 表意文字空格：不绘制，横向占一个全角（字体高度）
-    if (cp == 0x3000) {
-        return get_glyph_adv_width(cp);
-    }
+    const int blank = unicode_blank_advance(cp, hdr->glyph_height);
+    if (blank >= 0) return (uint8_t)min(255, blank);
     // 制表符：渲染宽度为字体高度的两倍，对齐到制表位（从x=0开始计算）
     if (cp == 0x09) {
         int tab_width = hdr->glyph_height * 2;
@@ -619,14 +669,8 @@ uint8_t utf8font_draw_glyph_1bpp(uint16_t cp, int x, int y,
     const FontIndexHeader* hdr = utf8font_header();
     if (!hdr) return 0;
 
-    // 空格：渲染宽度为字体高度的一半，不绘制任何像素
-    if (cp == 0x20) {
-        return hdr->glyph_height / 2;
-    }
-    // 表意文字空格：不绘制，横向占一个全角（字体高度）
-    if (cp == 0x3000) {
-        return get_glyph_adv_width(cp);
-    }
+    const int blank = unicode_blank_advance(cp, hdr->glyph_height);
+    if (blank >= 0) return (uint8_t)min(255, blank);
     // 制表符：渲染宽度为字体高度的两倍，对齐到制表位（从x=0开始计算）
     if (cp == 0x09) {
         int tab_width = hdr->glyph_height * 2;
@@ -705,9 +749,15 @@ void utf8font_drawSentance_1bpp(const char* str, int x, int y, int max_width, in
             continue;
         }
         uint16_t cp = decode_utf8_to_codepoint(p, len);
+        if (utf8font_is_line_break(cp)) {
+            cur_x = x;
+            cur_y += line_height;
+            p += len;
+            continue;
+        }
         int expected = get_glyph_adv_width(cp);
-        if (cp == 0x20) expected = line_height / 2;
-        else if (cp == 0x3000) expected = max(1, line_height);
+        const int blank = unicode_blank_advance(cp, line_height);
+        if (blank >= 0) expected = blank;
         else if (cp == 0x09) {
             const int tab_width = max(1, line_height * 2);
             expected = tab_width - (cur_x % tab_width);
@@ -718,7 +768,7 @@ void utf8font_drawSentance_1bpp(const char* str, int x, int y, int max_width, in
             cur_x = x;
             cur_y += line_height;
         }
-        int adv = cp == 0x3000
+        int adv = blank >= 0
             ? expected
             : utf8font_draw_glyph_1bpp(cp, cur_x, cur_y, buf, buf_w, buf_h);
         if (adv > 0) cur_x += adv;
@@ -762,8 +812,8 @@ static uint8_t utf8font_draw_glyph_inverted_buf(uint16_t cp, int x, int y,
     if (!buf || buf_w <= 0 || buf_h <= 0) return 0;
     const FontIndexHeader* hdr = utf8font_header();
     if (!hdr) return 0;
-    if (cp == 0x20) return hdr->glyph_height / 2;
-    if (cp == 0x3000) return get_glyph_adv_width(cp);
+    const int blank = unicode_blank_advance(cp, hdr->glyph_height);
+    if (blank >= 0) return (uint8_t)min(255, blank);
     if (cp == 0x09) {
         const int tab_width = max(1, (int)hdr->glyph_height * 2);
         return tab_width - (x % tab_width);
@@ -850,9 +900,15 @@ void utf8font_drawSentance_inverted_buf(const char* str, int x, int y,
             continue;
         }
         const uint16_t cp = decode_utf8_to_codepoint(p, len);
+        if (utf8font_is_line_break(cp)) {
+            cur_x = x;
+            cur_y += line_height;
+            p += len;
+            continue;
+        }
         int expected = get_glyph_adv_width(cp);
-        if (cp == 0x20) expected = line_height / 2;
-        else if (cp == 0x3000) expected = max(1, line_height);
+        const int blank = unicode_blank_advance(cp, line_height);
+        if (blank >= 0) expected = blank;
         else if (cp == 0x09) {
             const int tab_width = max(1, line_height * 2);
             expected = tab_width - (cur_x % tab_width);
@@ -861,7 +917,7 @@ void utf8font_drawSentance_inverted_buf(const char* str, int x, int y,
             cur_x = x;
             cur_y += line_height;
         }
-        const int advance = cp == 0x3000
+        const int advance = blank >= 0
             ? expected
             : utf8font_draw_glyph_inverted_buf(
                   cp, cur_x, cur_y, buf, buf_w, buf_h);
@@ -982,15 +1038,16 @@ void utf8font_drawSingleLine_buf(const char* str, int x, int y, int right_x,
         const uint8_t len = utf8_char_length((uint8_t)*p);
         if (len == 0) { ++p; continue; }
         const uint16_t cp = decode_utf8_to_codepoint(p, len);
+        if (utf8font_is_line_break(cp)) break;
         int advance = get_glyph_adv_width(cp);
-        if (cp == 0x20) advance = line_height / 2;
-        else if (cp == 0x3000) advance = max(1, line_height);
+        const int blank = unicode_blank_advance(cp, line_height);
+        if (blank >= 0) advance = blank;
         else if (cp == 0x09) {
             const int tab_width = max(1, line_height * 2);
             advance = tab_width - (cur_x % tab_width);
         }
         if (advance > 0 && cur_x + advance > right_x) break;
-        const int drawn = cp == 0x3000
+        const int drawn = blank >= 0
             ? advance
             : utf8font_draw_glyph_buf(cp, cur_x, y, buf, buf_w, buf_h);
         if (drawn > 0) cur_x += drawn;
@@ -1008,15 +1065,16 @@ void utf8font_drawSingleLine_inverted_buf(const char* str, int x, int y,
         const uint8_t len = utf8_char_length((uint8_t)*p);
         if (len == 0) { ++p; continue; }
         const uint16_t cp = decode_utf8_to_codepoint(p, len);
+        if (utf8font_is_line_break(cp)) break;
         int advance = get_glyph_adv_width(cp);
-        if (cp == 0x20) advance = line_height / 2;
-        else if (cp == 0x3000) advance = max(1, line_height);
+        const int blank = unicode_blank_advance(cp, line_height);
+        if (blank >= 0) advance = blank;
         else if (cp == 0x09) {
             const int tab_width = max(1, line_height * 2);
             advance = tab_width - (cur_x % tab_width);
         }
         if (advance > 0 && cur_x + advance > right_x) break;
-        const int drawn = cp == 0x3000
+        const int drawn = blank >= 0
             ? advance
             : utf8font_draw_glyph_inverted_buf(
                   cp, cur_x, y, buf, buf_w, buf_h);
@@ -1043,9 +1101,15 @@ void utf8font_drawSentance_4bpp(const char* str, int x, int y, int max_width, in
             continue;
         }
         uint16_t cp = decode_utf8_to_codepoint(p, len);
+        if (utf8font_is_line_break(cp)) {
+            cur_x = x;
+            cur_y += line_height;
+            p += len;
+            continue;
+        }
         int expected = get_glyph_adv_width(cp);
-        if (cp == 0x20) expected = line_height / 2;
-        else if (cp == 0x3000) expected = max(1, line_height);
+        const int blank = unicode_blank_advance(cp, line_height);
+        if (blank >= 0) expected = blank;
         else if (cp == 0x09) {
             const int tab_width = max(1, line_height * 2);
             expected = tab_width - (cur_x % tab_width);
@@ -1054,7 +1118,7 @@ void utf8font_drawSentance_4bpp(const char* str, int x, int y, int max_width, in
             cur_x = x;
             cur_y += line_height;
         }
-        int adv = cp == 0x3000
+        int adv = blank >= 0
             ? expected
             : utf8font_draw_glyph_4bpp(cp, cur_x, cur_y, buf, buf_w, buf_h);
         if (adv > 0) cur_x += adv;

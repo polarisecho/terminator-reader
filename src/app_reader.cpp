@@ -17,6 +17,7 @@
 #include "loading_ui.h"
 #include "FastEPD.h"
 #include "power.h"
+#include "page_screenshot.h"
 #include "ui_layout.h"
 #include <Arduino.h>
 #include <SD_MMC.h>
@@ -324,6 +325,29 @@ static bool open_image(const char* path, ImageType type,
     return rendered;
 }
 
+static void save_reader_screenshot() {
+    if (!g_disp || !reader_document_is_open()) return;
+
+    // Consume SHIFT before rebuilding the clean page so neither SHIFT nor the
+    // transient saving label can enter the exported framebuffer.
+    g_shift = false;
+    sysmode_show_reader_action_indicator(*g_disp, "saving");
+
+    g_disp->setMode(BB_MODE_4BPP);
+    g_disp->fillScreen(0x0f);
+    reader_document_render_screenshot();
+    char saved_path[640] = {};
+    const bool saved = page_screenshot_save(
+        *g_disp, reader_document_name(),
+        reader_document_current_page() + 1, saved_path, sizeof(saved_path));
+
+    sysmode_show_reader_action_indicator(*g_disp, "");
+    reader_txt_invalidate_pre_render();
+    if (!t2_btn_capture_pending()) reader_document_pre_render();
+    Serial.printf("screenshot: result=%s path=%s\n",
+                  saved ? "ok" : "failed", saved_path);
+}
+
 static void return_from_image() {
     const AppMode target = g_image_return_mode;
     clear_current_image();
@@ -389,6 +413,13 @@ void app_reader_init(FASTEPD& disp) {
 }
 
 AppMode app_get_mode() { return g_mode; }
+
+bool app_deep_sleep_timeout_allowed() {
+    return g_mode != APP_MODE_SET ||
+           !app_settings_blocks_deep_sleep_timeout();
+}
+
+bool app_is_reader_mode() { return g_mode == APP_MODE_READER; }
 
 void app_set_mode(AppMode mode) {
     g_mode = mode;
@@ -721,16 +752,9 @@ void app_handle_btn(uint8_t btn_state) {
             }
             case APP_MODE_READER:
                 if (g_shift) {
-                    const char* path = reader_document_current_image_path();
-                    if (path && path[0] && image_set_open(
-                            path, 90, true, true, true,
-                            app_settings_gallery_floyd_steinberg())) {
-                        g_shift = false;
-                        reader_document_set_reading_active(false);
-                        g_image_set_return_mode = APP_MODE_READER;
-                        app_set_mode(APP_MODE_IMAGE_SET);
-                        break;
-                    }
+                    save_reader_screenshot();
+                    g_btn_prev = t2_btnReadAll() & 0x0F;
+                    return;
                 }
                 g_shift = false;
                 reader_document_set_reading_active(false);

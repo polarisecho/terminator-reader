@@ -63,6 +63,7 @@ int reader_document_current_toc();
 bool reader_document_toc_jump(int index);
 
 void reader_document_render();
+void reader_document_render_screenshot();
 void reader_document_show_current();
 void reader_document_pre_render();
 void reader_document_save_progress();

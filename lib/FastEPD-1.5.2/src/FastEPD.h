@@ -37,7 +37,7 @@
 // Clearing options before an update
 enum {
    CLEAR_NONE = 0, // don't clear
-   CLEAR_FAST, // 2 darken + 8 lighten passes
+   CLEAR_FAST, // 3 darken + 4 lighten passes
    CLEAR_SLOW, // 4 darken + 8 lighten + 4 darken + 8 lighten passes
    CLEAR_WHITE, // 8 passes to white
    CLEAR_EXTRA_WHITE, // 12 passes to white

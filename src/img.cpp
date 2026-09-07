@@ -21,6 +21,7 @@ static bool g_force_linear_gray = false;
 static bool g_floyd_steinberg = false;
 // Small images use the same aspect-fit policy as large images by default.
 static bool g_force_fullscreen = true;
+static int g_max_upscale = 0;
 static bool g_target_rect_enabled = false;
 static int g_target_x = 0, g_target_y = 0;
 static int g_target_w = 0, g_target_h = 0;
@@ -39,6 +40,9 @@ void img_set_floyd_steinberg(bool enabled) {
 }
 void img_set_force_fullscreen(bool enabled) {
     g_force_fullscreen = enabled;
+}
+void img_set_max_upscale(int factor) {
+    g_max_upscale = max(0, factor);
 }
 void img_set_target_rect(int x, int y, int width, int height) {
     g_target_rect_enabled = width > 0 && height > 0;
@@ -1301,6 +1305,21 @@ static bool upscale_native_rect(uint8_t* canvas, int canvas_w, int canvas_h,
         target_h = box.h;
         target_w = (int)((int64_t)rect->w * box.h / rect->h);
     }
+    if (g_max_upscale > 0) {
+        const int cap_w = rect->w > INT_MAX / g_max_upscale
+            ? INT_MAX : rect->w * g_max_upscale;
+        const int cap_h = rect->h > INT_MAX / g_max_upscale
+            ? INT_MAX : rect->h * g_max_upscale;
+        if (target_w > cap_w || target_h > cap_h) {
+            if ((int64_t)target_w * cap_h <= (int64_t)target_h * cap_w) {
+                target_h = cap_h;
+                target_w = (int)((int64_t)rect->w * target_h / rect->h);
+            } else {
+                target_w = cap_w;
+                target_h = (int)((int64_t)rect->h * target_w / rect->w);
+            }
+        }
+    }
     if (target_w <= rect->w && target_h <= rect->h) return true;
 
     const int source_pitch = (rect->w + 1) / 2;
@@ -1523,6 +1542,8 @@ bool img_clear_caches(const char* img_path,
     bool removed = remove_cache_file_for_variant(img_path, nullptr);
     removed = remove_cache_file_for_variant(img_path,
                                             "image-settings-preview") || removed;
+    removed = remove_cache_file_for_variant(img_path, "epub-inline") ||
+              removed;
     if (include_gallery_thumbnails)
         removed = img_clear_gallery_thumbnail_caches(img_path) || removed;
     Serial.printf("img: clear caches status=%d %s\n", removed ? 1 : 0,

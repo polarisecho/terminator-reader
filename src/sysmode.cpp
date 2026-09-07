@@ -15,6 +15,7 @@
 #include <Pcf8563.h>
 #include <Arduino.h>
 #include "esp_heap_caps.h"
+#include "esp_sleep.h"
 #include "esp_system.h"
 
 static FASTEPD* g_sys_epd = nullptr;
@@ -25,6 +26,34 @@ static bool g_init_button_down = false;
 static uint8_t g_button_stable = 0x0F;
 static uint8_t g_button_candidate = 0x0F;
 static uint8_t g_button_same = 0;
+
+namespace {
+constexpr uint8_t PCF8563_I2C_ADDR = 0x51;
+constexpr uint8_t PCF8563_STATUS2_REG = 0x01;
+constexpr uint8_t PCF8563_TIMER_CTRL_REG = 0x0E;
+constexpr uint8_t PCF8563_TIMER_VALUE_REG = 0x0F;
+constexpr uint8_t PCF8563_AF = 0x08;
+constexpr uint8_t PCF8563_TF = 0x04;
+constexpr uint8_t PCF8563_AIE = 0x02;
+constexpr uint8_t PCF8563_TIE = 0x01;
+
+bool rtc_read_register(uint8_t reg, uint8_t* value) {
+    if (!value) return false;
+    Wire.beginTransmission(PCF8563_I2C_ADDR);
+    Wire.write(reg);
+    if (Wire.endTransmission(false) != 0) return false;
+    if (Wire.requestFrom(PCF8563_I2C_ADDR, (uint8_t)1) != 1) return false;
+    *value = Wire.read();
+    return true;
+}
+
+bool rtc_write_register(uint8_t reg, uint8_t value) {
+    Wire.beginTransmission(PCF8563_I2C_ADDR);
+    Wire.write(reg);
+    Wire.write(value);
+    return Wire.endTransmission() == 0;
+}
+} // namespace
 
 static int sys_get_mode() { return g_sys_epd ? g_sys_epd->getMode() : BB_MODE_1BPP; }
 
@@ -141,8 +170,10 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
     delay(100);
     Wire.begin(SDA_PIN, SCL_PIN);
     rtc.begin();
-    Serial.printf("Boot: %lums reset_reason=%d\n",
-                  millis(), (int)esp_reset_reason());
+    Serial.printf("Boot: %lums reset_reason=%d wake_cause=%d ext1=0x%llX\n",
+                  millis(), (int)esp_reset_reason(),
+                  (int)esp_sleep_get_wakeup_cause(),
+                  (unsigned long long)esp_sleep_get_ext1_wakeup_status());
     t2_btn_init();
     loading_ui_begin();
     sys_try_init_sd();
@@ -210,6 +241,81 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
     if (epd_rc != BBEP_SUCCESS)
         Serial.printf("EPD boot fullUpdate failed rc=%d\n", epd_rc);
     loading_ui_end();
+}
+
+uint8_t sysmode_rtc_interrupt_flags() {
+    uint8_t status = 0;
+    return rtc_read_register(PCF8563_STATUS2_REG, &status)
+        ? status & (PCF8563_AF | PCF8563_TF) : 0;
+}
+
+void sysmode_rtc_timer_cancel() {
+    // Stop the countdown first, then clear TF/TIE while preserving a future
+    // calendar alarm's AF/AIE state. Flag bits are cleared by writing zero.
+    rtc_write_register(PCF8563_TIMER_CTRL_REG, 0x03); // TE=0, 1/60 Hz
+    uint8_t status = 0;
+    if (!rtc_read_register(PCF8563_STATUS2_REG, &status)) return;
+    const uint8_t next = status & (PCF8563_AF | PCF8563_AIE);
+    rtc_write_register(PCF8563_STATUS2_REG, next);
+}
+
+bool sysmode_rtc_timer_arm_minutes(uint8_t minutes) {
+    if (minutes == 0) return false;
+
+    // Test mode currently owns INT, so discard stale flags before arming. The
+    // timer uses a held-low interrupt (TI/TP=0) suitable for cascaded wakeup.
+    if (!rtc_write_register(PCF8563_TIMER_CTRL_REG, 0x03) ||
+        !rtc_write_register(PCF8563_STATUS2_REG, PCF8563_TIE) ||
+        !rtc_write_register(PCF8563_TIMER_VALUE_REG, minutes) ||
+        !rtc_write_register(PCF8563_TIMER_CTRL_REG, 0x83)) { // TE=1, 1/60 Hz
+        sysmode_rtc_timer_cancel();
+        return false;
+    }
+    uint8_t status = 0xff;
+    uint8_t control = 0xff;
+    uint8_t value = 0xff;
+    const bool readback_ok =
+        rtc_read_register(PCF8563_STATUS2_REG, &status) &&
+        rtc_read_register(PCF8563_TIMER_CTRL_REG, &control) &&
+        rtc_read_register(PCF8563_TIMER_VALUE_REG, &value);
+    Serial.printf("RTC timer: arm=%u readback=%s status2=0x%02X "
+                  "control=0x%02X value=%u\n",
+                  minutes, readback_ok ? "ok" : "failed", status, control,
+                  value);
+    return readback_ok && (status & PCF8563_TIE) &&
+           control == 0x83 && value == minutes;
+}
+
+bool sysmode_show_deep_sleep_screen() {
+    if (!g_sys_epd) return false;
+
+    FASTEPD& disp = *g_sys_epd;
+    disp.setMode(BB_MODE_1BPP);
+    disp.fillScreen(BBEP_WHITE);
+    utf8font_select_font(UTF8FONT_BODY);
+
+    char time_text[16];
+    sysmode_format_rtc_time(time_text, sizeof(time_text));
+    const char* message = "已进入深度睡眠";
+    const int line_h = 100;
+    const int time_x = max(5, (disp.width() - utf8font_measure_text(time_text)) / 2);
+    const int message_x = max(5, (disp.width() - utf8font_measure_text(message)) / 2);
+    const int first_y = max(5, disp.height() / 2 - line_h);
+    uint8_t* buffer = disp.currentBuffer();
+    utf8font_drawSingleLine_buf(time_text, time_x, first_y, disp.width() - 5,
+                                line_h, buffer, disp.width(), disp.height());
+    utf8font_drawSingleLine_buf(message, message_x, first_y + line_h,
+                                disp.width() - 5, line_h, buffer,
+                                disp.width(), disp.height());
+
+    const int rc = disp.fullUpdate(CLEAR_FAST, false);
+    Serial.printf("sleep-test: deep-sleep screen fullUpdate rc=%d\n", rc);
+    disp.backupPlane();
+    const uint32_t started = millis();
+    while (disp.servicePower() && (uint32_t)(millis() - started) < 1000) {
+        delay(5);
+    }
+    return rc == BBEP_SUCCESS;
 }
 
 // ═══════════════════════════════════════════
@@ -280,6 +386,11 @@ void sysmode_format_rtc_time(char* out, size_t out_size) {
     const RTC_Date now = g_sys_rtc->getDateTime();
     snprintf(out, out_size, "%02u:%02u",
              (unsigned)now.hour, (unsigned)now.minute);
+}
+
+bool sysmode_rtc_needs_sync() {
+    if (!g_sys_rtc) return false;
+    return g_sys_rtc->getDateTime().year < 2000;
 }
 
 uint64_t sysmode_rtc_timestamp() {
@@ -457,6 +568,47 @@ void sysmode_refresh_shift_indicator(FASTEPD& disp) {
                        min(disp.height() - 1, e + 2));
     // Stay in 1bpp so a second SHIFT press can erase the existing indicator
     // using the comparison plane. Page rendering explicitly switches to 4bpp.
+}
+
+void sysmode_show_reader_action_indicator(FASTEPD& disp, const char* text) {
+    const FontIndexHeader* hdr = utf8font_header();
+    const int font_h = hdr ? hdr->glyph_height : 100;
+    const int scr_w = disp.width();
+    const int scr_h = disp.height();
+    const int shift_w = utf8font_measure_text("SHIFT");
+    const int action_w = utf8font_measure_text("saving");
+    const int area_w = max(shift_w, action_w);
+    const int center_x = scr_w * 3 / 4;
+    const int area_x = center_x - area_w / 2;
+    const int text_w = text && text[0] ? utf8font_measure_text(text) : 0;
+    const int text_x = center_x - text_w / 2;
+    const int y = scr_h - font_h - 20;
+
+    int start, end;
+    const int rotation = disp.getRotation();
+    if (rotation == 90 || rotation == 270) {
+        start = scr_w - area_x - area_w;
+        end = scr_w - area_x;
+    } else {
+        start = y;
+        end = y + font_h;
+    }
+
+    const bool rebuilt_overlay = disp.getMode() != BB_MODE_1BPP;
+    if (rebuilt_overlay)
+        disp.begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
+    else
+        disp.setMode(BB_MODE_1BPP);
+    disp.fillRect(area_x - 1, y - 1, area_w + 3, font_h + 2, BBEP_WHITE);
+    if (text && text[0]) {
+        utf8font_drawSentance_buf(text, text_x, y, scr_w - 5, font_h,
+                                  disp.currentBuffer(), scr_w, scr_h);
+    } else if (rebuilt_overlay) {
+        disp.seed1bppPreviousBlackRect(area_x - 1, y - 1,
+                                       area_w + 3, font_h + 2);
+    }
+    disp.partialUpdate(false, max(0, start - 3),
+                       min(disp.height() - 1, end + 3));
 }
 
 // ═══════════════════════════════════════════

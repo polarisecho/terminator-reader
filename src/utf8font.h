@@ -11,6 +11,7 @@ struct FontIndexHeader {
 	uint16_t glyph_count;
 	uint16_t glyph_height;  //高度（排版用）
 	uint16_t bpp;
+	uint16_t space_advance; // v3: source font's U+0020 advance
 };
 
 struct __attribute__((packed)) GlyphInfo {
@@ -46,6 +47,8 @@ void utf8font_trim_glyph_cache();
 
 uint8_t utf8_char_length(uint8_t first_byte);
 uint16_t decode_utf8_to_codepoint(const char* s, uint8_t len);
+bool utf8font_is_line_break(uint16_t cp);
+bool utf8font_is_ignorable(uint16_t cp);
 
 const FontIndexHeader* utf8font_header();
 const GlyphInfo* utf8font_find_glyph(uint16_t cp);

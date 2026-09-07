@@ -61,8 +61,12 @@ void reader_txt_skip_pre_render_once();
 
 typedef bool (*ReaderTxtExternalPageFn)(int page);
 typedef bool (*ReaderTxtExternalRenderFn)(int page);
+typedef bool (*ReaderTxtInlineImageRenderFn)(const char* resource,
+                                             int x, int y,
+                                             int width, int height);
 void reader_txt_set_external_page_callbacks(ReaderTxtExternalPageFn is_external,
                                             ReaderTxtExternalRenderFn render);
+void reader_txt_set_inline_image_callback(ReaderTxtInlineImageRenderFn render);
 
 // 打开文本文件（首次自动建立可删除的 /sdcard/temp/reader/<id>/pages.idx）
 bool reader_txt_open(const char* txt_path);
@@ -75,13 +79,18 @@ void reader_txt_prev_page();
 void reader_txt_move_pages(int delta);
 bool reader_txt_jump_page(int page);
 int reader_txt_page_for_offset(uint32_t offset);
+int reader_txt_page_for_position(uint32_t offset, uint16_t note_offset);
 uint32_t reader_txt_page_offset(int page);
 uint32_t reader_txt_current_offset();
+uint16_t reader_txt_current_note_offset();
+bool reader_txt_restore_position(uint32_t offset, uint16_t note_offset);
 bool reader_txt_restore_offset(uint32_t offset);
+bool reader_txt_jump_position(uint32_t offset, uint16_t note_offset);
 bool reader_txt_jump_offset(uint32_t offset);
 
 // 渲染当前页（需主字体已初始化）
 void reader_txt_render();
+void reader_txt_render_screenshot();
 
 // 重新显示当前页（clearWhite + 渲染 + 全刷 + backup）
 // 用于从设置菜单等界面返回阅读器时恢复画面

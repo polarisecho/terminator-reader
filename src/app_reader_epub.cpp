@@ -21,7 +21,7 @@
 namespace {
 
 constexpr uint32_t EPUB_CACHE_MAGIC = 0x31435045U; // "EPC1"
-constexpr uint16_t EPUB_CACHE_VERSION = 8;
+constexpr uint16_t EPUB_CACHE_VERSION = 13;
 constexpr uint32_t EPUB_CHAPTER_MAGIC = 0x31504843U; // "CHP1"
 constexpr uint32_t EPUB_TOC_MAGIC = 0x31434f54U; // "TOC1"
 constexpr uint32_t EPUB_IMAGE_MAGIC = 0x31474d49U; // "IMG1"
@@ -31,6 +31,7 @@ constexpr size_t EPUB_XHTML_LIMIT = 4U * 1024U * 1024U;
 // The TXT reader uses a 4096-byte streaming buffer; reserve three bytes for
 // the inline-note record header so a complete record always fits at once.
 constexpr size_t EPUB_NOTE_TEXT_LIMIT = 4093;
+constexpr size_t EPUB_CAPTION_TEXT_LIMIT = 4091;
 
 struct EpubCacheMeta {
     uint32_t magic;
@@ -105,6 +106,12 @@ struct TextWriter {
     uint32_t last_codepoint;
     uint32_t utf8_codepoint;
     uint8_t utf8_remaining;
+    char* caption;
+    size_t caption_used;
+    size_t caption_capacity;
+    int caption_depth;
+    bool caption_pending_space;
+    uint32_t caption_last_codepoint;
 };
 
 struct CssRule {
@@ -167,6 +174,9 @@ const NoteDef* find_cross_note_id(const char* resource_path, const char* id);
 bool tag_is_note_target(const char* tag, const char* tag_end);
 const char* note_text_after_backlink(const char* begin, const char* end);
 bool value_has_token_ci(const char* value, const char* token);
+void writer_caption(TextWriter* writer);
+void writer_image(TextWriter* writer, const char* tag,
+                  const char* tag_end);
 
 char g_cache_text_path[512] = {};
 char g_chapter_path[512] = {};
@@ -175,6 +185,9 @@ char g_image_path[512] = {};
 char g_style_path[512] = {};
 char g_cover_path[512] = {};
 char g_epub_source_path[512] = {};
+char g_build_cover_resource[512] = {};
+char g_inline_cache_dir[512] = {};
+char g_inline_slot_resource[16][512] = {};
 bool g_force_cache_rebuild = false;
 char g_storage_id[17] = {};
 uint32_t* g_chapter_offsets = nullptr;
@@ -1197,6 +1210,10 @@ BlockContext compute_block_context(const char* tag, const char* classes,
 }
 
 void writer_newline(TextWriter* writer) {
+    if (writer->caption_depth > 0) {
+        writer->caption_pending_space = writer->caption_used > 0;
+        return;
+    }
     writer->pending_space = false;
     writer->pending_segment_break = false;
     if (!writer->have_text || writer->trailing_newlines >= 1) return;
@@ -1223,6 +1240,22 @@ bool no_space_before_codepoint(uint32_t cp) {
 void writer_text_bytes(TextWriter* writer, const char* bytes, size_t size,
                        uint32_t codepoint) {
     if (!size) return;
+    if (writer->caption_depth > 0) {
+        if (writer->caption_pending_space && writer->caption_used > 0 &&
+            writer->caption_used + 1 < writer->caption_capacity)
+            writer->caption[writer->caption_used++] = ' ';
+        writer->caption_pending_space = false;
+        const size_t available = writer->caption_capacity > writer->caption_used
+            ? writer->caption_capacity - writer->caption_used - 1 : 0;
+        const size_t copy = min(size, available);
+        if (copy) {
+            memcpy(writer->caption + writer->caption_used, bytes, copy);
+            writer->caption_used += copy;
+            writer->caption[writer->caption_used] = 0;
+        }
+        writer->caption_last_codepoint = codepoint;
+        return;
+    }
     if (writer->pending_space && writer->have_text &&
         writer->trailing_newlines == 0) {
         const bool formatting_gap = writer->pending_segment_break &&
@@ -1244,6 +1277,10 @@ void writer_codepoint(TextWriter* writer, uint32_t cp);
 void writer_character(TextWriter* writer, char c) {
     const uint8_t byte = (uint8_t)c;
     if (byte < 0x80 && (c == ' ' || c == '\t' || c == '\r' || c == '\n')) {
+        if (writer->caption_depth > 0) {
+            writer->caption_pending_space = writer->caption_used > 0;
+            return;
+        }
         writer->pending_space = writer->have_text &&
                                  writer->trailing_newlines == 0;
         if (c == '\r' || c == '\n') writer->pending_segment_break = true;
@@ -1281,6 +1318,19 @@ void writer_character(TextWriter* writer, char c) {
 }
 
 void writer_codepoint(TextWriter* writer, uint32_t cp) {
+    // Normalize Unicode layout controls while flattening XHTML.  This keeps
+    // them out of the bitmap-font fallback path and also covers numeric HTML
+    // entities that decode to the same code points.
+    if (cp == 0x0085 || cp == 0x2028 || cp == 0x2029) {
+        writer_newline(writer);
+        return;
+    }
+    if (cp == 0x00AD || cp == 0x061C || cp == 0x180E ||
+        (cp >= 0x200B && cp <= 0x200F) ||
+        (cp >= 0x202A && cp <= 0x202E) ||
+        (cp >= 0x2060 && cp <= 0x2064) ||
+        (cp >= 0x2066 && cp <= 0x206F) || cp == 0xFEFF)
+        return;
     char utf8[4];
     size_t size = 0;
     if (cp <= 0x7f) {
@@ -1327,9 +1377,34 @@ void emit_entity(TextWriter* writer, const char* entity) {
     else if (strcmp(entity, "gt") == 0) writer_character(writer, '>');
     else if (strcmp(entity, "quot") == 0) writer_character(writer, '"');
     else if (strcmp(entity, "apos") == 0) writer_character(writer, '\'');
-    else if (strcmp(entity, "nbsp") == 0) {
-        writer->pending_space = true;
-        writer->pending_segment_break = false;
+    else if (strcmp(entity, "nbsp") == 0 ||
+             strcmp(entity, "NonBreakingSpace") == 0)
+        writer_codepoint(writer, 0x00A0);
+    else if (strcmp(entity, "ensp") == 0) writer_codepoint(writer, 0x2002);
+    else if (strcmp(entity, "emsp") == 0) writer_codepoint(writer, 0x2003);
+    else if (strcmp(entity, "emsp13") == 0) writer_codepoint(writer, 0x2004);
+    else if (strcmp(entity, "emsp14") == 0) writer_codepoint(writer, 0x2005);
+    else if (strcmp(entity, "numsp") == 0) writer_codepoint(writer, 0x2007);
+    else if (strcmp(entity, "puncsp") == 0) writer_codepoint(writer, 0x2008);
+    else if (strcmp(entity, "thinsp") == 0 ||
+             strcmp(entity, "ThinSpace") == 0)
+        writer_codepoint(writer, 0x2009);
+    else if (strcmp(entity, "hairsp") == 0 ||
+             strcmp(entity, "VeryThinSpace") == 0)
+        writer_codepoint(writer, 0x200A);
+    else if (strcmp(entity, "MediumSpace") == 0 ||
+             strcmp(entity, "ThickSpace") == 0)
+        writer_codepoint(writer, 0x205F);
+    else if (strcmp(entity, "Tab") == 0) writer_character(writer, '\t');
+    else if (strcmp(entity, "NewLine") == 0) writer_newline(writer);
+    else if (strcmp(entity, "zwnj") == 0 ||
+             strcmp(entity, "zwj") == 0 ||
+             strcmp(entity, "lrm") == 0 ||
+             strcmp(entity, "rlm") == 0 ||
+             strcmp(entity, "NoBreak") == 0 ||
+             strcmp(entity, "ZeroWidthSpace") == 0 ||
+             strncmp(entity, "Negative", 8) == 0) {
+        // These are intentional zero-width formatting controls.
     }
     else if (entity[0] == '#') {
         char* end = nullptr;
@@ -1484,10 +1559,56 @@ void handle_tag(TextWriter* writer, char* tag, int* skip_depth) {
 
     const char* tag_end = tag + strlen(tag);
     const bool self_closing = tag_end > tag && tag_end[-1] == '/';
+    if (writer->caption_depth > 0) {
+        if (closing) {
+            if (--writer->caption_depth == 0) writer_caption(writer);
+        } else if (!self_closing) {
+            ++writer->caption_depth;
+        }
+        return;
+    }
+    if (!closing && *skip_depth == 0) {
+        char classes[160] = {};
+        extract_attribute(tag, tag_end, "class", classes, sizeof(classes));
+        const char* classes_end = classes + strlen(classes);
+        const bool caption = strcmp(name, "figcaption") == 0 ||
+            range_contains_ci(classes, classes_end, "imgtitle") ||
+            range_contains_ci(classes, classes_end, "caption");
+        if (caption && !self_closing) {
+            writer_newline(writer);
+            writer->caption_used = 0;
+            if (writer->caption) writer->caption[0] = 0;
+            writer->caption_pending_space = false;
+            writer->caption_depth = 1;
+            return;
+        }
+    }
     if (g_footnote_depth > 0) {
         if (closing) --g_footnote_depth;
         else if (!self_closing) ++g_footnote_depth;
         return;
+    }
+    if (!closing && *skip_depth == 0 &&
+        (strcmp(name, "img") == 0 || strcmp(name, "image") == 0))
+        writer_image(writer, tag, tag_end);
+    if (!closing && *skip_depth == 0) {
+        static char attribute_note[EPUB_NOTE_TEXT_LIMIT + 1];
+        if (extract_attribute(tag, tag_end, "data-wr-footernote",
+                              attribute_note, sizeof(attribute_note)) &&
+            attribute_note[0]) {
+            static const char prefix[] = "[注] ";
+            const size_t prefix_size = sizeof(prefix) - 1;
+            size_t length = strlen(attribute_note);
+            length = min(length, EPUB_NOTE_TEXT_LIMIT - prefix_size);
+            memmove(attribute_note + prefix_size, attribute_note, length);
+            memcpy(attribute_note, prefix, prefix_size);
+            length += prefix_size;
+            attribute_note[length] = 0;
+            const NoteDef note = {{0}, attribute_note, (uint16_t)length};
+            ++g_last_note_refs;
+            ++g_last_note_matches;
+            writer_note(writer, &note);
+        }
     }
     bool known_note_target = false;
     char element_href[8] = {};
@@ -1976,6 +2097,98 @@ void collect_cross_notes_from_html(const char* resource_path,
                                                 sizeof(href));
         const bool semantic_target = tag_is_note_target(p, tag_end);
         const bool named_element = element_name(p, tag_end, name, sizeof(name));
+
+        // Older Calibre/KF8 conversions can put every endnote in one large
+        // paragraph.  Each definition starts with a target such as
+        //   <br id="filepos359245"><a href="chapter.html#filepos1472">[1]</a>
+        // and runs until the next identified <br>.  Recognize this while
+        // walking the tags already in memory so it adds no extra file pass.
+        const bool legacy_filepos_target = has_id && !has_href &&
+            named_element && strcmp(name, "br") == 0 &&
+            strncasecmp(id, "filepos", 7) == 0 &&
+            isdigit((unsigned char)id[7]);
+        if (legacy_filepos_target) {
+            const char* anchor = tag_end + 1;
+            while (*anchor && isspace((unsigned char)*anchor)) ++anchor;
+            const char* anchor_tag_end = *anchor == '<' ? strchr(anchor, '>')
+                                                       : nullptr;
+            char anchor_name[24] = {};
+            char backlink[384] = {};
+            if (anchor_tag_end &&
+                element_name(anchor, anchor_tag_end, anchor_name,
+                             sizeof(anchor_name)) &&
+                strcmp(anchor_name, "a") == 0 &&
+                extract_attribute(anchor, anchor_tag_end, "href", backlink,
+                                  sizeof(backlink))) {
+                const char* anchor_close = strcasestr(anchor_tag_end + 1,
+                                                       "</a");
+                const char* anchor_close_end = anchor_close
+                    ? strchr(anchor_close, '>') : nullptr;
+                bool numbered_backlink = false;
+                if (anchor_close) {
+                    for (const char* q = anchor_tag_end + 1;
+                         q < anchor_close; ++q) {
+                        if (isdigit((unsigned char)*q)) {
+                            numbered_backlink = true;
+                            break;
+                        }
+                    }
+                }
+
+                char backlink_resource[512] = {};
+                const bool resolved_backlink = resolve_resource_path(
+                    resource_path, backlink, backlink_resource,
+                    sizeof(backlink_resource));
+                const bool separate_note_page = resolved_backlink &&
+                    strcasecmp(backlink_resource, resource_path) != 0;
+                if (anchor_close_end && numbered_backlink &&
+                    resolved_backlink) {
+                    const char* note_end = nullptr;
+                    const char* scan = anchor_close_end + 1;
+                    while ((scan = strchr(scan, '<')) != nullptr) {
+                        const char* scan_end = strchr(scan, '>');
+                        if (!scan_end) break;
+                        const char* marker = scan + 1;
+                        while (marker < scan_end &&
+                               isspace((unsigned char)*marker)) ++marker;
+                        const bool scan_closing = marker < scan_end &&
+                                                  *marker == '/';
+                        char scan_name[24] = {};
+                        if (element_name(scan, scan_end, scan_name,
+                                         sizeof(scan_name))) {
+                            if (scan_closing && strcmp(scan_name, "p") == 0) {
+                                note_end = scan;
+                                break;
+                            }
+                            char next_id[96] = {};
+                            if (!scan_closing &&
+                                strcmp(scan_name, "br") == 0 &&
+                                extract_attribute(scan, scan_end, "id",
+                                                  next_id,
+                                                  sizeof(next_id)) &&
+                                strncasecmp(next_id, "filepos", 7) == 0 &&
+                                isdigit((unsigned char)next_id[7])) {
+                                note_end = scan;
+                                break;
+                            }
+                        }
+                        scan = scan_end + 1;
+                    }
+                    if (note_end && note_end > anchor_close_end + 1) {
+                        // Include the backlink anchor in the extraction range.
+                        // strip_note_text() removes the link itself but keeps
+                        // its visible number as a normalized leading label,
+                        // e.g. "[21] 恩格斯在1884年版上……".
+                        add_cross_note(resource_path, id,
+                                       anchor, note_end,
+                                       separate_note_page);
+                        p = note_end;
+                        continue;
+                    }
+                }
+            }
+        }
+
         const bool collection_item = semantic_collection && has_id &&
             (strcmp(name, "li") == 0 || strcmp(name, "aside") == 0);
         const bool possible_target = !has_href && named_element &&
@@ -2273,10 +2486,13 @@ bool append_xhtml_text(const char* input_path, FILE* output) {
     writer.buffer_capacity = 4096;
     writer.buffer = (uint8_t*)epub_alloc(writer.buffer_capacity);
     if (!writer.buffer) writer.buffer_capacity = 0;
+    writer.caption_capacity = EPUB_CAPTION_TEXT_LIMIT + 1;
+    writer.caption = (char*)epub_alloc(writer.caption_capacity);
+    if (!writer.caption) writer.caption_capacity = 0;
     bool in_tag = false;
     bool in_entity = false;
     int skip_depth = 0;
-    char tag[256];
+    static char tag[4096];
     size_t tag_len = 0;
     char entity[32];
     size_t entity_len = 0;
@@ -2331,6 +2547,10 @@ bool append_xhtml_text(const char* input_path, FILE* output) {
             }
         }
     }
+    if (writer.caption_depth > 0) {
+        writer.caption_depth = 0;
+        writer_caption(&writer);
+    }
     writer_newline(&writer);
     writer_newline(&writer);
     writer_flush(&writer);
@@ -2348,6 +2568,7 @@ bool append_xhtml_text(const char* input_path, FILE* output) {
     }
     g_decoration_depth = 0;
     free(writer.buffer);
+    free(writer.caption);
     fclose(input);
     clear_note_defs(g_notes, g_note_count);
     g_notes = nullptr;
@@ -2741,6 +2962,7 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
                            const char* image_path, const char* style_path,
                            const struct stat& source) {
     const uint32_t build_start = millis();
+    g_build_cover_resource[0] = 0;
     clear_build_styles();
     clear_css_rules();
     char container_path[512], opf_path[512], chapter_temp[512], chapter_text[512], text_temp[512];
@@ -2802,6 +3024,9 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
     char cover_resource[512] = {};
     extract_cover(zip, container_path, opf, manifest, manifest_count, cache_dir,
                   cover_resource, sizeof(cover_resource));
+    strncpy(g_build_cover_resource, cover_resource,
+            sizeof(g_build_cover_resource) - 1);
+    g_build_cover_resource[sizeof(g_build_cover_resource) - 1] = 0;
     Serial.printf("EPUB: timing cover-extract=%lums\n",
                   (unsigned long)(millis() - phase_start));
 
@@ -3134,6 +3359,9 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
 
 } // namespace
 
+bool draw_epub_inline_image(const char* resource, int x, int y,
+                            int width, int height);
+
 void reader_epub_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
     g_epub_disp = &disp;
     reader_txt_init(disp, x, y, max_w, line_h);
@@ -3161,6 +3389,11 @@ bool reader_epub_open(const char* epub_path) {
     char cache_dir[512], meta_path[512], index_path[512];
     snprintf(cache_dir, sizeof(cache_dir), "/sdcard/temp/reader/%s/epub",
              g_storage_id);
+    strncpy(g_epub_source_path, epub_path, sizeof(g_epub_source_path) - 1);
+    g_epub_source_path[sizeof(g_epub_source_path) - 1] = 0;
+    strncpy(g_inline_cache_dir, cache_dir, sizeof(g_inline_cache_dir) - 1);
+    g_inline_cache_dir[sizeof(g_inline_cache_dir) - 1] = 0;
+    memset(g_inline_slot_resource, 0, sizeof(g_inline_slot_resource));
     snprintf(g_cache_text_path, sizeof(g_cache_text_path), "%s/book.txt",
              cache_dir);
     snprintf(meta_path, sizeof(meta_path), "%s/source.meta", cache_dir);
@@ -3256,12 +3489,11 @@ bool reader_epub_open(const char* epub_path) {
     }
     reader_txt_set_external_page_callbacks(is_epub_image_page,
                                            draw_epub_image_page);
+    reader_txt_set_inline_image_callback(draw_epub_inline_image);
 
     // A new book opens on its cover. Persistent restoration happens in the
     // document layer after the disposable caches have been loaded.
     g_on_cover = g_cover_path[0] && reader_txt_current_page() == 0;
-    strncpy(g_epub_source_path, epub_path, sizeof(g_epub_source_path) - 1);
-    g_epub_source_path[sizeof(g_epub_source_path) - 1] = 0;
     Serial.printf("EPUB: mapped %d chapters, toc=%d, images=%d, cover=%s\n",
                   g_chapter_count, g_toc_count, g_image_count,
                   g_cover_path[0] ? "yes" : "no");
@@ -3272,6 +3504,7 @@ bool reader_epub_open(const char* epub_path) {
 
 void reader_epub_close() {
     reader_txt_set_external_page_callbacks(nullptr, nullptr);
+    reader_txt_set_inline_image_callback(nullptr);
     reader_txt_set_style_spans(nullptr, 0);
     reader_txt_set_decoration_spans(nullptr, 0);
     reader_txt_close();
@@ -3304,6 +3537,8 @@ void reader_epub_close() {
     g_style_path[0] = 0;
     g_cover_path[0] = 0;
     g_epub_source_path[0] = 0;
+    g_inline_cache_dir[0] = 0;
+    memset(g_inline_slot_resource, 0, sizeof(g_inline_slot_resource));
 }
 
 bool reader_epub_rebuild_index() {
@@ -3358,6 +3593,11 @@ void reader_epub_render() {
     if (g_on_cover) draw_cover();
     else if (!draw_epub_image_page(reader_txt_current_page())) reader_txt_render();
 }
+void reader_epub_render_screenshot() {
+    if (g_on_cover) draw_cover();
+    else if (!draw_epub_image_page(reader_txt_current_page()))
+        reader_txt_render_screenshot();
+}
 void reader_epub_show_current() { if (g_on_cover) show_cover(); else reader_txt_show_current(); }
 void reader_epub_pre_render() { if (!g_on_cover) reader_txt_pre_render(); }
 void reader_epub_save_progress() { reader_txt_save_page(); write_epub_position(); }
@@ -3395,8 +3635,142 @@ uint32_t reader_epub_current_offset() {
 }
 
 uint32_t reader_epub_position_flags() {
-    return g_on_cover ? 1U : 0U;
+    return g_on_cover ? 1U
+                      : ((uint32_t)reader_txt_current_note_offset() << 1);
 }
+
+bool draw_epub_inline_image(const char* resource, int x, int y,
+                            int width, int height) {
+    if (!resource || !resource[0] || !g_epub_disp ||
+        !g_epub_source_path[0] || !g_inline_cache_dir[0]) return false;
+    const uint32_t hash = css_path_hash(resource);
+    const int slot = (int)(hash % 16U);
+    const char* ext = strrchr(resource, '.');
+    const bool png = ext && strcasecmp(ext, ".png") == 0;
+    char path[544] = {};
+    snprintf(path, sizeof(path), "%s/inline-%02d.%s",
+             g_inline_cache_dir, slot, png ? "png" : "jpg");
+    struct stat cached = {};
+    if (strcmp(g_inline_slot_resource[slot], resource) != 0 ||
+        stat(path, &cached) != 0 || !S_ISREG(cached.st_mode)) {
+        img_clear_caches(path, false);
+        remove(path);
+        EpubZipArchive zip;
+        if (!zip.open(g_epub_source_path) ||
+            !zip.extract_to_file(resource, path)) return false;
+        strncpy(g_inline_slot_resource[slot], resource,
+                sizeof(g_inline_slot_resource[slot]) - 1);
+        g_inline_slot_resource[slot]
+            [sizeof(g_inline_slot_resource[slot]) - 1] = 0;
+    }
+    image_set_apply(path, 90,
+                    app_settings_gallery_default_linear_gray(), true,
+                    app_settings_gallery_floyd_steinberg());
+    img_set_cache_variant("epub-inline");
+    img_set_max_upscale(3);
+    img_set_target_rect(x, y, width, height);
+    const bool ok = png ? img_show_png_cached(*g_epub_disp, path)
+                        : img_show_jpg_cached(*g_epub_disp, path);
+    img_clear_target_rect();
+    img_set_max_upscale(0);
+    img_set_cache_variant(nullptr);
+    img_set_force_linear_gray(false);
+    img_set_floyd_steinberg(false);
+    return ok;
+}
+
+namespace {
+
+void writer_caption(TextWriter* writer) {
+    if (!writer || !writer->caption || writer->caption_used == 0) return;
+    const uint16_t length = (uint16_t)min(writer->caption_used,
+                                         (size_t)EPUB_CAPTION_TEXT_LIMIT);
+    const uint8_t header[5] = {0x1a, 'C', 'P',
+        (uint8_t)(length & 0xff), (uint8_t)(length >> 8)};
+    writer->pending_space = false;
+    writer->pending_segment_break = false;
+    writer_raw_bytes(writer, (const char*)header, sizeof(header));
+    writer_raw_bytes(writer, writer->caption, length);
+    writer->have_text = true;
+    writer->trailing_newlines = 0;
+    writer->caption_used = 0;
+    writer->caption[0] = 0;
+    writer->caption_pending_space = false;
+}
+
+int attribute_pixels(const char* value) {
+    if (!value) return 0;
+    while (*value && !isdigit((unsigned char)*value)) ++value;
+    return *value ? atoi(value) : 0;
+}
+
+void writer_image(TextWriter* writer, const char* tag,
+                  const char* tag_end) {
+    char href[512] = {};
+    if (!extract_attribute(tag, tag_end, "src", href, sizeof(href)) &&
+        !extract_attribute(tag, tag_end, "xlink:href", href, sizeof(href)))
+        return;
+    char resource[512] = {};
+    if (!resolve_resource_path(g_current_xhtml_path, href, resource,
+                               sizeof(resource))) return;
+    // The reader already presents the package cover as its own leading page.
+    // Suppress the common cover.xhtml spine wrapper so it is not shown twice.
+    if (g_build_cover_resource[0] &&
+        strcmp(resource, g_build_cover_resource) == 0) return;
+
+    char width_value[64] = {}, height_value[64] = {}, ratio_value[64] = {};
+    char style[256] = {};
+    extract_attribute(tag, tag_end, "width", width_value,
+                      sizeof(width_value));
+    extract_attribute(tag, tag_end, "height", height_value,
+                      sizeof(height_value));
+    if (!width_value[0])
+        extract_attribute(tag, tag_end, "data-w", width_value,
+                          sizeof(width_value));
+    extract_attribute(tag, tag_end, "data-ratio", ratio_value,
+                      sizeof(ratio_value));
+    extract_attribute(tag, tag_end, "style", style, sizeof(style));
+    int source_w = attribute_pixels(width_value);
+    int source_h = attribute_pixels(height_value);
+    if (source_w <= 0 && style[0]) {
+        const char* value = strcasestr(style, "width");
+        if (value) source_w = attribute_pixels(value + 5);
+    }
+    if (source_h <= 0 && style[0]) {
+        const char* value = strcasestr(style, "height");
+        if (value) source_h = attribute_pixels(value + 6);
+    }
+    if (source_w > 0 && source_h <= 0 && ratio_value[0]) {
+        const float ratio = strtof(ratio_value, nullptr);
+        if (ratio > 0.0f) source_h = max(1, (int)(source_w * ratio + 0.5f));
+    }
+    // Chapter-heading banners commonly omit dimensions. Their deliberately
+    // shallow fallback keeps them banner-like; other unknowns use 4:3.
+    if (source_w <= 0 || source_h <= 0) {
+        const bool heading_image = range_contains_ci(tag, tag_end, "heading") ||
+            range_contains_ci(tag, tag_end, "chapter") ||
+            (g_block_depth > 0 &&
+             g_block_stack[g_block_depth - 1].tag[0] == 'h');
+        source_w = 1000;
+        source_h = heading_image ? 74 : 750;
+    }
+    source_w = min(65535, max(1, source_w));
+    source_h = min(65535, max(1, source_h));
+    const size_t path_size = min(strlen(resource), (size_t)65535);
+    const uint8_t header[10] = {0x1b, 'I', 'M',
+        (uint8_t)(source_w & 0xff), (uint8_t)(source_w >> 8),
+        (uint8_t)(source_h & 0xff), (uint8_t)(source_h >> 8),
+        (uint8_t)(path_size & 0xff), (uint8_t)(path_size >> 8), 0};
+    writer_newline(writer);
+    writer->pending_space = false;
+    writer->pending_segment_break = false;
+    writer_raw_bytes(writer, (const char*)header, sizeof(header));
+    writer_raw_bytes(writer, resource, path_size);
+    writer->have_text = true;
+    writer->trailing_newlines = 0;
+}
+
+} // namespace
 
 bool reader_epub_restore_location(uint32_t offset, uint32_t flags) {
     if ((flags & 1U) && g_cover_path[0]) {
@@ -3404,7 +3778,7 @@ bool reader_epub_restore_location(uint32_t offset, uint32_t flags) {
         return true;
     }
     g_on_cover = false;
-    return reader_txt_restore_offset(offset);
+    return reader_txt_restore_position(offset, (uint16_t)(flags >> 1));
 }
 
 bool reader_epub_jump_location(uint32_t offset, uint32_t flags) {
@@ -3415,12 +3789,13 @@ bool reader_epub_jump_location(uint32_t offset, uint32_t flags) {
         return true;
     }
     g_on_cover = false;
-    return reader_txt_jump_offset(offset);
+    return reader_txt_jump_position(offset, (uint16_t)(flags >> 1));
 }
 
 int reader_epub_page_for_location(uint32_t offset, uint32_t flags) {
     if ((flags & 1U) && g_cover_path[0]) return 0;
-    const int page = reader_txt_page_for_offset(offset);
+    const int page = reader_txt_page_for_position(
+        offset, (uint16_t)(flags >> 1));
     return page < 0 ? -1 : page + (g_cover_path[0] ? 1 : 0);
 }
 

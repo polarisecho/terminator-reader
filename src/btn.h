@@ -11,6 +11,10 @@
 #define SD_CD_PCA_PIN        15
 #define SD_CD_INSERTED_LEVEL 0
 
+// PCF8563 open-drain INT is cascaded through PCA9535 P1.6.
+#define RTC_INT_PCA_PIN       14
+#define RTC_INT_ACTIVE_LEVEL  0
+
 
 int bbepI2CInit(uint8_t sda, uint8_t scl, int bb);
 void bbepPCA9535PinMode(uint8_t pin, uint8_t mode);
@@ -19,6 +23,8 @@ uint8_t bbepPCA9535DigitalRead(uint8_t pin);
 
 
 void t2_btn_init();
+uint8_t t2_pca9535_read_port0();
+uint8_t t2_pca9535_read_port1();
 uint8_t t2_btnReadAll();
 bool t2_sd_card_present();
 void t2_btn_capture_begin();

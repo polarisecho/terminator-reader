@@ -2,6 +2,8 @@
 
 #include "app_reader_epub.h"
 #include "app_reader_txt.h"
+#include "epub_metadata.h"
+#include "loading_ui.h"
 #include "reader_storage.h"
 #include "sysmode.h"
 #include "FastEPD.h"
@@ -127,6 +129,8 @@ const ReaderBackend kEpubBackend = {
 const ReaderBackend* g_backend = nullptr;
 ReaderDocumentType g_type = READER_DOCUMENT_NONE;
 char g_document_name[512] = {};
+char g_document_filename[256] = {};
+char g_document_title[256] = {};
 char g_book_id[17] = {};
 ReaderPersistentState g_state = {};
 uint64_t g_total_reading_seconds = 0;
@@ -137,6 +141,11 @@ uint64_t g_session_started_rtc = 0;
 uint64_t g_session_excluded_seconds = 0;
 uint64_t g_inactive_started_rtc = 0;
 uint32_t g_page_changes_since_save = 0;
+bool g_daily_enabled = false;
+uint64_t g_daily_checkpoint_rtc = 0;
+
+constexpr uint64_t MIN_DAILY_TIMESTAMP = 946684800ULL; // 2000-01-01
+constexpr uint64_t DAILY_BOUNDARY_OFFSET = 5ULL * 3600ULL;
 
 const ReaderBackend* backend_for(ReaderDocumentType type) {
     switch (type) {
@@ -159,6 +168,46 @@ uint64_t reading_clock_seconds() {
     return sysmode_rtc_timestamp();
 }
 
+bool valid_daily_timestamp(uint64_t timestamp) {
+    return timestamp >= MIN_DAILY_TIMESTAMP;
+}
+
+uint32_t reading_day_number(uint64_t timestamp) {
+    return static_cast<uint32_t>(
+        (timestamp - DAILY_BOUNDARY_OFFSET) / 86400ULL);
+}
+
+void commit_daily_until(uint64_t now) {
+    if (!g_daily_enabled || !g_reading_active ||
+        !valid_daily_timestamp(g_daily_checkpoint_rtc)) return;
+    if (!valid_daily_timestamp(now) || now <= g_daily_checkpoint_rtc) {
+        // An invalid/backward RTC interval is never written. If the clock has
+        // become valid again, start a fresh interval from the new value.
+        g_daily_checkpoint_rtc = valid_daily_timestamp(now) ? now : 0;
+        return;
+    }
+
+    uint64_t cursor = g_daily_checkpoint_rtc;
+    while (cursor < now) {
+        const uint32_t day = reading_day_number(cursor);
+        const uint64_t next_boundary =
+            (static_cast<uint64_t>(day) + 1ULL) * 86400ULL +
+            DAILY_BOUNDARY_OFFSET;
+        const uint64_t end = min(now, next_boundary);
+        if (!reader_storage_daily_add(g_book_id, day, end - cursor,
+                                      g_document_title,
+                                      g_document_filename)) {
+            Serial.printf("reader-daily: save failed day=%lu id=%s\n",
+                          static_cast<unsigned long>(day), g_book_id);
+            return;
+        }
+        cursor = end;
+        // Advance after every successful slice so a failure after a 05:00
+        // boundary cannot duplicate the earlier day's already-saved time.
+        g_daily_checkpoint_rtc = cursor;
+    }
+}
+
 uint64_t session_reading_seconds(uint64_t now) {
     if (g_session_started_rtc == 0 || now < g_session_started_rtc)
         return g_open_reading_seconds;
@@ -178,6 +227,7 @@ void resume_reading_at(uint64_t now) {
     if (g_session_started_rtc == 0) {
         g_session_started_rtc = now;
         g_reading_active = true;
+        g_daily_checkpoint_rtc = valid_daily_timestamp(now) ? now : 0;
         return;
     }
     if (!g_reading_active && g_inactive_started_rtc != 0 &&
@@ -186,6 +236,7 @@ void resume_reading_at(uint64_t now) {
     }
     g_inactive_started_rtc = 0;
     g_reading_active = true;
+    g_daily_checkpoint_rtc = valid_daily_timestamp(now) ? now : 0;
 }
 
 bool save_state_internal(const char* reason) {
@@ -212,6 +263,7 @@ bool save_state_internal(const char* reason) {
                                         session_added)) {
         Serial.println("reader-state: global time save failed");
     }
+    commit_daily_until(reading_clock_seconds());
     g_page_changes_since_save = 0;
     return true;
 }
@@ -261,10 +313,23 @@ bool reader_document_open(FASTEPD& disp, const char* path,
 
     const char* name = strrchr(path, '/');
     name = name ? name + 1 : path;
+    strncpy(g_document_filename, name, sizeof(g_document_filename) - 1);
+    g_document_filename[sizeof(g_document_filename) - 1] = 0;
     strncpy(g_document_name, name, sizeof(g_document_name) - 1);
     g_document_name[sizeof(g_document_name) - 1] = 0;
     char* extension = strrchr(g_document_name, '.');
     if (extension) *extension = 0;
+    strncpy(g_document_title, g_document_name,
+            sizeof(g_document_title) - 1);
+    g_document_title[sizeof(g_document_title) - 1] = 0;
+    if (type == READER_DOCUMENT_EPUB && !reader_storage_is_secondary()) {
+        EpubMetadata metadata = {};
+        if (epub_metadata_read(path, &metadata) && metadata.title[0]) {
+            strncpy(g_document_title, metadata.title,
+                    sizeof(g_document_title) - 1);
+            g_document_title[sizeof(g_document_title) - 1] = 0;
+        }
+    }
 
     backend->init(disp, viewport.x, viewport.y, viewport.max_width,
                   viewport.line_height);
@@ -272,6 +337,8 @@ bool reader_document_open(FASTEPD& disp, const char* path,
     if (!backend->open(path)) {
         backend->close();
         g_document_name[0] = 0;
+        g_document_filename[0] = 0;
+        g_document_title[0] = 0;
         g_book_id[0] = 0;
         return false;
     }
@@ -295,6 +362,8 @@ bool reader_document_open(FASTEPD& disp, const char* path,
     g_session_excluded_seconds = 0;
     g_inactive_started_rtc = 0;
     g_page_changes_since_save = 0;
+    g_daily_enabled = !reader_storage_is_secondary();
+    g_daily_checkpoint_rtc = 0;
     // Parsing and the first display update are not reading time. The app shell
     // starts the active interval once the first page is physically visible.
     g_reading_active = false;
@@ -313,12 +382,16 @@ void reader_document_close() {
     g_backend = nullptr;
     g_type = READER_DOCUMENT_NONE;
     g_document_name[0] = 0;
+    g_document_filename[0] = 0;
+    g_document_title[0] = 0;
     g_book_id[0] = 0;
     g_open_reading_seconds = 0;
     g_session_started_rtc = 0;
     g_session_excluded_seconds = 0;
     g_inactive_started_rtc = 0;
     g_page_changes_since_save = 0;
+    g_daily_enabled = false;
+    g_daily_checkpoint_rtc = 0;
 }
 
 bool reader_document_is_open() { return g_backend != nullptr; }
@@ -328,21 +401,27 @@ const char* reader_document_name() { return g_document_name; }
 void reader_document_next_page() {
     if (!g_backend) return;
     const int before = g_backend->current_page();
+    loading_ui_suppress_led(true);
     g_backend->next_page();
+    loading_ui_suppress_led(false);
     note_navigation(page_distance(before, g_backend->current_page()));
 }
 
 void reader_document_prev_page() {
     if (!g_backend) return;
     const int before = g_backend->current_page();
+    loading_ui_suppress_led(true);
     g_backend->prev_page();
+    loading_ui_suppress_led(false);
     note_navigation(page_distance(before, g_backend->current_page()));
 }
 
 void reader_document_move_pages(int delta) {
     if (!g_backend) return;
     const int before = g_backend->current_page();
+    loading_ui_suppress_led(true);
     g_backend->move_pages(delta);
+    loading_ui_suppress_led(false);
     note_navigation(page_distance(before, g_backend->current_page()));
 }
 
@@ -355,7 +434,9 @@ int reader_document_current_chapter() {
 bool reader_document_move_chapters(int delta) {
     if (!g_backend) return false;
     const int before = g_backend->current_page();
+    loading_ui_suppress_led(true);
     const bool moved = g_backend->move_chapters(delta);
+    loading_ui_suppress_led(false);
     if (moved) note_navigation(page_distance(before, g_backend->current_page()));
     return moved;
 }
@@ -376,12 +457,19 @@ int reader_document_current_toc() {
 bool reader_document_toc_jump(int index) {
     if (!g_backend) return false;
     const int before = g_backend->current_page();
+    loading_ui_suppress_led(true);
     const bool moved = g_backend->toc_jump(index);
+    loading_ui_suppress_led(false);
     if (moved) note_navigation(page_distance(before, g_backend->current_page()));
     return moved;
 }
 
 void reader_document_render() { if (g_backend) g_backend->render(); }
+void reader_document_render_screenshot() {
+    if (!g_backend) return;
+    if (g_type == READER_DOCUMENT_EPUB) reader_epub_render_screenshot();
+    else reader_txt_render_screenshot();
+}
 void reader_document_show_current() { if (g_backend) g_backend->show_current(); }
 void reader_document_pre_render() { if (g_backend) g_backend->pre_render(); }
 
@@ -404,9 +492,11 @@ void reader_document_set_reading_active(bool active) {
     const uint64_t now = reading_clock_seconds();
     if (!active) {
         if (g_reading_active) {
+            commit_daily_until(now);
             g_inactive_started_rtc = now;
         }
         g_reading_active = false;
+        g_daily_checkpoint_rtc = 0;
         return;
     }
     if (!g_backend) return;
@@ -459,8 +549,13 @@ bool reader_document_bookmark_jump(int slot) {
     if (!g_backend || slot < 0 || slot >= READER_BOOKMARK_COUNT ||
         g_state.bookmark_offsets[slot] == BOOKMARK_EMPTY) return false;
     const int before = g_backend->current_page();
+    loading_ui_suppress_led(true);
     if (!g_backend->jump_location(g_state.bookmark_offsets[slot],
-                                  g_state.bookmark_flags[slot])) return false;
+                                  g_state.bookmark_flags[slot])) {
+        loading_ui_suppress_led(false);
+        return false;
+    }
+    loading_ui_suppress_led(false);
     note_navigation(page_distance(before, g_backend->current_page()));
     save_state_internal("bookmark-jump");
     return true;

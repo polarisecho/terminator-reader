@@ -16,6 +16,9 @@ enum LoadingUiKind {
 void loading_ui_init(FASTEPD& disp);
 void loading_ui_set_default_name(const char* name);
 void loading_ui_begin();
+// Temporarily suppress only the indicator LED. Loading overlays and nested
+// loading-state bookkeeping continue to work normally.
+void loading_ui_suppress_led(bool suppressed);
 void loading_ui_promote(LoadingUiKind kind, const char* name = nullptr);
 void loading_ui_poll();
 void loading_ui_end();

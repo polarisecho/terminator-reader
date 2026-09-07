@@ -20,6 +20,10 @@ void img_set_floyd_steinberg(bool enabled);
 // Scale small images up as well as large images down, preserving aspect ratio.
 void img_set_force_fullscreen(bool enabled);
 
+// Limit enlargement after aspect fitting. 0 means unlimited, 1 means native
+// size only, and 3 allows at most three destination pixels per source pixel.
+void img_set_max_upscale(int factor);
+
 // Restrict aspect-fit rendering to a logical screen rectangle. This is used
 // by small 4bpp UI previews; clear it after drawing.
 void img_set_target_rect(int x, int y, int width, int height);

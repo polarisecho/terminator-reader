@@ -34,6 +34,7 @@ void t2_btn_init()
     bbepPCA9535PinMode(11, INPUT); // BTN3
     bbepPCA9535PinMode(12, INPUT); // BTN2
     bbepPCA9535PinMode(13, INPUT); // BTN1      按照电路图B号，顺序待定
+    bbepPCA9535PinMode(RTC_INT_PCA_PIN, INPUT); // PCF8563 INT, PCA9535 P1.6
     bbepPCA9535PinMode(SD_CD_PCA_PIN, INPUT); // SD-CD, PCA9535 P1.7
     bbepPCA9535PinMode(9, OUTPUT); //指示灯，低有效
     LED_ON;
@@ -48,12 +49,21 @@ uint8_t btnRead(uint8_t btn)
     return bbepPCA9535DigitalRead(pin);
 }
 
+static uint8_t read_pca9535_input_port(uint8_t port)
+{
+    uint8_t value = 0xFF;
+    bbepI2CReadRegister(0x20, port, &value, 1);
+    return value;
+}
+
+uint8_t t2_pca9535_read_port0() { return read_pca9535_input_port(0); }
+uint8_t t2_pca9535_read_port1() { return read_pca9535_input_port(1); }
+
 uint8_t t2_btnReadAll()
 {
-    // All four buttons are PCA9535 P1.2..P1.5. Read the input register once;
-    // this is much cheaper than four separate I2C transactions.
-    uint8_t port1 = 0xFF;
-    bbepI2CReadRegister(0x20, 1, &port1, 1);
+    // All four buttons are PCA9535 P1.2..P1.5. Reading the whole port also
+    // acknowledges any cascaded RTC/SD input-change interrupt on this bank.
+    const uint8_t port1 = t2_pca9535_read_port1();
     return (port1 >> 2) & 0x0F;
 }
 

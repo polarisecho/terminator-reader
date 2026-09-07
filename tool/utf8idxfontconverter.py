@@ -11,21 +11,31 @@ DEFAULT_COMBINED_NAME = "default_font_80"
 DEFAULT_FONT_SIZES = (40, 60, 80, 100)
 GENERAL_STANDARD_CHINESE = os.path.join(TOOL_DIR, "general_standard_chinese_bmp.txt")
 READER_EXTRA_SYMBOLS = os.path.join(TOOL_DIR, "reader_extra_symbols.txt")
+LATIN_FONT = "zilla-slab.light.ttf"
+LATIN_FALLBACK = "cour.ttf"
+FONT_INDEX_VERSION = 0x0300
 
 # Jobs: list of dicts with ranges/font/fallback/name/height. Add more as needed.
 FONT_JOBS = [
 	{
 		"name": "default_font_80",
-		"ranges": "00-FF",
+		"ranges": "30-39",
 		"font": "cour.ttf",
 		"fallback": "cour.ttf",
 		"height": 80,
 	},
 	{
 		"name": "default_font_80",
+		"ranges": "00-FF",
+		"font": LATIN_FONT,
+		"fallback": LATIN_FALLBACK,
+		"height": 80,
+	},
+	{
+		"name": "default_font_80",
 		"ranges": "0100-024F",
-		"font": "cour.ttf",
-		"fallback": "cour.ttf",
+		"font": LATIN_FONT,
+		"fallback": LATIN_FALLBACK,
 		"height": 80,
 	},
 	{
@@ -38,15 +48,15 @@ FONT_JOBS = [
 	{
 		"name": "default_font_50",
 		"ranges": "2000-206F",
-		"font": "cour.ttf",
-		"fallback": "cour.ttf",
+		"font": LATIN_FONT,
+		"fallback": LATIN_FALLBACK,
 		"height": 80,
 	},
 	{
 		"name": "default_font_50",
 		"ranges": "20A0-20CF",
-		"font": "cour.ttf",
-		"fallback": "cour.ttf",
+		"font": LATIN_FONT,
+		"fallback": LATIN_FALLBACK,
 		"height": 80,
 	},
 
@@ -242,6 +252,19 @@ def font_has_codepoint(font: ImageFont.FreeTypeFont, cp: int):
 	return cp in getattr(font, "supported_codepoints", ())
 
 
+def measure_advance(font: ImageFont.FreeTypeFont, fallback_font: ImageFont.FreeTypeFont, cp: int) -> int:
+	"""Measure a logical advance even when a blank glyph has no bitmap."""
+	if not font_has_codepoint(font, cp):
+		if fallback_font is None or not font_has_codepoint(fallback_font, cp):
+			return 0
+		font = fallback_font
+	ch = chr(cp)
+	try:
+		return clamp_u8(int(round(font.getlength(ch))), "advance_width")
+	except Exception:
+		return clamp_u8(font.getsize(ch)[0], "advance_width")
+
+
 def pack_4bpp(img: Image.Image) -> bytes:
 	w, h = img.size
 	if hasattr(img, "get_flattened_data"):
@@ -361,6 +384,9 @@ def build(font_path: str, fallback_path: str, name: str, ranges_text: str, heigh
 				max_glyph_height = gh
 	if 0 < max_glyph_height < height:
 		height = max_glyph_height
+		font = load_font(font_path, height)
+		if fallback_path:
+			fallback_font = load_font(fallback_path, height)
 
 	if auto_split:
 		auto_ranges = []
@@ -397,7 +423,11 @@ def build(font_path: str, fallback_path: str, name: str, ranges_text: str, heigh
 		glyph_infos.append(struct.pack("<HIBBBB", cp, len(data_blob), gw, ox, oy, adv))
 		data_blob.extend(data)
 		printed += 1
-	header = struct.pack("<HHHH", 0x0200, len(glyph_infos), height, 4)
+	space_advance = measure_advance(font, fallback_font, 0x20)
+	if not space_advance:
+		space_advance = max(1, height // 2)
+	header = struct.pack("<HHHHH", FONT_INDEX_VERSION, len(glyph_infos), height, 4,
+		space_advance)
 
 	fdx_path = os.path.join(out_dir, f"{name}.fdx")
 	fnt_path = os.path.join(out_dir, f"{name}.fnt")
@@ -513,7 +543,12 @@ def build_jobs_combined(jobs, out_dir: str, auto_split: bool, dump_ranges: bool)
 		glyph_infos.append(struct.pack("<HIBBBB", cp, len(data_blob), gw, ox, oy, adv))
 		data_blob.extend(data)
 		printed += 1
-	header = struct.pack("<HHHH", 0x0200, len(glyph_infos), height, 4)
+	space_source = glyph_sources.get(0x20)
+	space_advance = measure_advance(*space_source, 0x20) if space_source else 0
+	if not space_advance:
+		space_advance = max(1, height // 2)
+	header = struct.pack("<HHHHH", FONT_INDEX_VERSION, len(glyph_infos), height, 4,
+		space_advance)
 
 	fdx_path = os.path.join(out_dir, f"{name}.fdx")
 	fnt_path = os.path.join(out_dir, f"{name}.fnt")

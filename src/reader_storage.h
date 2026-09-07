@@ -16,6 +16,17 @@ struct ReaderPersistentState {
     uint32_t bookmark_flags[READER_BOOKMARK_COUNT];
 };
 
+// One aggregated primary-shelf reading entry. A "day" changes at 05:00,
+// rather than midnight; day_number is the Unix civil-day number after applying
+// that offset.
+struct ReaderDailyRecord {
+    uint32_t day_number;
+    uint64_t reading_seconds;
+    char book_id[17];
+    char title[256];
+    char filename[256];
+};
+
 // Selects the persistent data namespace used by subsequent book operations.
 // Temporary render/index caches remain shared because they contain no shelf
 // membership and can be regenerated from the source book.
@@ -42,3 +53,12 @@ bool reader_storage_mark_opened(const char* book_id, uint64_t opened_at,
 
 uint64_t reader_storage_total_time_load();
 bool reader_storage_total_time_save(uint64_t seconds);
+
+// Daily history is deliberately primary-shelf only. Calls made while the S2
+// namespace is active are ignored.
+bool reader_storage_daily_add(const char* book_id, uint32_t day_number,
+                              uint64_t seconds, const char* title,
+                              const char* filename);
+// Loads the newest records first. The return value never exceeds capacity.
+size_t reader_storage_daily_load(ReaderDailyRecord* records,
+                                 size_t capacity);

@@ -14,6 +14,8 @@ FASTEPD* g_disp = nullptr;
 unsigned g_depth = 0;
 uint32_t g_led_changed_ms = 0;
 bool g_led_on = false;
+bool g_led_enabled = true;
+bool g_led_suppressed = false;
 bool g_page_shown = false;
 char g_default_name[256] = {};
 
@@ -113,9 +115,15 @@ void loading_ui_set_default_name(const char* name) {
 void loading_ui_begin() {
     if (g_depth++ != 0) return;
     g_page_shown = false;
-    g_led_on = true;
+    g_led_enabled = !g_led_suppressed;
+    g_led_on = g_led_enabled;
     g_led_changed_ms = millis();
-    LED_ON;
+    if (g_led_enabled) LED_ON;
+    else LED_OFF;
+}
+
+void loading_ui_suppress_led(bool suppressed) {
+    g_led_suppressed = suppressed;
 }
 
 void loading_ui_promote(LoadingUiKind kind, const char* name) {
@@ -129,7 +137,7 @@ void loading_ui_promote(LoadingUiKind kind, const char* name) {
 }
 
 void loading_ui_poll() {
-    if (g_depth == 0) return;
+    if (g_depth == 0 || !g_led_enabled) return;
     const uint32_t now = millis();
     if ((uint32_t)(now - g_led_changed_ms) < 500U) return;
     g_led_changed_ms = now;
@@ -142,6 +150,7 @@ void loading_ui_end() {
     if (g_depth == 0 || --g_depth != 0) return;
     LED_OFF;
     g_led_on = false;
+    g_led_enabled = true;
     g_default_name[0] = 0;
 }
 

@@ -41,6 +41,9 @@ void sysmode_format_footer_battery(char* out, size_t out_size, int mv);
 
 // Read HH:MM from the external PCF8563 RTC on demand.
 void sysmode_format_rtc_time(char* out, size_t out_size);
+// True when the external RTC reports a year before 2000. Used only by the
+// launcher warning; other date/time UI keeps its existing behavior.
+bool sysmode_rtc_needs_sync();
 // Seconds on a stable civil-time scale derived from the external RTC. Returns
 // zero when the RTC value is unavailable or invalid.
 uint64_t sysmode_rtc_timestamp();
@@ -48,6 +51,15 @@ uint64_t sysmode_rtc_timestamp();
 // phone browser used by the Wi-Fi configuration portal.
 bool sysmode_set_rtc_datetime(int year, int month, int day,
                               int hour, int minute, int second);
+
+// PCF8563 relative countdown wake source. The test configuration uses the
+// 1/60 Hz clock, so minutes must be in the hardware range 1..255.
+bool sysmode_rtc_timer_arm_minutes(uint8_t minutes);
+void sysmode_rtc_timer_cancel();
+uint8_t sysmode_rtc_interrupt_flags(); // bit 3=AF, bit 2=TF
+
+// Draw the final shutdown page and wait for the panel power-down tail.
+bool sysmode_show_deep_sleep_screen();
 
 // 测试开关：1 = 底栏始终反色；0 = 仅电量低于阈值时反色。
 #ifndef READER_LOW_BATTERY_FOOTER_TEST
@@ -78,6 +90,10 @@ void sysmode_draw_statusbar(FASTEPD& disp);
 
 // ── Shift 指示块局部刷新（画黑块/擦除 + partialUpdate，不触发全刷） ──
 void sysmode_refresh_shift_indicator(FASTEPD& disp);
+
+// Replace the reader's SHIFT footer label with a transient action label.
+// Passing an empty string erases the complete reserved indicator area.
+void sysmode_show_reader_action_indicator(FASTEPD& disp, const char* text);
 
 // ── 图标预留接口（通用，后续扩展复杂按键/状态图标） ──
 #define SYSMODE_MAX_ICONS 8

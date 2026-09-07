@@ -41,6 +41,9 @@ bool app_settings_enter();
 // Returns true when the settings root requests returning to the launcher.
 bool app_settings_back();
 void app_settings_poll();
+// Network-transfer and debug pages deliberately do not arm the deep-sleep
+// inactivity timer. Normal settings pages return false.
+bool app_settings_blocks_deep_sleep_timeout();
 
 ReaderFooterRightMode app_settings_footer_right_mode();
 ReaderFooterCenterMode app_settings_footer_center_mode();

@@ -762,6 +762,7 @@ bool EPDiyV7EinkPowerService(void *pBBEP)
         pState->powerDownLastPG = u8PG;
         const bool bRailsOff = (u8PG & 0xfa) == 0;
         const bool bTimedOut =
+            !bRailsOff &&
             (uint32_t)(now - pState->powerDownStartedMs) >= 200;
         if (bRailsOff || bTimedOut) {
             pState->powerDownFault = bTimedOut ? 1 : 0;
@@ -2124,8 +2125,8 @@ int bbepFullUpdate(FASTEPDSTATE *pState, int iClearMode, bool bKeepOn, BB_RECT *
             bbepClear(pState, BB_CLEAR_LIGHTEN, 8, pRect);
             break;
         case CLEAR_FAST:
-            bbepClear(pState, BB_CLEAR_DARKEN, 2, pRect);
-            bbepClear(pState, BB_CLEAR_LIGHTEN, 8, pRect);
+            bbepClear(pState, BB_CLEAR_DARKEN, 3, pRect);
+            bbepClear(pState, BB_CLEAR_LIGHTEN, 4, pRect);
             break;
         case CLEAR_WHITE:
             bbepClear(pState, BB_CLEAR_LIGHTEN, 8, pRect);
