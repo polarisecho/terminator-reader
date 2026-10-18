@@ -19,3 +19,19 @@ tool/*.png
 tool/*.jpg
 tool/*.jpeg
 tool/SD_MIN/
+
+# Python bytecode caches (keep local only)
+__pycache__/
+*.py[cod]
+
+# Local test images; keep generators and test source in Git
+/test/**/*.png
+/test/**/*.jpg
+/test/**/*.jpeg
+/test/**/*.bmp
+/test/**/*.webp
+/test/**/*.gif
+/test/**/*.tif
+/test/**/*.tiff
+/test/**/*.pgm
+/test/**/*.ppm

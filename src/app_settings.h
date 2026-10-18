@@ -62,3 +62,14 @@ bool app_settings_gallery_update_thumbnail_on_edit();
 // Loads the selected reader font pair just before a document is opened.
 // Existing page indexes carry a font-size signature and rebuild lazily.
 bool app_settings_apply_reader_fonts();
+
+// Disabling daily collection preserves existing records and total reading time.
+bool app_settings_daily_stats_enabled();
+
+// Disabling daily collection preserves existing records and total reading time.
+bool app_settings_daily_stats_enabled();
+
+bool app_settings_sync_enabled();
+// Main-task Wi-Fi lease shared by cloud requests and settings/transfer pages.
+void app_settings_cloud_wifi_acquire();
+void app_settings_cloud_wifi_release();

@@ -88,11 +88,11 @@ void sysmode_draw_footer_text(FASTEPD& disp, bool warning, const char* text,
 // ── 绘制状态栏（右上角：电池电压 + 图标区，在主界面渲染后、update 前调用） ──
 void sysmode_draw_statusbar(FASTEPD& disp);
 
-// ── Shift 指示块局部刷新（画黑块/擦除 + partialUpdate，不触发全刷） ──
+// SHIFT 字样局部刷新；擦除沿笔画外扩 1px，不触发全刷。
 void sysmode_refresh_shift_indicator(FASTEPD& disp);
 
 // Replace the reader's SHIFT footer label with a transient action label.
-// Passing an empty string erases the complete reserved indicator area.
+// Passing an empty string erases the old glyph strokes and their 1px halo.
 void sysmode_show_reader_action_indicator(FASTEPD& disp, const char* text);
 
 // ── 图标预留接口（通用，后续扩展复杂按键/状态图标） ──

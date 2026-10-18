@@ -1,6 +1,7 @@
 import argparse
 import os
 import struct
+import unicodedata
 
 from PIL import Image, ImageFont, ImageDraw
 
@@ -59,6 +60,23 @@ FONT_JOBS = [
 		"fallback": LATIN_FALLBACK,
 		"height": 80,
 	},
+	{
+		"name": "default_font_50",
+		# All visible BMP punctuation, symbols and numbers supported by the
+		# Latin fonts. Earlier jobs keep priority for overlaps such as digits.
+		"unicode_category_prefixes": "PSN",
+		"font": LATIN_FONT,
+		"fallback": LATIN_FALLBACK,
+		"height": 80,
+	},
+	{
+		"name": "default_font_50",
+		# Complete the same symbol categories from the Chinese font pair.
+		"unicode_category_prefixes": "PSN",
+		"font": "fzyx.otf",
+		"fallback": "systb.otf",
+		"height": 80,
+	},
 
 
 	{
@@ -71,6 +89,15 @@ FONT_JOBS = [
 	{
 		"name": "default_font_50",
 		"codepoints_file": GENERAL_STANDARD_CHINESE,
+		"font": "fzyx.otf",
+		"fallback": "systb.otf",
+		"height": 80,
+	},
+	{
+		"name": "default_font_50",
+		# Fill the complete original CJK Unified Ideographs block. fzyx keeps
+		# its established glyphs; Source Han Serif supplies uncommon entries.
+		"ranges": "4E00-9FFF",
 		"font": "fzyx.otf",
 		"fallback": "systb.otf",
 		"height": 80,
@@ -179,6 +206,13 @@ def load_codepoint_ranges(path: str):
 def job_ranges(job):
 	if job.get("codepoints_file"):
 		return load_codepoint_ranges(job["codepoints_file"])
+	if job.get("unicode_category_prefixes"):
+		prefixes = tuple(job["unicode_category_prefixes"])
+		codepoints = [
+			cp for cp in range(0x10000)
+			if unicodedata.category(chr(cp)).startswith(prefixes)
+		]
+		return codepoints_to_ranges(codepoints)
 	return parse_ranges(job["ranges"])
 
 

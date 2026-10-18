@@ -6,6 +6,7 @@
 #include "FastEPD.h"
 #include "img.h"
 #include "reader_storage.h"
+#include "page_screenshot.h"
 #include "sysmode.h"
 #include "thumbnail_cache.h"
 #include "utf8font.h"
@@ -28,19 +29,21 @@ enum Item {
     ITEM_SHELF,
     ITEM_FINISHED,
     ITEM_DELETE_CACHE,
+    ITEM_DELETE_SCREENSHOTS,
     ITEM_DELETE_ALL,
     ITEM_COUNT,
 };
 
 const char* const kLabels[ITEM_COUNT] = {
     "取消", "信息", "加入待看", "加入书架", "加入完成",
-    "删除缓存", "完全删除",
+    "删除缓存", "清除截图", "完全删除",
 };
 
 FASTEPD* g_disp = nullptr;
 int g_x = 0, g_y = 0, g_right = 0, g_line_h = 0;
 int g_selected = 0, g_previous = 0;
 int g_confirm = 0;
+Item g_confirm_action = ITEM_DELETE_ALL;
 bool g_info_visible = false;
 bool g_confirm_visible = false;
 char g_path[544] = {};
@@ -54,11 +57,14 @@ UiLayout g_ui = {2070};
 int g_menu_first_row = 10;
 
 void render_confirm_panel();
+void render_menu();
+void render_menu_items();
+void refresh_full();
 
 int screen_w() { return g_disp->width(); }
 int screen_h() { return g_disp->height(); }
-int bar_x() { return g_x - g_ui.px(80); }
 int bar_w() { return g_line_h * 4 / 5; }
+int bar_x() { return g_x - bar_w() - g_ui.px(12); }
 // Keep the action list below the framed cover with a visible gap.
 int item_y(int item) { return g_y + (item + g_menu_first_row) * g_line_h; }
 int info_left() {
@@ -78,6 +84,9 @@ int thumbnail_frame_height() { return thumbnail_frame_width() * 4 / 3; }
 constexpr int kThumbnailFrame = 2;
 // After the last normal menu row, leave two empty rows before the popup.
 int confirm_top() {
+    // Compact confirmations replace only the action list. Keep the grayscale
+    // cover above intact so entering and leaving need only 1bpp updates.
+    if (g_ui.compact()) return item_y(0);
     const int desired = item_y(ITEM_DELETE_ALL) + 3 * g_line_h;
     const int panel_h = 3 * g_line_h + g_ui.px(50);
     return min(desired, screen_h() - 2 * g_line_h - panel_h);
@@ -86,6 +95,24 @@ int confirm_top() {
 bool is_epub() {
     const char* ext = strrchr(g_path, '.');
     return ext && strcasecmp(ext, ".epub") == 0;
+}
+
+void screenshot_book_title(char* out, size_t out_size) {
+    if (!out || out_size == 0) return;
+    strncpy(out, g_name, out_size - 1);
+    out[out_size - 1] = 0;
+    char* extension = strrchr(out, '.');
+    if (extension) *extension = 0;
+    if (!is_epub()) return;
+
+    EpubMetadata metadata = {};
+    const EpubMetadata* selected = nullptr;
+    if (g_metadata_loaded) selected = &g_metadata;
+    else if (epub_metadata_read(g_path, &metadata)) selected = &metadata;
+    if (selected && selected->title[0]) {
+        strncpy(out, selected->title, out_size - 1);
+        out[out_size - 1] = 0;
+    }
 }
 
 void draw_bar(int item, uint8_t color) {
@@ -105,6 +132,8 @@ void refresh_bar() {
         // the first transition; clearing current alone leaves grayscale bytes
         // in the partial-update comparison plane.
         g_disp->begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
+        render_menu();
+        g_disp->backupPlane();
         g_bar_plane_ready = true;
     } else {
         g_disp->setMode(BB_MODE_1BPP);
@@ -255,9 +284,7 @@ void draw_labeled_value(const char* label, const char* value, int x,
     *y += used * g_line_h;
 }
 
-void render_menu() {
-    utf8font_drawSingleLine_buf("文件设置", g_x, g_y, g_right, g_line_h,
-                                g_disp->currentBuffer(), screen_w(), screen_h());
+void render_menu_items() {
     for (int i = 0; i < ITEM_COUNT; ++i) {
         const char* label = (i == ITEM_INFO && !is_epub())
             ? "信息（仅EPUB）" : kLabels[i];
@@ -265,6 +292,12 @@ void render_menu() {
                                   g_line_h, g_disp->currentBuffer(),
                                   screen_w(), screen_h());
     }
+}
+
+void render_menu() {
+    utf8font_drawSingleLine_buf("文件设置", g_x, g_y, g_right, g_line_h,
+                                g_disp->currentBuffer(), screen_w(), screen_h());
+    render_menu_items();
     draw_footer(g_name);
 }
 
@@ -377,14 +410,18 @@ void partial_logical_x(int x, int width) {
     int start, end;
     const int rotation = g_disp->getRotation();
     if (rotation == 90 || rotation == 270) {
-        start = logical_w - x - width;
+        // x/width includes any cleanup mask; leave one further scan line
+        // outside each end of that half-open logical interval.
+        start = logical_w - x - width - 1;
         end = logical_w - x;
     } else {
         start = 0;
         end = g_disp->height() - 1;
     }
     if (start < 0) start = 0;
-    if (end >= logical_w) end = logical_w - 1;
+    const int limit = (rotation == 90 || rotation == 270)
+        ? logical_w - 1 : g_disp->height() - 1;
+    if (end > limit) end = limit;
     if (end >= start) g_disp->partialUpdate(false, start, end);
 }
 
@@ -396,28 +433,53 @@ void refresh_info_panel(bool visible) {
     g_disp->fillRect(left, info_top(), right - left, info_bottom() - info_top(),
                      BBEP_WHITE);
     if (visible) render_info_panel();
-    partial_logical_x(left, right - left + 1);
+    else {
+        g_disp->seed1bppPreviousBlackFrameMask(
+            left, info_top(), right - left, info_bottom() - info_top(), 4);
+        render_menu_items();
+    }
+    partial_logical_x(left - 1, right - left + 2);
     t2_btn_capture_end();
 }
 
-void refresh_confirm_panel(bool visible) {
+void refresh_confirm_panel(bool visible, int previous = -1) {
     t2_btn_capture_begin();
     g_disp->setMode(BB_MODE_1BPP);
     const int left = bar_x();
-    const int right = info_left() - 50;
+    const int right = g_ui.compact() ? g_right : info_left() - 50;
     const int top = confirm_top();
     const int bottom = min(screen_h() - 2 * g_line_h,
                            top + 3 * g_line_h + 50);
-    g_disp->fillRect(left, top, right - left, bottom - top, BBEP_WHITE);
+    if (previous >= 0 || !visible) {
+        const int old_choice = previous >= 0 ? previous : g_confirm;
+        g_disp->seed1bppPreviousBlackFrameMask(
+            left + 25, top + (old_choice + 1) * g_line_h + 25,
+            bar_w(), bar_w(), 3);
+    }
+    if (!visible)
+        g_disp->seed1bppPreviousBlackFrameMask(
+            left, top, right - left, bottom - top, 5);
+    if (g_ui.compact() && (previous < 0 || !visible)) {
+        if (visible) draw_bar(g_selected, BBEP_WHITE);
+        g_disp->fillRect(left, top - 1, right - left,
+                         screen_h() - g_line_h - 2 - (top - 1), BBEP_WHITE);
+    } else {
+        g_disp->fillRect(left, top, right - left, bottom - top, BBEP_WHITE);
+    }
     if (visible) render_confirm_panel();
-    partial_logical_x(left, right - left + 1);
+    else if (g_ui.compact()) {
+        render_menu_items();
+        if (g_info_visible) render_info_panel();
+        draw_bar(g_selected, BBEP_BLACK);
+    }
+    partial_logical_x(left - 1, right - left + 2);
     t2_btn_capture_end();
 }
 
 void render_confirm_panel() {
     const int left = bar_x();
     const int top = confirm_top();
-    const int right = info_left() - 50;
+    const int right = g_ui.compact() ? g_right : info_left() - 50;
     const int bottom = min(screen_h() - 2 * g_line_h,
                            top + 3 * g_line_h + 50);
     for (int inset = 0; inset < 5; ++inset)
@@ -425,7 +487,9 @@ void render_confirm_panel() {
                          right - left - inset * 2,
                          bottom - top - inset * 2, BBEP_BLACK);
     const int text_x = left + 110;
-    utf8font_drawSingleLine_buf("完全删除？", text_x, top + 25,
+    const char* prompt = g_confirm_action == ITEM_DELETE_SCREENSHOTS
+        ? "清除本书截图？" : "完全删除？";
+    utf8font_drawSingleLine_buf(prompt, text_x, top + 25,
                                 right - 30, g_line_h,
                                 g_disp->currentBuffer(), screen_w(), screen_h());
     const char* choices[2] = {"取消", "确定"};
@@ -445,22 +509,30 @@ void render_confirm_panel() {
 
 void refresh_full() {
     t2_btn_capture_begin();
+    img_cache_batch_begin();
     g_disp->setMode(BB_MODE_4BPP);
     g_bar_plane_ready = false;
     g_disp->fillScreen(0x0f);
-    render_menu();
-    render_thumbnail();
-    if (g_info_visible) render_info_panel();
+    if (g_ui.compact() && g_confirm_visible) {
+        utf8font_drawSingleLine_buf("文件设置", g_x, g_y, g_right, g_line_h,
+                                    g_disp->currentBuffer(), screen_w(), screen_h());
+        draw_footer(g_name);
+    } else {
+        render_menu();
+        render_thumbnail();
+        if (g_info_visible) render_info_panel();
+    }
     if (g_confirm_visible) render_confirm_panel();
     // The selector is a second physical update; let that final partial update
     // request power-down instead of cycling the rails between both stages.
     g_disp->fullUpdate(CLEAR_FAST, true);
+    img_cache_batch_end();
     g_disp->backupPlane();
     t2_btn_capture_end();
     // Keep the selector out of the 4bpp page. Only after the full refresh has
     // completed, draw it in 1bpp and issue the narrow local update.
     g_previous = g_selected;
-    refresh_bar();
+    if (!g_ui.compact() || !g_confirm_visible) refresh_bar();
 }
 
 bool path_is_under(const char* path, const char* root) {
@@ -614,6 +686,7 @@ bool file_set_open(const char* full_path) {
         g_book_id[0] = 0;
     g_selected = g_previous = ITEM_CANCEL;
     g_confirm = 0;
+    g_confirm_action = ITEM_DELETE_ALL;
     g_info_visible = false;
     g_confirm_visible = false;
     g_metadata_loaded = false;
@@ -638,8 +711,9 @@ FileSetResult file_set_move_selection(int delta) {
         if (next < 0) next = 0;
         if (next > 1) next = 1;
         if (next != g_confirm) {
+            const int previous = g_confirm;
             g_confirm = next;
-            refresh_confirm_panel(true);
+            refresh_confirm_panel(true, previous);
         }
         return FILE_SET_STAY;
     }
@@ -654,6 +728,16 @@ FileSetResult file_set_enter() {
         if (g_confirm == 0) {
             g_confirm_visible = false;
             refresh_confirm_panel(false);
+            return FILE_SET_STAY;
+        }
+        if (g_confirm_action == ITEM_DELETE_SCREENSHOTS) {
+            char title[256];
+            screenshot_book_title(title, sizeof(title));
+            const bool ok = page_screenshot_clear_book(title);
+            g_confirm_visible = false;
+            refresh_confirm_panel(false);
+            Serial.printf("file-set: clear screenshots status=%d title=%s\n",
+                          ok ? 1 : 0, title);
             return FILE_SET_STAY;
         }
         return complete_delete() ? FILE_SET_CLOSE_REFRESH : FILE_SET_STAY;
@@ -692,8 +776,15 @@ FileSetResult file_set_enter() {
         case ITEM_DELETE_CACHE:
             delete_cache();
             return FILE_SET_CLOSE_REFRESH;
+        case ITEM_DELETE_SCREENSHOTS:
+            g_confirm = 0;
+            g_confirm_action = ITEM_DELETE_SCREENSHOTS;
+            g_confirm_visible = true;
+            refresh_confirm_panel(true);
+            return FILE_SET_STAY;
         case ITEM_DELETE_ALL:
             g_confirm = 0;
+            g_confirm_action = ITEM_DELETE_ALL;
             g_confirm_visible = true;
             refresh_confirm_panel(true);
             return FILE_SET_STAY;

@@ -1,12 +1,17 @@
 #include "img.h"
+#include "gray_resampler.h"
+#include "image_pixels.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <limits.h>
+#include <new>
 #include <sys/stat.h>
 
 #include <JPEGDEC.h>
 #include <PNGdec.h>
+#include "png_gray.h"
 #include <Arduino.h>
 #include "esp_heap_caps.h"
 #include "FastEPD.h"
@@ -64,8 +69,21 @@ void img_set_cache_variant(const char* variant) {
 namespace {
 
 int g_last_image_error = 0;
-// Keep glyphs hot for the common cache-hit path. Only return their PSRAM when
-// an image allocation actually fails, then retry once.
+// Called only when a decoder is needed. Glyph bitmaps and their LRU nodes are
+// rebuildable; font indices/handles and all live page/display buffers stay put.
+// Cache hits never enter here. Later text drawing repopulates the glyph cache.
+static void image_release_rebuildable_cache() {
+  const uint32_t internal_caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  const size_t internal_before = heap_caps_get_free_size(internal_caps);
+  const size_t psram_before = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+  utf8font_trim_glyph_cache();
+  const size_t internal_after = heap_caps_get_free_size(internal_caps);
+  const size_t psram_after = heap_caps_get_free_size(MALLOC_CAP_SPIRAM);
+  Serial.printf("img: reclaimed glyph cache sram=%u psram=%u bytes\n",
+                (unsigned)(internal_after > internal_before ? internal_after - internal_before : 0),
+                (unsigned)(psram_after > psram_before ? psram_after - psram_before : 0));
+}
+
 static void* image_ps_malloc(size_t bytes, const char* tag) {
   void* p = ps_malloc(bytes);
   if (p) return p;
@@ -73,6 +91,18 @@ static void* image_ps_malloc(size_t bytes, const char* tag) {
                 tag, (unsigned)bytes);
   utf8font_trim_glyph_cache();
   return ps_malloc(bytes);
+}
+
+// Leave internal headroom for SD DMA, system tasks and the display driver.
+static void* image_hot_malloc(size_t bytes, const char* tag) {
+  const uint32_t caps = MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT;
+  const size_t available = heap_caps_get_free_size(caps);
+  if (available > bytes + 64U * 1024U) {
+    void* p = heap_caps_malloc(bytes, caps);
+    if (p) return p;
+  }
+  Serial.printf("img: %s in PSRAM (%u bytes)\n", tag, (unsigned)bytes);
+  return image_ps_malloc(bytes, tag);
 }
 
 struct RenderGeometry {
@@ -91,31 +121,26 @@ struct NativeRect {
 
 static NativeRect g_last_render_rect = {0, 0, 0, 0, false};
 
+struct ResizeDrawContext {
+  GrayResampler resize;
+  RenderGeometry geometry;
+  ImageNativeWriter writer;
+  uint8_t* quantized = nullptr;
+  uint8_t* tile = nullptr;
+  static const int tile_rows = 16;
+  const uint8_t* gray_lut = nullptr;
+  const int16_t* gray_level_fp = nullptr;
+  const int16_t* fs_output_level_fp = nullptr;
+  int16_t* fs_curr = nullptr;
+  int16_t* fs_next = nullptr;
+};
+
 struct JpegDrawContext {
-  uint8_t* buffer;
-  const uint8_t* gray_lut;
-  int scr_w;        // 逻辑屏宽 = disp.width()
-  int scr_h;        // 逻辑屏高 = disp.height()
-  int rotation;     // 面板旋转�?/90/180/270�?
-  int img_rot;      // 图片额外旋转�?/90/180/270�?
-  int iw, ih;       // 图片原始尺寸
-  int dst_x, dst_y; // 目标居中偏移（逻辑坐标�?
-  int16_t* map_rx;  // rotated source x -> destination x, -1 means skip
-  int16_t* map_ry;  // rotated source y -> destination y, -1 means skip
-  // 快速通道：rot=0 且无缩放时跳�?switch/mod/div
-  bool fast_1x;     // img_rot==0 and both maps are identity
-  int  native_pitch;// native 缓冲�?pitch（预计算�?
-  int32_t* src_rx;  // destination x -> rotated source x
-  int32_t* src_ry;  // destination y -> rotated source y
-  int dst_w, dst_h;
-  const int16_t* gray_level_fp;
-  const int16_t* fs_output_level_fp;
-  int16_t* fs_curr;
-  int16_t* fs_next;
-  int fs_line_len;
-  uint8_t* fs_stripe;
-  int fs_stripe_y;
-  int fs_stripe_h;
+  ResizeDrawContext draw;
+  uint8_t* stripe = nullptr;
+  int stripe_y = -1;
+  int stripe_h = 0;
+  uint32_t callback_us = 0;
 };
 
 // Aggressive white-biased nonlinear curve. These boundaries are deliberately
@@ -142,17 +167,19 @@ static uint8_t kLinearGrayLUT[256];
 // fractional level. Only the final per-pixel result is quantized to 4bpp.
 static int16_t kGrayLevelFP[256];
 static int16_t kLinearGrayLevelFP[256];
-// ED115OC1 physical output brightness measured from the two opposing 300-DPI
-// scans made on 2026-08-27. Values are normalized into the same 0..15*256
-// domain used by the error diffuser. In particular, the 7->8 jump is
-// 618->1839 rather than one nominal 256-unit step.
+// ED115OC1 physical output brightness measured by the replacement scanner on
+// 2026-09-18. Raw patch medians were
+//   28,30,34,38,39,44,49,51,92,96,100,113,123,140,146,148.
+// They are normalized from black=28 and white=148 into the same 0..15*256
+// domain used by the error diffuser. The measured 7->8 jump remains dominant,
+// while 14->15 is only 64 units and is intentionally kept nearly coincident.
 static const int16_t kED115OC1OutputLevelFP[16] = {
-     0,   29,  103,  206,  265,  397,  515,  618,
-  1839, 2016, 2192, 2545, 2987, 3560, 3663, 3840
+     0,   64,  192,  320,  352,  512,  672,  736,
+  2048, 2176, 2304, 2720, 3040, 3584, 3776, 3840
 };
 static constexpr bool kUseED115OC1ScanCalibration =
     READER_DISPLAY_PANEL == BBEP_DISPLAY_ED1150C1;
-static uint8_t kR5Lum[32], kG6Lum[64], kB5Lum[32];
+static uint8_t kFSQuantizer[15 * 256 + 1];
 static bool     kGrayLUT_done = false;
 static void init_gray_lut() {
     if (kGrayLUT_done) return;
@@ -192,15 +219,7 @@ static void init_gray_lut() {
         const int frac = ((gx2 - centers_x2[level]) * 256 + span / 2) / span;
         kGrayLevelFP[gray] = (int16_t)(level * 256 + frac);
     }
-    // 77/150/28 sum to 255. Splitting RGB565 luminance into three tiny LUTs
-    // avoids six integer divisions for every PNG pixel.
-    for (int i = 0; i < 32; ++i) {
-        kR5Lum[i] = (uint8_t)((i * 77 + 15) / 31);
-        kB5Lum[i] = (uint8_t)((i * 28 + 15) / 31);
-    }
-    for (int i = 0; i < 64; ++i) {
-        kG6Lum[i] = (uint8_t)((i * 150 + 31) / 63);
-    }
+    image_build_quantizer(kED115OC1OutputLevelFP, kFSQuantizer);
     kGrayLUT_done = true;
 }
 
@@ -231,58 +250,14 @@ static bool img_path_uses_fs_dither(const char* path) {
 }
 
 struct PngDrawContext {
-  PNG* png;          // 用于 getLineAsRGB565
-  uint8_t* buffer;
-  const uint8_t* gray_lut;
-  int scr_w;        // 逻辑屏宽
-  int scr_h;        // 逻辑屏高
-  int rotation;     // 面板旋转
-  int img_rot;      // 图片等效旋转（逻辑屏坐标系�?
-  int iw, ih;       // 图片原始尺寸
-  int dst_x, dst_y; // 居中偏移
-  int16_t* map_rx;
-  int16_t* map_ry;
-  int32_t* src_rx;  // destination x -> rotated source x
-  int32_t* src_ry;  // destination y -> rotated source y
-  int dst_w, dst_h;
-  uint16_t* line;   // RGB565 行缓�?
-  const int16_t* gray_level_fp;
-  const int16_t* fs_output_level_fp;
-  int16_t* fs_curr;
-  int16_t* fs_next;
-  int fs_line_len;
+  ResizeDrawContext draw;
+  PNG* png = nullptr;
+  PngGrayConverter gray;
+  uint32_t callback_us = 0;
+  bool allocation_failed = false;
+  uint16_t* line = nullptr;
+  uint8_t* gray_line = nullptr;
 };
-
-static uint8_t fs_quantize(const int16_t* gray_level_fp,
-                           const int16_t* output_level_fp,
-                           int16_t* fs_curr, int16_t* fs_next,
-                           int pos, uint8_t gray) {
-  int value = (int)gray_level_fp[gray] + fs_curr[pos + 1];
-  value = max(0, min(15 * 256, value));
-  int level;
-  int quantized;
-  if (output_level_fp) {
-    // Quantize in measured brightness space. This lets FS represent any point
-    // inside a large physical gap by changing the spatial ratio of its two
-    // neighboring output levels, while diffusing the actual brightness error.
-    level = 0;
-    while (level < 15 &&
-           value > ((int)output_level_fp[level] +
-                    (int)output_level_fp[level + 1]) / 2) {
-      ++level;
-    }
-    quantized = output_level_fp[level];
-  } else {
-    level = max(0, min(15, (value + 128) >> 8));
-    quantized = level * 256;
-  }
-  const int error = value - quantized;
-  fs_curr[pos + 2] += (int16_t)((error * 7) / 16);
-  fs_next[pos]     += (int16_t)((error * 3) / 16);
-  fs_next[pos + 1] += (int16_t)((error * 5) / 16);
-  fs_next[pos + 2] += (int16_t)(error / 16);
-  return (uint8_t)level;
-}
 
 static void fs_finish_line(int16_t** fs_curr, int16_t** fs_next,
                            int fs_line_len) {
@@ -333,12 +308,11 @@ static bool compute_geometry(int iw, int ih, int scr_w, int scr_h,
     g.dst_h = box_h;
     g.dst_w = (int)((int64_t)g.rw * box_h / g.rh);
   }
-  // The streaming decoders currently map one destination sample per source
-  // sample. Keep tiny images renderable until a dedicated upscale path is
-  // available; normal EPUB covers and plates are larger than the panel.
-  if (g.dst_w > g.rw || g.dst_h > g.rh) {
-    g.dst_w = g.rw;
-    g.dst_h = g.rh;
+  if (g_max_upscale > 0 &&
+      ((int64_t)g.dst_w > (int64_t)g.rw * g_max_upscale ||
+       (int64_t)g.dst_h > (int64_t)g.rh * g_max_upscale)) {
+    g.dst_w = (int)((int64_t)g.rw * g_max_upscale);
+    g.dst_h = (int)((int64_t)g.rh * g_max_upscale);
   }
   if (g.dst_w < 1) g.dst_w = 1;
   if (g.dst_h < 1) g.dst_h = 1;
@@ -380,269 +354,148 @@ static NativeRect logical_to_native_rect(const RenderGeometry& g) {
   return r;
 }
 
-// Inverse nearest-neighbour map. This removes modulo/division from the hot
-// callbacks and handles non-integer resize ratios without cropping.
-static int16_t* build_axis_map(int src_len, int dst_len) {
-  if (src_len <= 0 || dst_len <= 0 || dst_len > src_len || dst_len > INT16_MAX)
-    return nullptr;
-  int16_t* map = (int16_t*)image_ps_malloc((size_t)src_len * sizeof(int16_t),
-                                           "axis map");
-  if (!map) return nullptr;
-  memset(map, 0xFF, (size_t)src_len * sizeof(int16_t));
-  for (int d = 0; d < dst_len; ++d) {
-    int s = (int)(((int64_t)(2 * d + 1) * src_len) / (2 * dst_len));
-    if (s >= src_len) s = src_len - 1;
-    map[s] = (int16_t)d;
+static void native_point(const RenderGeometry& g, int sx, int sy,
+                         int dw, int dh, int& nx, int& ny) {
+  int x = sx, y = sy;
+  switch (g.img_rot) {
+    case 90: x = sy; y = dw - 1 - sx; break;
+    case 180: x = dw - 1 - sx; y = dh - 1 - sy; break;
+    case 270: x = dh - 1 - sy; y = sx; break;
   }
-  return map;
-}
-
-static int32_t* build_dest_map(int src_len, int dst_len) {
-  if (src_len <= 0 || dst_len <= 0 || dst_len > src_len) return nullptr;
-  int32_t* map = (int32_t*)image_ps_malloc((size_t)dst_len * sizeof(int32_t),
-                                           "destination map");
-  if (!map) return nullptr;
-  for (int d = 0; d < dst_len; ++d) {
-    int s = (int)(((int64_t)(2 * d + 1) * src_len) / (2 * dst_len));
-    map[d] = (s < src_len) ? s : (src_len - 1);
+  x += g.dst_x; y += g.dst_y;
+  switch (g.rotation) {
+    case 90: nx = y; ny = g.scr_w - 1 - x; break;
+    case 180: nx = g.scr_w - 1 - x; ny = g.scr_h - 1 - y; break;
+    case 270: nx = g.scr_h - 1 - y; ny = x; break;
+    default: nx = x; ny = y; break;
   }
-  return map;
 }
 
-static inline uint8_t rgb565_to_gray(uint16_t rgb565) {
-  return (uint8_t)(kR5Lum[(rgb565 >> 11) & 0x1F] +
-                   kG6Lum[(rgb565 >> 5) & 0x3F] +
-                   kB5Lum[rgb565 & 0x1F]);
-}
-
-// 旋转感知写入：把逻辑屏幕坐标 (lx,ly) 写入 native 缓冲区�?
-// 会根据面�?rotation 做坐标变换，保证逻辑坐标"正立"地落到缓冲区�?
-// （与 FastEPD 内部 bbepSetPixelFast16Clr 的旋转分支一致，参�?utf8font�?
-static void put_pixel_native(uint8_t* buf, int scr_w, int scr_h, int rotation,
-                             int lx, int ly, uint8_t val) {
-  if (lx < 0 || lx >= scr_w || ly < 0 || ly >= scr_h) return;
-  int native_w, nx, ny;
-  switch (rotation) {
-    case 90:  native_w = scr_h; nx = ly;              ny = scr_w - 1 - lx; break;
-    case 180: native_w = scr_w; nx = scr_w - 1 - lx;  ny = scr_h - 1 - ly; break;
-    case 270: native_w = scr_h; nx = scr_h - 1 - ly;  ny = lx;             break;
-    default:  native_w = scr_w; nx = lx;              ny = ly;             break;
+static void resize_emit(void* user, int sy, const uint8_t* row) {
+  loading_ui_poll();
+  ResizeDrawContext* ctx = static_cast<ResizeDrawContext*>(user);
+  const int width = ctx->resize.dw;
+  uint8_t* out = ctx->tile ? ctx->tile + (sy % ctx->tile_rows) * width : ctx->quantized;
+  if (ctx->gray_level_fp) {
+    const uint8_t* quantizer = ctx->fs_output_level_fp ? kFSQuantizer : nullptr;
+    for (int x = 0; x < width; ++x)
+      out[x] = image_fs_quantize(ctx->gray_level_fp, ctx->fs_output_level_fp,
+                                quantizer, ctx->fs_curr, ctx->fs_next, x, row[x]);
+    fs_finish_line(&ctx->fs_curr, &ctx->fs_next, width);
+  } else {
+    for (int x = 0; x < width; ++x) out[x] = ctx->gray_lut[row[x]];
   }
-  int pitch = (native_w + 1) / 2;
-  int idx = ny * pitch + (nx >> 1);
-  uint8_t cur = buf[idx];
-  if (nx & 1) cur = (cur & 0xF0) | (val & 0x0F);
-  else        cur = (cur & 0x0F) | ((val & 0x0F) << 4);
-  buf[idx] = cur;
+  if (ctx->tile) {
+    const int count = sy % ctx->tile_rows + 1;
+    if (count == ctx->tile_rows || sy + 1 == ctx->resize.dh)
+      ctx->writer.write(sy + 1 - count, ctx->tile, width, count);
+  } else ctx->writer.write(sy, out, width, 1);
 }
 
-static void jpeg_flush_fs_stripe(JpegDrawContext* ctx) {
-  if (!ctx || !ctx->fs_stripe || ctx->fs_stripe_y < 0 ||
-      ctx->fs_stripe_h <= 0) return;
+static void resize_free(ResizeDrawContext* ctx) {
+  free(ctx->resize.rows[0]); free(ctx->resize.rows[1]);
+  free(ctx->resize.sums); free(ctx->resize.sums32);
+  free(ctx->resize.xmap); free(ctx->resize.output);
+  free(ctx->quantized); free(ctx->tile);
+  free(ctx->fs_curr); free(ctx->fs_next);
+}
 
-  for (int row = 0; row < ctx->fs_stripe_h; ++row) {
-    const int sy = ctx->fs_stripe_y + row;
-    if (sy < 0 || sy >= ctx->ih) continue;
-    const uint8_t* source_row = ctx->fs_stripe + (size_t)row * ctx->iw;
-    int fixed_dst;
-    if (ctx->img_rot == 90)
-      fixed_dst = ctx->map_rx[sy];
-    else if (ctx->img_rot == 180)
-      fixed_dst = ctx->map_ry[ctx->ih - 1 - sy];
-    else if (ctx->img_rot == 270)
-      fixed_dst = ctx->map_rx[ctx->ih - 1 - sy];
-    else
-      fixed_dst = ctx->map_ry[sy];
-    if (fixed_dst < 0) continue;
-
-    if (ctx->img_rot == 90 || ctx->img_rot == 270) {
-      const int dx = fixed_dst;
-      for (int dy = 0; dy < ctx->dst_h; ++dy) {
-        const int ry = ctx->src_ry[dy];
-        const int sx = (ctx->img_rot == 90) ? (ctx->iw - 1 - ry) : ry;
-        const uint8_t pix = fs_quantize(
-            ctx->gray_level_fp, ctx->fs_output_level_fp,
-            ctx->fs_curr, ctx->fs_next,
-            dy, source_row[sx]);
-        put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h, ctx->rotation,
-                         ctx->dst_x + dx, ctx->dst_y + dy, pix);
+static bool resize_init(ResizeDrawContext* ctx, const RenderGeometry& g,
+                        int sw, int sh, uint8_t* buffer, const char* path) {
+  init_gray_lut();
+  ctx->geometry = g;
+  ctx->writer.buffer = buffer;
+  ctx->gray_lut = gray_lut_for_path(path);
+  GrayResampler& r = ctx->resize;
+  r.sw = sw; r.sh = sh;
+  const bool sideways = g.img_rot == 90 || g.img_rot == 270;
+  r.dw = sideways ? g.dst_h : g.dst_w;
+  r.dh = sideways ? g.dst_w : g.dst_h;
+  r.emit = resize_emit; r.user = ctx;
+  const int native_w = (g.rotation == 90 || g.rotation == 270) ? g.scr_h : g.scr_w;
+  ctx->writer.pitch = (native_w + 1) / 2;
+  native_point(g, 0, 0, r.dw, r.dh, ctx->writer.x0, ctx->writer.y0);
+  int nx, ny;
+  native_point(g, 1, 0, r.dw, r.dh, nx, ny);
+  ctx->writer.dx = nx - ctx->writer.x0; ctx->writer.dy = ny - ctx->writer.y0;
+  native_point(g, 0, 1, r.dw, r.dh, nx, ny);
+  ctx->writer.row_dx = nx - ctx->writer.x0; ctx->writer.row_dy = ny - ctx->writer.y0;
+  // Error diffusion repeatedly reads/writes both rows for every output pixel.
+  // Allocate these before the larger resampling maps and optional output tile.
+  if (img_path_uses_fs_dither(path)) {
+    ctx->fs_curr = (int16_t*)image_hot_malloc((size_t)(r.dw + 2) * sizeof(int16_t), "FS row");
+    ctx->fs_next = (int16_t*)image_hot_malloc((size_t)(r.dw + 2) * sizeof(int16_t), "FS row");
+    if (!ctx->fs_curr || !ctx->fs_next) return false;
+    memset(ctx->fs_curr, 0, (size_t)(r.dw + 2) * sizeof(int16_t));
+    memset(ctx->fs_next, 0, (size_t)(r.dw + 2) * sizeof(int16_t));
+    ctx->gray_level_fp = img_path_uses_linear_gray(path) ? kLinearGrayLevelFP : kGrayLevelFP;
+    ctx->fs_output_level_fp = kUseED115OC1ScanCalibration ? kED115OC1OutputLevelFP : nullptr;
+  }
+  ctx->quantized = (uint8_t*)image_hot_malloc(r.dw, "quantized row");
+  if (!ctx->quantized) return false;
+  if (r.dw != sw || r.dh != sh) {
+    r.rows[0] = (uint32_t*)image_hot_malloc((size_t)r.dw * sizeof(uint32_t), "resize row");
+    r.rows[1] = (uint32_t*)image_hot_malloc((size_t)r.dw * sizeof(uint32_t), "resize row");
+    r.output = (uint8_t*)image_hot_malloc(r.dw, "resize output");
+    if (!r.rows[0] || !r.rows[1] || !r.output) return false;
+    if (r.can_use_narrow()) {
+      if (r.dh < sh) {
+        r.sums32 = (uint32_t*)image_hot_malloc((size_t)r.dw * sizeof(uint32_t), "resize sums");
+        if (r.sums32) memset(r.sums32, 0, (size_t)r.dw * sizeof(uint32_t));
       }
-    } else {
-      const int dy = fixed_dst;
-      for (int dx = 0; dx < ctx->dst_w; ++dx) {
-        const int rx = ctx->src_rx[dx];
-        const int sx = (ctx->img_rot == 180) ? (ctx->iw - 1 - rx) : rx;
-        const uint8_t pix = fs_quantize(
-            ctx->gray_level_fp, ctx->fs_output_level_fp,
-            ctx->fs_curr, ctx->fs_next,
-            dx, source_row[sx]);
-        put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h, ctx->rotation,
-                         ctx->dst_x + dx, ctx->dst_y + dy, pix);
-      }
+      if (r.dw != sw)
+        r.xmap = (GrayResampler::Axis*)image_hot_malloc((size_t)r.dw * sizeof(GrayResampler::Axis), "resize weights");
+      r.prepare();
     }
-    fs_finish_line(&ctx->fs_curr, &ctx->fs_next, ctx->fs_line_len);
+    if (!r.narrow && r.dh < sh) {
+      r.sums = (uint64_t*)image_hot_malloc((size_t)r.dw * sizeof(uint64_t), "wide resize sums");
+      if (!r.sums) return false;
+      memset(r.sums, 0, (size_t)r.dw * sizeof(uint64_t));
+    }
   }
-  ctx->fs_stripe_y = -1;
-  ctx->fs_stripe_h = 0;
+  if (ctx->writer.dy) {
+    // Optional: low-memory rendering can still write one column at a time.
+    // Keep the tile in PSRAM so required decoder input rows retain SRAM priority.
+    ctx->tile = (uint8_t*)ps_malloc((size_t)r.dw * ctx->tile_rows);
+  }
+  Serial.printf("img: resize path=%s weights=%u bytes\n",
+                r.dw == sw && r.dh == sh ? "identity" : (r.narrow ? "exact32" : "wide64"),
+                (unsigned)(r.xmap ? (size_t)r.dw * sizeof(GrayResampler::Axis) : 0));
+  return true;
+}
+
+static void jpeg_flush_stripe(JpegDrawContext* ctx) {
+  if (ctx->stripe_y < 0) return;
+  for (int row = 0; row < ctx->stripe_h; ++row) {
+    loading_ui_poll();
+    ctx->draw.resize.push(ctx->stripe_y + row,
+                          ctx->stripe + (size_t)row * ctx->draw.resize.sw);
+  }
+  ctx->stripe_y = -1;
 }
 
 static int jpeg_draw(JPEGDRAW* pDraw) {
   loading_ui_poll();
   JpegDrawContext* ctx = static_cast<JpegDrawContext*>(pDraw->pUser);
-  if (!ctx || !ctx->buffer) return 0;
-  int start_x = pDraw->x, start_y = pDraw->y;
-  int src_pitch = pDraw->iWidth;
-  int w = pDraw->iWidthUsed, h = pDraw->iHeight;
-  if (w <= 0 || h <= 0) return 1;
-  const uint8_t* src = reinterpret_cast<const uint8_t*>(pDraw->pPixels);
-
-  // JPEGDEC emits one MCU-height strip as one or more left-to-right blocks.
-  // Collect the blocks, then diffuse errors over complete image scanlines so
-  // no artificial seam is introduced at a decoder block boundary.
-  if (ctx->fs_stripe) {
-    if (ctx->fs_stripe_y >= 0 && start_y != ctx->fs_stripe_y)
-      jpeg_flush_fs_stripe(ctx);
-    if (ctx->fs_stripe_y < 0) {
-      ctx->fs_stripe_y = start_y;
-      ctx->fs_stripe_h = min(h, ctx->ih - start_y);
-    }
-    const int copy_x = max(0, start_x);
-    const int source_skip = copy_x - start_x;
-    const int copy_w = min(w - source_skip, ctx->iw - copy_x);
-    if (copy_w > 0) {
-      const int rows = min(h, ctx->fs_stripe_h);
-      for (int row = 0; row < rows; ++row) {
-        memcpy(ctx->fs_stripe + (size_t)row * ctx->iw + copy_x,
-               src + (size_t)row * src_pitch + source_skip,
-               (size_t)copy_w);
-      }
-    }
-    if (start_x + w >= ctx->iw) jpeg_flush_fs_stripe(ctx);
-    return 1;
+  if (!ctx || !ctx->stripe) return 0;
+  const uint32_t started = micros();
+  const uint32_t overlay_before = loading_ui_overlay_ms();
+  if (ctx->stripe_y >= 0 && ctx->stripe_y != pDraw->y) jpeg_flush_stripe(ctx);
+  if (ctx->stripe_y < 0) {
+    ctx->stripe_y = pDraw->y;
+    ctx->stripe_h = min(pDraw->iHeight, ctx->draw.resize.sh - pDraw->y);
   }
-
-  // ── 快速通道：无旋转、无缩放 ──
-  if (ctx->fast_1x) {
-    uint8_t* buf  = ctx->buffer;
-    int scr_w     = ctx->scr_w;
-    int scr_h     = ctx->scr_h;
-    int pitch     = ctx->native_pitch;
-    int dx        = ctx->dst_x;
-    int dy        = ctx->dst_y;
-    int rot       = ctx->rotation;
-
-    for (int row = 0; row < h; row++) {
-      int sy = start_y + row;
-      if (sy < 0 || sy >= ctx->ih) continue;
-      int ly = dy + sy;
-      const uint8_t* s = src + row * src_pitch;
-
-      // rotation=90 的紧密内循环（最常用�?
-      if (rot == 90) {
-        int nx = ly;
-        int nib_sh = (nx & 1) ? 0 : 4;  // 偶数→高半字�? 奇数→低半字�?
-        int nx2 = nx >> 1;
-        for (int col = 0; col < w; col++) {
-          int sx = start_x + col;
-          if (sx < 0 || sx >= ctx->iw) continue;
-          int ny = scr_w - 1 - (dx + sx);
-          int idx = ny * pitch + nx2;
-          uint8_t pix = ctx->gray_lut[s[col]];
-          uint8_t cur = buf[idx];
-          if (nib_sh) cur = (cur & 0x0F) | (pix << 4);
-          else        cur = (cur & 0xF0) | pix;
-          buf[idx] = cur;
-        }
-      } else if (rot == 0) {
-        for (int col = 0; col < w; col++) {
-          int sx = start_x + col;
-          if (sx < 0 || sx >= ctx->iw) continue;
-          int lx = dx + sx;
-          int nx = lx, ny = ly;
-          int idx = ny * pitch + (nx >> 1);
-          uint8_t pix = ctx->gray_lut[s[col]];
-          uint8_t cur = buf[idx];
-          if (nx & 1) cur = (cur & 0xF0) | pix;
-          else        cur = (cur & 0x0F) | (pix << 4);
-          buf[idx] = cur;
-        }
-      } else if (rot == 180) {
-        for (int col = 0; col < w; col++) {
-          int sx = start_x + col;
-          if (sx < 0 || sx >= ctx->iw) continue;
-          int nx = scr_w - 1 - (dx + sx);
-          int ny = scr_h - 1 - ly;
-          int idx = ny * pitch + (nx >> 1);
-          uint8_t pix = ctx->gray_lut[s[col]];
-          uint8_t cur = buf[idx];
-          if (nx & 1) cur = (cur & 0xF0) | pix;
-          else        cur = (cur & 0x0F) | (pix << 4);
-          buf[idx] = cur;
-        }
-      } else { // 270
-        for (int col = 0; col < w; col++) {
-          int sx = start_x + col;
-          if (sx < 0 || sx >= ctx->iw) continue;
-          int nx = scr_h - 1 - ly;
-          int ny = dx + sx;
-          int idx = ny * pitch + (nx >> 1);
-          uint8_t pix = ctx->gray_lut[s[col]];
-          uint8_t cur = buf[idx];
-          if (nx & 1) cur = (cur & 0xF0) | pix;
-          else        cur = (cur & 0x0F) | (pix << 4);
-          buf[idx] = cur;
-        }
-      }
-    }
-    return 1;
+  const int width = min(pDraw->iWidthUsed, ctx->draw.resize.sw - pDraw->x);
+  const uint8_t* pixels = reinterpret_cast<const uint8_t*>(pDraw->pPixels);
+  if (width > 0) {
+    for (int row = 0; row < ctx->stripe_h; ++row)
+      memcpy(ctx->stripe + (size_t)row * ctx->draw.resize.sw + pDraw->x,
+             pixels + (size_t)row * pDraw->iWidth, (size_t)width);
   }
-
-  // General mapped path. One source pixel is selected for each destination
-  // pixel, so large images are fitted exactly instead of being cropped.
-  for (int row = 0; row < h; row++) {
-    int sy = start_y + row;
-    if (sy < 0 || sy >= ctx->ih) continue;
-    const uint8_t* s = src + row * src_pitch;
-
-    int fixed_dst;
-    if (ctx->img_rot == 90)
-      fixed_dst = ctx->map_rx[sy];
-    else if (ctx->img_rot == 180)
-      fixed_dst = ctx->map_ry[ctx->ih - 1 - sy];
-    else if (ctx->img_rot == 270)
-      fixed_dst = ctx->map_rx[ctx->ih - 1 - sy];
-    else
-      fixed_dst = ctx->map_ry[sy];
-    if (fixed_dst < 0) continue;
-
-    for (int col = 0; col < w; col++) {
-      int sx = start_x + col;
-      if (sx < 0 || sx >= ctx->iw) continue;
-      int dx, dy;
-      switch (ctx->img_rot) {
-        case 90:
-          dx = fixed_dst;
-          dy = ctx->map_ry[ctx->iw - 1 - sx];
-          break;
-        case 180:
-          dx = ctx->map_rx[ctx->iw - 1 - sx];
-          dy = fixed_dst;
-          break;
-        case 270:
-          dx = fixed_dst;
-          dy = ctx->map_ry[sx];
-          break;
-        default:
-          dx = ctx->map_rx[sx];
-          dy = fixed_dst;
-          break;
-      }
-      if (dx < 0 || dy < 0) continue;
-      put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h, ctx->rotation,
-                       ctx->dst_x + dx, ctx->dst_y + dy,
-                       ctx->gray_lut[s[col]]);
-    }
-  }
+  if (pDraw->x + pDraw->iWidthUsed >= ctx->draw.resize.sw) jpeg_flush_stripe(ctx);
+  const uint32_t elapsed = (uint32_t)(micros() - started);
+  const uint32_t overlay_us = (loading_ui_overlay_ms() - overlay_before) * 1000U;
+  ctx->callback_us += elapsed > overlay_us ? elapsed - overlay_us : 0;
   return 1;
 }
 
@@ -694,65 +547,94 @@ static void png_close(void* pHandle) {
 static int png_draw(PNGDRAW* pDraw) {
   loading_ui_poll();
   PngDrawContext* ctx = static_cast<PngDrawContext*>(pDraw->pUser);
-  if (!ctx || !ctx->png || !ctx->buffer || !ctx->line) return 0;
-  int sy = pDraw->y;
-  if (sy < 0 || sy >= ctx->ih) return 1;
-  int w = pDraw->iWidth;
-  if (w <= 0) return 1;
-
-  int fixed_dst;
-  if (ctx->img_rot == 90)
-    fixed_dst = ctx->map_rx[sy];
-  else if (ctx->img_rot == 180)
-    fixed_dst = ctx->map_ry[ctx->ih - 1 - sy];
-  else if (ctx->img_rot == 270)
-    fixed_dst = ctx->map_rx[ctx->ih - 1 - sy];
-  else
-    fixed_dst = ctx->map_ry[sy];
-  if (fixed_dst < 0) return 1; // Skip conversion for unused source rows.
-
-  ctx->png->getLineAsRGB565(pDraw, ctx->line, PNG_RGB565_LITTLE_ENDIAN,
-                            0xFFFFFFFF);
-
-  // PNG callbacks contain a complete source scanline. Walk only destination
-  // pixels and index the selected source samples directly; wide source rows no
-  // longer pay a branch/lookup for every discarded pixel.
-  if (ctx->img_rot == 90 || ctx->img_rot == 270) {
-    int dx = fixed_dst;
-    for (int dy = 0; dy < ctx->dst_h; ++dy) {
-      int ry = ctx->src_ry[dy];
-      int sx = (ctx->img_rot == 90) ? (ctx->iw - 1 - ry) : ry;
-      const uint8_t gray = rgb565_to_gray(ctx->line[sx]);
-      uint8_t pix = ctx->gray_level_fp
-          ? fs_quantize(ctx->gray_level_fp, ctx->fs_output_level_fp,
-                        ctx->fs_curr, ctx->fs_next,
-                        dy, gray)
-          : ctx->gray_lut[gray];
-      put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h, ctx->rotation,
-                       ctx->dst_x + dx, ctx->dst_y + dy, pix);
-    }
-    if (ctx->gray_level_fp)
-      fs_finish_line(&ctx->fs_curr, &ctx->fs_next, ctx->fs_line_len);
-  } else {
-    int dy = fixed_dst;
-    for (int dx = 0; dx < ctx->dst_w; ++dx) {
-      int rx = ctx->src_rx[dx];
-      int sx = (ctx->img_rot == 180) ? (ctx->iw - 1 - rx) : rx;
-      const uint8_t gray = rgb565_to_gray(ctx->line[sx]);
-      uint8_t pix = ctx->gray_level_fp
-          ? fs_quantize(ctx->gray_level_fp, ctx->fs_output_level_fp,
-                        ctx->fs_curr, ctx->fs_next,
-                        dx, gray)
-          : ctx->gray_lut[gray];
-      put_pixel_native(ctx->buffer, ctx->scr_w, ctx->scr_h, ctx->rotation,
-                       ctx->dst_x + dx, ctx->dst_y + dy, pix);
-    }
-    if (ctx->gray_level_fp)
-      fs_finish_line(&ctx->fs_curr, &ctx->fs_next, ctx->fs_line_len);
+  if (!ctx || !ctx->gray_line) return 0;
+  const uint32_t started = micros();
+  const uint32_t overlay_before = loading_ui_overlay_ms();
+  if (!ctx->gray.convert(*pDraw, ctx->gray_line)) {
+    // Alpha/format metadata can be completed during decode, after open().
+    // Allocate the RGB565 fallback only when a row actually requires it.
+    if (!ctx->line)
+      ctx->line = (uint16_t*)image_hot_malloc(((size_t)pDraw->iWidth + 4) * sizeof(uint16_t), "PNG RGB row");
+    if (!ctx->line) { ctx->allocation_failed = true; return 0; }
+    ctx->png->getLineAsRGB565(pDraw, ctx->line, PNG_RGB565_LITTLE_ENDIAN, 0xFFFFFFFF);
+    for (int x = 0; x < ctx->draw.resize.sw; ++x)
+      ctx->gray_line[x] = ctx->gray.rgb565(ctx->line[x]);
   }
+  ctx->draw.resize.push(pDraw->y, ctx->gray_line);
+  const uint32_t callback_us = (uint32_t)(micros() - started);
+  const uint32_t overlay_us = (loading_ui_overlay_ms() - overlay_before) * 1000U;
+  ctx->callback_us += callback_us > overlay_us ? callback_us - overlay_us : 0;
   return 1;
 }
 } // namespace
+
+bool img_get_dimensions(const char* path, int* width, int* height) {
+  if (width) *width = 0;
+  if (height) *height = 0;
+  if (!path || !path[0] || !width || !height) return false;
+
+  FILE* file = fopen(path, "rb");
+  if (!file) return false;
+  uint8_t header[24] = {};
+  const size_t read = fread(header, 1, sizeof(header), file);
+  if (read >= sizeof(header) &&
+      memcmp(header, "\x89PNG\r\n\x1a\n", 8) == 0 &&
+      memcmp(header + 12, "IHDR", 4) == 0) {
+    const uint32_t w = ((uint32_t)header[16] << 24) |
+                       ((uint32_t)header[17] << 16) |
+                       ((uint32_t)header[18] << 8) | header[19];
+    const uint32_t h = ((uint32_t)header[20] << 24) |
+                       ((uint32_t)header[21] << 16) |
+                       ((uint32_t)header[22] << 8) | header[23];
+    fclose(file);
+    if (!w || !h || w > INT_MAX || h > INT_MAX) return false;
+    *width = (int)w;
+    *height = (int)h;
+    return true;
+  }
+
+  if (read < 2 || header[0] != 0xff || header[1] != 0xd8) {
+    fclose(file);
+    return false;
+  }
+  if (fseek(file, 2, SEEK_SET) != 0) {
+    fclose(file);
+    return false;
+  }
+  bool ok = false;
+  while (!ok) {
+    int marker_prefix = fgetc(file);
+    if (marker_prefix == EOF) break;
+    if (marker_prefix != 0xff) continue;
+    int marker = fgetc(file);
+    while (marker == 0xff) marker = fgetc(file);
+    if (marker == EOF || marker == 0xd9 || marker == 0xda) break;
+    if (marker == 0x00 || marker == 0x01 ||
+        (marker >= 0xd0 && marker <= 0xd7)) continue;
+    const int hi = fgetc(file);
+    const int lo = fgetc(file);
+    if (hi == EOF || lo == EOF) break;
+    const int length = (hi << 8) | lo;
+    if (length < 2) break;
+    const bool sof = (marker >= 0xc0 && marker <= 0xcf) &&
+                     marker != 0xc4 && marker != 0xc8 && marker != 0xcc;
+    if (sof) {
+      const int precision = fgetc(file);
+      const int h_hi = fgetc(file), h_lo = fgetc(file);
+      const int w_hi = fgetc(file), w_lo = fgetc(file);
+      (void)precision;
+      if (h_hi == EOF || h_lo == EOF || w_hi == EOF || w_lo == EOF) break;
+      *height = (h_hi << 8) | h_lo;
+      *width = (w_hi << 8) | w_lo;
+      ok = *width > 0 && *height > 0;
+      break;
+    }
+    if (fseek(file, length - 2, SEEK_CUR) != 0) break;
+  }
+  fclose(file);
+  if (!ok) *width = *height = 0;
+  return ok;
+}
 
 bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
   g_last_render_rect.valid = false;
@@ -779,21 +661,19 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
     return false;
   }
 
-  JPEGDEC* jpg = new JPEGDEC();
-  if (!jpg) {
-    utf8font_trim_glyph_cache();
-    jpg = new JPEGDEC();
-    if (!jpg) {
-      g_last_image_error = JPEG_ERROR_MEMORY;
-      Serial.println("img: jpeg alloc failed");
-      fclose(f);
-      return false;
-    }
+  image_release_rebuildable_cache();
+  void* jpg_mem = image_hot_malloc(sizeof(JPEGDEC), "JPEG decoder");
+  if (!jpg_mem) {
+    g_last_image_error = JPEG_ERROR_MEMORY;
+    Serial.println("img: jpeg alloc failed");
+    fclose(f);
+    return false;
   }
+  JPEGDEC* jpg = new (jpg_mem) JPEGDEC();
   if (!jpg->open(f, (int)size, jpeg_close, jpeg_read, jpeg_seek, jpeg_draw)) {
     g_last_image_error = jpg->getLastError();
     Serial.printf("img: jpeg open failed err=%d\n", g_last_image_error);
-    delete jpg;
+    jpg->~JPEGDEC(); free(jpg);
     fclose(f);
     return false;
   }
@@ -804,7 +684,7 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
     g_last_image_error = JPEG_INVALID_FILE;
     Serial.println("img: jpeg size invalid");
     jpg->close();
-    delete jpg;
+    jpg->~JPEGDEC(); free(jpg);
     return false;
   }
 
@@ -813,13 +693,13 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
                         disp.getRotation(), &g)) {
     g_last_image_error = JPEG_INVALID_PARAMETER;
     jpg->close();
-    delete jpg;
+    jpg->~JPEGDEC(); free(jpg);
     return false;
   }
 
   // JPEGDEC can discard high-frequency DCT coefficients at 1/2, 1/4 or 1/8
   // size. Pick the largest factor that still covers the exact target. This is
-  // substantially faster than decoding every source pixel and dropping it.
+  // substantially faster than filtering every full-resolution source pixel.
   int decode_scale = 1;
   int decode_option = 0;
   if (jpg->getJPEGType() == JPEG_MODE_PROGRESSIVE) {
@@ -842,117 +722,45 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
   }
   int diw = (iw + decode_scale - 1) / decode_scale;
   int dih = (ih + decode_scale - 1) / decode_scale;
-  int drw = (g.img_rot == 90 || g.img_rot == 270) ? dih : diw;
-  int drh = (g.img_rot == 90 || g.img_rot == 270) ? diw : dih;
-  // Progressive images can be smaller than the desired target because the
-  // library exposes only their DC preview. Do not invent pixels by enlarging.
-  if (g.dst_w > drw || g.dst_h > drh) {
-    g.dst_w = drw;
-    g.dst_h = drh;
-    if (g_target_rect_enabled) {
-      g.dst_x = g_target_x + (g_target_w - g.dst_w) / 2;
-      g.dst_y = g_target_y + (g_target_h - g.dst_h) / 2;
-    } else {
-      g.dst_x = (g.scr_w - g.dst_w) / 2;
-      g.dst_y = (g.scr_h - g.dst_h) / 2;
-    }
-  }
-
-  int16_t* map_rx = build_axis_map(drw, g.dst_w);
-  int16_t* map_ry = build_axis_map(drh, g.dst_h);
-  if (!map_rx || !map_ry) {
-    g_last_image_error = JPEG_ERROR_MEMORY;
-    Serial.println("img: jpeg scale-map alloc failed");
-    free(map_rx);
-    free(map_ry);
-    jpg->close();
-    delete jpg;
-    return false;
-  }
-
-  init_gray_lut();
   JpegDrawContext ctx = {};
-  ctx.buffer  = disp.currentBuffer();
-  ctx.gray_lut = gray_lut_for_path(path);
-  ctx.scr_w   = g.scr_w;
-  ctx.scr_h   = g.scr_h;
-  ctx.rotation = g.rotation;
-  ctx.img_rot = g.img_rot;
-  ctx.iw = diw; ctx.ih = dih;
-  ctx.map_rx = map_rx; ctx.map_ry = map_ry;
-  ctx.dst_w = g.dst_w; ctx.dst_h = g.dst_h;
-  ctx.dst_x = g.dst_x; ctx.dst_y = g.dst_y;
-  ctx.fast_1x = (decode_scale == 1 && g.img_rot == 0 &&
-                 g.dst_w == iw && g.dst_h == ih);
-  int native_w = (g.rotation == 90 || g.rotation == 270) ? g.scr_h : g.scr_w;
-  ctx.native_pitch = (native_w + 1) / 2;
-
-  const bool fs_enabled = img_path_uses_fs_dither(path);
-  if (fs_enabled) {
-    ctx.src_rx = build_dest_map(drw, g.dst_w);
-    ctx.src_ry = build_dest_map(drh, g.dst_h);
-    ctx.fs_line_len = (g.img_rot == 90 || g.img_rot == 270)
-        ? g.dst_h : g.dst_w;
-    ctx.fs_curr = (int16_t*)image_ps_malloc(
-        (size_t)(ctx.fs_line_len + 2) * sizeof(int16_t),
-        "JPEG FS current row");
-    ctx.fs_next = (int16_t*)image_ps_malloc(
-        (size_t)(ctx.fs_line_len + 2) * sizeof(int16_t),
-        "JPEG FS next row");
-    // JPEG MCU height is at most 16 output rows. A complete strip is small
-    // enough to retain while JPEGDEC emits its horizontal callback chunks.
-    ctx.fs_stripe = (uint8_t*)image_ps_malloc((size_t)diw * 16,
-                                              "JPEG MCU strip");
-    if (!ctx.src_rx || !ctx.src_ry || !ctx.fs_curr || !ctx.fs_next ||
-        !ctx.fs_stripe) {
-      g_last_image_error = JPEG_ERROR_MEMORY;
-      Serial.println("img: JPEG FS strip alloc failed");
-      free(ctx.src_rx); free(ctx.src_ry);
-      free(ctx.fs_curr); free(ctx.fs_next); free(ctx.fs_stripe);
-      free(map_rx); free(map_ry);
-      jpg->close();
-      delete jpg;
-      return false;
-    }
-    memset(ctx.fs_curr, 0,
-           (size_t)(ctx.fs_line_len + 2) * sizeof(int16_t));
-    memset(ctx.fs_next, 0,
-           (size_t)(ctx.fs_line_len + 2) * sizeof(int16_t));
-    ctx.gray_level_fp = img_path_uses_linear_gray(path)
-        ? kLinearGrayLevelFP : kGrayLevelFP;
-    ctx.fs_output_level_fp = kUseED115OC1ScanCalibration
-        ? kED115OC1OutputLevelFP : nullptr;
-    ctx.fs_stripe_y = -1;
+  const bool resize_ready = resize_init(&ctx.draw, g, diw, dih, disp.currentBuffer(), path);
+  if (resize_ready)
+    ctx.stripe = (uint8_t*)image_hot_malloc((size_t)diw * 16, "JPEG MCU strip");
+  if (!resize_ready || !ctx.stripe) {
+    g_last_image_error = JPEG_ERROR_MEMORY;
+    resize_free(&ctx.draw); free(ctx.stripe);
+    jpg->close(); jpg->~JPEGDEC(); free(jpg);
+    return false;
   }
   jpg->setUserPointer(&ctx);
 
   jpg->setPixelType(EIGHT_BIT_GRAYSCALE);
+  Serial.printf("img: jpeg start %dx%d type=%s scale=1/%d path=%s\n",
+                iw, ih, jpg->getJPEGType() == JPEG_MODE_PROGRESSIVE ? "progressive" : "baseline",
+                decode_scale, path);
   uint32_t decode_t0 = millis();
+  const uint32_t decode_overlay_t0 = loading_ui_overlay_ms();
   int rc = jpg->decode(0, 0, decode_option);
-  jpeg_flush_fs_stripe(&ctx);
-  uint32_t decode_ms = millis() - decode_t0;
-  free(map_rx);
-  free(map_ry);
-  free(ctx.src_rx);
-  free(ctx.src_ry);
-  free(ctx.fs_curr);
-  free(ctx.fs_next);
-  free(ctx.fs_stripe);
-  if (rc == 0) {
+  jpeg_flush_stripe(&ctx);
+  uint32_t decode_ms = millis() - decode_t0 - (loading_ui_overlay_ms() - decode_overlay_t0);
+  resize_free(&ctx.draw);
+  free(ctx.stripe);
+  if (rc == 0 || ctx.draw.resize.next_y != ctx.draw.resize.dh) {
     g_last_image_error = jpg->getLastError();
+    if (g_last_image_error == JPEG_SUCCESS) g_last_image_error = JPEG_INVALID_FILE;
     Serial.printf("img: decode fail rc=%d err=%d w=%d h=%d bpp=%d\n",
                   rc, g_last_image_error, iw, ih, jpg->getBpp());
     jpg->close();
-    delete jpg;
+    jpg->~JPEGDEC(); free(jpg);
     return false;
   }
 
   g_last_render_rect = logical_to_native_rect(g);
-  Serial.printf("img: jpeg %dx%d scale=1/%d dst=%dx%d decode=%ums\n",
+  Serial.printf("img: jpeg %dx%d scale=1/%d dst=%dx%d decode=%ums pixels=%ums\n",
                 iw, ih, decode_scale, g.dst_w, g.dst_h,
-                (unsigned)decode_ms);
+                (unsigned)decode_ms, (unsigned)(ctx.callback_us / 1000));
   jpg->close();
-  delete jpg;
+  jpg->~JPEGDEC(); free(jpg);
   return true;
 }
 
@@ -967,8 +775,9 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
 
   init_gray_lut();
 
-  // PNGIMAGE 结构体很大（�?24KB ucPixels + 33KB ucZLIB），�?PSRAM 分配
-  void* png_mem = image_ps_malloc(sizeof(PNG), "PNG decoder");
+  // Prefer internal RAM for the hot inflate dictionary when headroom permits.
+  image_release_rebuildable_cache();
+  void* png_mem = image_hot_malloc(sizeof(PNG), "PNG decoder");
   if (!png_mem) {
     g_last_image_error = PNG_MEM_ERROR;
     Serial.println("img: png alloc failed");
@@ -1017,106 +826,42 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
     return false;
   }
 
-  int16_t* map_rx = build_axis_map(g.rw, g.dst_w);
-  int16_t* map_ry = build_axis_map(g.rh, g.dst_h);
-  int32_t* src_rx = build_dest_map(g.rw, g.dst_w);
-  int32_t* src_ry = build_dest_map(g.rh, g.dst_h);
-  if (!map_rx || !map_ry || !src_rx || !src_ry) {
-    g_last_image_error = PNG_MEM_ERROR;
-    Serial.println("img: png scale-map alloc failed");
-    free(map_rx);
-    free(map_ry);
-    free(src_rx);
-    free(src_ry);
-    png->close();
-    png->~PNG();
-    free(png);
-    return false;
-  }
-
-  // PNG 需要一个整图缓冲区（pImage）或 draw 回调。我们用回调模式�?
-  // 但库仍要�?pImage �?NULL �?pfnDraw �?NULL——我们设�?pfnDraw�?
-  // 所�?pImage 可以�?NULL。但某些代码路径会检�?pImage，给�?dummy�?
-  // 实际�?setBuffer(NULL) 即可，回调模式不需要整图缓冲�?
   png->setBuffer(nullptr);
-
-  // RGB565 行缓�?
-  uint16_t* line = (uint16_t*)image_ps_malloc((size_t)iw * sizeof(uint16_t),
-                                              "PNG scanline");
-  if (!line) {
-    g_last_image_error = PNG_MEM_ERROR;
-    Serial.println("img: png line alloc failed");
-    free(map_rx);
-    free(map_ry);
-    free(src_rx);
-    free(src_ry);
-    png->close();
-    png->~PNG();
-    free(png);
-    return false;
-  }
-
   PngDrawContext ctx = {};
   ctx.png = png;
-  ctx.buffer = disp.currentBuffer();
-  ctx.gray_lut = gray_lut_for_path(path);
-  ctx.scr_w = g.scr_w;
-  ctx.scr_h = g.scr_h;
-  ctx.rotation = g.rotation;
-  ctx.img_rot = g.img_rot;
-  ctx.iw = iw; ctx.ih = ih;
-  ctx.map_rx = map_rx; ctx.map_ry = map_ry;
-  ctx.src_rx = src_rx; ctx.src_ry = src_ry;
-  ctx.dst_w = g.dst_w; ctx.dst_h = g.dst_h;
-  ctx.dst_x = g.dst_x; ctx.dst_y = g.dst_y;
-  ctx.line = line;
-  const bool fs_enabled = img_path_uses_fs_dither(path);
-  const int fs_line_len = (g.img_rot == 90 || g.img_rot == 270)
-      ? g.dst_h : g.dst_w;
-  if (fs_enabled) {
-    ctx.fs_curr = (int16_t*)image_ps_malloc(
-        (size_t)(fs_line_len + 2) * sizeof(int16_t), "PNG FS current row");
-    ctx.fs_next = (int16_t*)image_ps_malloc(
-        (size_t)(fs_line_len + 2) * sizeof(int16_t), "PNG FS next row");
-    if (!ctx.fs_curr || !ctx.fs_next) {
-      Serial.println("img: PNG FS buffers unavailable; using direct gray");
-      free(ctx.fs_curr);
-      free(ctx.fs_next);
-      ctx.fs_curr = ctx.fs_next = nullptr;
-    } else {
-      memset(ctx.fs_curr, 0, (size_t)(fs_line_len + 2) * sizeof(int16_t));
-      memset(ctx.fs_next, 0, (size_t)(fs_line_len + 2) * sizeof(int16_t));
-      ctx.fs_line_len = fs_line_len;
-      ctx.gray_level_fp = img_path_uses_linear_gray(path)
-          ? kLinearGrayLevelFP : kGrayLevelFP;
-      ctx.fs_output_level_fp = kUseED115OC1ScanCalibration
-          ? kED115OC1OutputLevelFP : nullptr;
-    }
+  ctx.gray.init();
+  const bool resize_ready = resize_init(&ctx.draw, g, iw, ih, disp.currentBuffer(), path);
+  if (resize_ready)
+    ctx.gray_line = (uint8_t*)image_hot_malloc((size_t)iw, "PNG gray row");
+  if (!resize_ready || !ctx.gray_line) {
+    g_last_image_error = PNG_MEM_ERROR;
+    resize_free(&ctx.draw); free(ctx.line); free(ctx.gray_line);
+    png->close(); png->~PNG(); free(png);
+    return false;
   }
 
   uint32_t decode_t0 = millis();
+  const uint32_t decode_overlay_t0 = loading_ui_overlay_ms();
   int rc = png->decode(&ctx, PNG_FAST_PALETTE); // no CRC; fast RGB565 palette
-  uint32_t decode_ms = millis() - decode_t0;
+  if (ctx.allocation_failed) rc = PNG_MEM_ERROR;
+  if (rc == PNG_SUCCESS && ctx.draw.resize.next_y != ctx.draw.resize.dh)
+    rc = PNG_INVALID_FILE;
+  uint32_t decode_ms = millis() - decode_t0 - (loading_ui_overlay_ms() - decode_overlay_t0);
   if (rc != PNG_SUCCESS) {
-    g_last_image_error = png->getLastError();
+    g_last_image_error = ctx.allocation_failed ? PNG_MEM_ERROR : png->getLastError();
     if (g_last_image_error == PNG_SUCCESS) g_last_image_error = rc;
     Serial.printf("img: png decode error %d err=%d\n", rc, png->getLastError());
   }
 
-  free(line);
-  free(ctx.fs_curr);
-  free(ctx.fs_next);
-  free(map_rx);
-  free(map_ry);
-  free(src_rx);
-  free(src_ry);
+  resize_free(&ctx.draw); free(ctx.line); free(ctx.gray_line);
   png->close();
   png->~PNG();
   free(png);
   if (rc == PNG_SUCCESS) {
     g_last_render_rect = logical_to_native_rect(g);
-    Serial.printf("img: png %dx%d dst=%dx%d decode=%ums\n",
-                  iw, ih, g.dst_w, g.dst_h, (unsigned)decode_ms);
+    Serial.printf("img: png %dx%d dst=%dx%d decode=%ums pixels=%ums\n",
+                  iw, ih, g.dst_w, g.dst_h, (unsigned)decode_ms,
+                  (unsigned)(ctx.callback_us / 1000));
   }
   return rc == PNG_SUCCESS;
 }
@@ -1155,9 +900,8 @@ struct TmpHdr {
 #pragma pack(pop)
 
 static const uint32_t TMP_MAGIC = 0x32433449U; // "I4C2" little-endian
-// Keep caches from different gray mappings separate. Version 9 adds the
-// ED115OC1 scanner-measured output curve to Floyd-Steinberg quantization.
-static const uint16_t TMP_VERSION = 9;
+// Version 11 resizes continuous gray before final quantization/dithering.
+static const uint16_t TMP_VERSION = 11;
 static const uint32_t TMP_FLAG_NATIVE_RECT = 1U;
 static const uint32_t TMP_FLAG_LINEAR_GRAY = 2U;
 static const uint32_t TMP_FLAG_FULLSCREEN = 4U;
@@ -1264,107 +1008,6 @@ static void pack_native_row(uint8_t* out, const uint8_t* src,
         uint8_t b = (x + 1 < rect_w) ? packed4_get(src, rect_x + x + 1) : 0;
         out[x >> 1] = (uint8_t)((a << 4) | b);
     }
-}
-
-static void fill_native_white(uint8_t* canvas, int canvas_w,
-                              const NativeRect& box) {
-    const int pitch = (canvas_w + 1) / 2;
-    for (int y = box.y; y < box.y + box.h; ++y) {
-        uint8_t* row = canvas + (size_t)y * pitch;
-        for (int x = box.x; x < box.x + box.w; ++x)
-            packed4_set(row, x, 15);
-    }
-}
-
-static bool upscale_native_rect(uint8_t* canvas, int canvas_w, int canvas_h,
-                                int rotation, int logical_w, int logical_h,
-                                NativeRect* rect) {
-    if (!g_force_fullscreen || !canvas || !rect || !rect->valid ||
-        rect->w <= 0 || rect->h <= 0) return true;
-
-    NativeRect box = {0, 0, canvas_w, canvas_h, true};
-    if (g_target_rect_enabled) {
-        int x = max(0, g_target_x), y = max(0, g_target_y);
-        int w = min(g_target_w, logical_w - x);
-        int h = min(g_target_h, logical_h - y);
-        if (w <= 0 || h <= 0) return false;
-        switch (rotation) {
-            case 90:  box = {y, logical_w - x - w, h, w, true}; break;
-            case 180: box = {logical_w - x - w, logical_h - y - h,
-                             w, h, true}; break;
-            case 270: box = {logical_h - y - h, x, h, w, true}; break;
-            default:  box = {x, y, w, h, true}; break;
-        }
-    }
-
-    int target_w, target_h;
-    if ((int64_t)box.w * rect->h <= (int64_t)box.h * rect->w) {
-        target_w = box.w;
-        target_h = (int)((int64_t)rect->h * box.w / rect->w);
-    } else {
-        target_h = box.h;
-        target_w = (int)((int64_t)rect->w * box.h / rect->h);
-    }
-    if (g_max_upscale > 0) {
-        const int cap_w = rect->w > INT_MAX / g_max_upscale
-            ? INT_MAX : rect->w * g_max_upscale;
-        const int cap_h = rect->h > INT_MAX / g_max_upscale
-            ? INT_MAX : rect->h * g_max_upscale;
-        if (target_w > cap_w || target_h > cap_h) {
-            if ((int64_t)target_w * cap_h <= (int64_t)target_h * cap_w) {
-                target_h = cap_h;
-                target_w = (int)((int64_t)rect->w * target_h / rect->h);
-            } else {
-                target_w = cap_w;
-                target_h = (int)((int64_t)rect->h * target_w / rect->w);
-            }
-        }
-    }
-    if (target_w <= rect->w && target_h <= rect->h) return true;
-
-    const int source_pitch = (rect->w + 1) / 2;
-    const size_t source_size = (size_t)source_pitch * rect->h;
-    uint8_t* source = (uint8_t*)image_ps_malloc(source_size,
-                                                 "fullscreen source");
-    uint16_t* xmap = (uint16_t*)image_ps_malloc(
-        (size_t)target_w * sizeof(uint16_t), "fullscreen x map");
-    if (!source || !xmap) {
-        free(source);
-        free(xmap);
-        Serial.println("img: fullscreen upscale alloc failed; keeping native size");
-        return false;
-    }
-
-    const int canvas_pitch = (canvas_w + 1) / 2;
-    for (int y = 0; y < rect->h; ++y)
-        pack_native_row(source + (size_t)y * source_pitch,
-                        canvas + (size_t)(rect->y + y) * canvas_pitch,
-                        rect->x, rect->w);
-    for (int x = 0; x < target_w; ++x)
-        xmap[x] = (uint16_t)((int64_t)x * rect->w / target_w);
-
-    if (g_target_rect_enabled) fill_native_white(canvas, canvas_w, box);
-    else memset(canvas, 0xFF, (size_t)canvas_pitch * canvas_h);
-    const int target_x = box.x + (box.w - target_w) / 2;
-    const int target_y = box.y + (box.h - target_h) / 2;
-    for (int y = 0; y < target_h; ++y) {
-        if ((y & 31) == 0) loading_ui_poll();
-        const int sy = (int)((int64_t)y * rect->h / target_h);
-        const uint8_t* source_row = source + (size_t)sy * source_pitch;
-        uint8_t* target_row = canvas + (size_t)(target_y + y) * canvas_pitch;
-        for (int x = 0; x < target_w; ++x)
-            packed4_set(target_row, target_x + x,
-                        packed4_get(source_row, xmap[x]));
-    }
-    free(source);
-    free(xmap);
-    Serial.printf("img: fullscreen upscale %dx%d -> %dx%d\n",
-                  rect->w, rect->h, target_w, target_h);
-    rect->x = target_x;
-    rect->y = target_y;
-    rect->w = target_w;
-    rect->h = target_h;
-    return true;
 }
 
 static void unpack_native_row(uint8_t* dst, const uint8_t* row,
@@ -1754,6 +1397,108 @@ static bool mkdir_p(const char* path) {
     return true;
 }
 
+// Composed pages own compact snapshots. The single-image reader may explicitly
+// lend its stable framebuffer until batch_end, after the physical refresh.
+struct PendingImageCache {
+    PendingImageCache* next;
+    TmpHdr header;
+    char path[512];
+    const uint8_t* pixels;
+    int native_w;
+    NativeRect rect;
+    bool owns_pixels;
+};
+static constexpr size_t IMAGE_CACHE_QUEUE_LIMIT = 512 * 1024;
+static unsigned g_cache_batch_depth = 0;
+static PendingImageCache* g_pending_cache_head = nullptr;
+static PendingImageCache* g_pending_cache_tail = nullptr;
+static const uint8_t* g_cache_stable_framebuffer = nullptr;
+static size_t g_pending_cache_bytes = 0;
+
+static bool save_image_cache(const char* path, const TmpHdr& hdr,
+                             const uint8_t* pixels, int native_w,
+                             const NativeRect& rect) {
+    char dir[512];
+    strncpy(dir, path, sizeof(dir) - 1); dir[sizeof(dir) - 1] = 0;
+    char* slash = strrchr(dir, '/');
+    if (slash) { *slash = 0; if (!mkdir_p(dir)) return false; }
+    FILE* file = fopen(path, "wb");
+    if (!file) return false;
+    setvbuf(file, nullptr, _IONBF, 0);
+    alignas(4) uint8_t block[TMP_DATA_OFFSET] = {};
+    memcpy(block, &hdr, sizeof(hdr));
+    bool ok = fwrite(block, 1, sizeof(block), file) == sizeof(block) &&
+              write_native_rect(file, pixels, native_w, rect);
+    if (fclose(file) != 0) ok = false;
+    if (!ok) {
+        // Never leave a valid-looking header around a partial payload.
+        remove(path);
+        Serial.printf("img: cache write failed %s\n", path);
+    }
+    return ok;
+}
+
+static bool queue_image_cache(const char* path, const TmpHdr& hdr,
+                              const uint8_t* screen, int native_w,
+                              const NativeRect& rect) {
+    if (!g_cache_batch_depth) return false;
+    const bool borrow = g_cache_batch_depth == 1 &&
+        screen == g_cache_stable_framebuffer && !g_pending_cache_head;
+    const size_t cost = sizeof(PendingImageCache) + (borrow ? 0 : (size_t)hdr.payload_size);
+    // Fall back to the existing synchronous writer before exceeding the
+    // budget, rather than accumulating a whole gallery page in PSRAM.
+    if (cost > IMAGE_CACHE_QUEUE_LIMIT - g_pending_cache_bytes) return false;
+    PendingImageCache* item = (PendingImageCache*)ps_malloc(sizeof(PendingImageCache));
+    if (!item) return false;
+    uint8_t* snapshot = borrow ? nullptr : (uint8_t*)ps_malloc(hdr.payload_size);
+    if (!borrow && !snapshot) { free(item); return false; }
+    item->pixels = borrow ? screen : snapshot;
+    item->owns_pixels = !borrow;
+    item->native_w = borrow ? native_w : hdr.w;
+    item->rect = borrow ? rect : NativeRect{0, 0, hdr.w, hdr.h, true};
+    item->header = hdr;
+    strncpy(item->path, path, sizeof(item->path) - 1);
+    item->path[sizeof(item->path) - 1] = 0;
+    item->next = nullptr;
+    const size_t pitch = (native_w + 1) / 2;
+    if (!borrow && rect.x == 0 && rect.w == native_w) {
+        memcpy(snapshot, screen + rect.y * pitch, hdr.payload_size);
+    } else if (!borrow) {
+        for (int y = 0; y < rect.h; ++y)
+            pack_native_row(snapshot + (size_t)y * hdr.row_bytes,
+                            screen + (rect.y + y) * pitch, rect.x, rect.w);
+    }
+    if (g_pending_cache_tail) g_pending_cache_tail->next = item;
+    else g_pending_cache_head = item;
+    g_pending_cache_tail = item;
+    g_pending_cache_bytes += cost;
+    return true;
+}
+
+void img_cache_batch_begin(const uint8_t* stable_framebuffer) {
+    if (!g_cache_batch_depth) g_cache_stable_framebuffer = stable_framebuffer;
+    ++g_cache_batch_depth;
+}
+
+void img_cache_batch_end() {
+    if (!g_cache_batch_depth || --g_cache_batch_depth) return;
+    while (g_pending_cache_head) {
+        PendingImageCache* item = g_pending_cache_head;
+        g_pending_cache_head = item->next;
+        if (!g_pending_cache_head) g_pending_cache_tail = nullptr;
+        const uint32_t started = millis();
+        const bool ok = save_image_cache(item->path, item->header, item->pixels,
+                                          item->native_w, item->rect);
+        Serial.printf("img: deferred cache write=%ums status=%s\n",
+                      (unsigned)(millis() - started), ok ? "ok" : "failed");
+        g_pending_cache_bytes -= sizeof(PendingImageCache) +
+            (item->owns_pixels ? item->header.payload_size : 0);
+        if (item->owns_pixels) free((void*)item->pixels);
+        free(item);
+    }
+    g_cache_stable_framebuffer = nullptr;
+}
+
 // ── 通用缓存显示实现（JPG/PNG 共用�?──
 // render_fn 返回 true=渲染成功
 static bool show_cached_impl(FASTEPD& disp, const char* img_path,
@@ -1841,41 +1586,30 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
     }
 
     // ── 2. 渲染 ──
+    uint32_t t1 = millis();
+    const uint32_t render_overlay_t0 = loading_ui_overlay_ms();
     // Embedded thumbnails are part of a larger page already being composed;
-    // a full loading page would discard the menu around them. Their outer
-    // bookshelf batch owns the cover-index UI when applicable.
+    // their outer page shows its loading overlay BEFORE composing any pixels.
+    // A full image can show it here, after a cache miss but before decoding.
+    // This needs no extra framebuffer snapshot and works under memory pressure.
     if (!g_target_rect_enabled && have_source_stat)
         loading_ui_promote(LOADING_UI_IMAGE_CACHE, img_path);
-    uint32_t t1 = millis();
     if (!render_fn(disp, img_path)) {
         if (g_last_image_error <= 0) g_last_image_error = 1;
         if (have_source_stat)
             store_failure_marker(img_path, source_st, g_last_image_error);
         return false;
     }
-    upscale_native_rect(scr, native_w, native_h, rotation, scr_w, scr_h,
-                        &g_last_render_rect);
-    uint32_t t_render = millis() - t1;
+    const uint32_t t_overlay = loading_ui_overlay_ms() - render_overlay_t0;
+    uint32_t t_render = millis() - t1 - t_overlay;
 
     // ── 3. 写缓�?──
     uint32_t t2 = millis();
-    char dir[512];
-    strncpy(dir, cpath, sizeof(dir) - 1);
-    dir[sizeof(dir) - 1] = 0;
-    char* ls = strrchr(dir, '/');
-    if (ls) {
-        *ls = 0;
-        if (!mkdir_p(dir)) {
-            Serial.printf("img: cache mkdir FAIL %s\n", dir);
-        }
-    }
-
     const NativeRect rect = g_last_render_rect;
     bool rect_ok = rect.valid && rect.x >= 0 && rect.y >= 0 &&
                    rect.x + rect.w <= native_w && rect.y + rect.h <= native_h;
-    fc = (rect_ok && have_source_stat) ? fopen(cpath, "wb") : nullptr;
-    if (fc) {
-        setvbuf(fc, nullptr, _IONBF, 0);
+    bool deferred = false;
+    if (rect_ok && have_source_stat) {
         TmpHdr hdr = {};
         hdr.magic = TMP_MAGIC;
         hdr.version = TMP_VERSION;
@@ -1895,22 +1629,23 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
         hdr.payload_size = (uint32_t)hdr.row_bytes * hdr.h;
         hdr.data_offset = TMP_DATA_OFFSET;
         hdr.flags = expected_flags;
-        alignas(4) uint8_t header_block[TMP_DATA_OFFSET] = {};
-        memcpy(header_block, &hdr, sizeof(hdr));
-        bool write_ok = fwrite(header_block, 1, sizeof(header_block), fc) ==
-                            sizeof(header_block) &&
-                        write_native_rect(fc, scr, native_w, rect);
-        fclose(fc);
-        if (!write_ok) Serial.printf("img: cache write failed %s\n", cpath);
+        deferred = queue_image_cache(cpath, hdr, scr, native_w, rect);
+        if (!deferred) save_image_cache(cpath, hdr, scr, native_w, rect);
     }
-    uint32_t t_write = millis() - t2;
+    const uint32_t cache_ms = millis() - t2;
+    const uint32_t t_write = deferred ? 0 : cache_ms;
+    if (deferred) Serial.printf("img: cache queued %s=%ums bytes=%u queue=%u\n",
+                               g_pending_cache_tail->owns_pixels ? "snapshot" : "borrowed",
+                               (unsigned)cache_ms, (unsigned)((rect.w + 1) / 2 * rect.h),
+                               (unsigned)g_pending_cache_bytes);
 
-    Serial.printf("img: render=%ums write=%ums total=%ums cache=%dx%d rot=%d gray=%s dither=%s\n",
+    Serial.printf("img: render=%ums write=%ums total=%ums cache=%dx%d rot=%d gray=%s dither=%s loading=%ums deferred=%d\n",
                   (unsigned)t_render, (unsigned)t_write,
                   (unsigned)(millis() - t0),
                   rect_ok ? rect.w : 0, rect_ok ? rect.h : 0, g_img_rotation,
                   linear_gray ? "linear" : "nonlinear",
-                  img_path_uses_fs_dither(img_path) ? "FS" : "off");
+                  img_path_uses_fs_dither(img_path) ? "FS" : "off",
+                  (unsigned)t_overlay, deferred ? 1 : 0);
     return true;
 }
 

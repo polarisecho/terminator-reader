@@ -1,10 +1,14 @@
 #include "reader_document.h"
+#include "app_settings.h"
+#include "app_settings.h"
 
 #include "app_reader_epub.h"
 #include "app_reader_txt.h"
 #include "epub_metadata.h"
 #include "loading_ui.h"
 #include "reader_storage.h"
+#include "reader_cloud.h"
+#include "reader_page_buffer.h"
 #include "sysmode.h"
 #include "FastEPD.h"
 
@@ -17,6 +21,8 @@ namespace {
 constexpr uint32_t POSITION_FLAG_COVER = 1U;
 constexpr uint32_t BOOKMARK_EMPTY = 0xffffffffU;
 constexpr uint32_t SAVE_AFTER_PAGE_CHANGES = 5;
+ReaderPageBuffer g_current_frame;
+FASTEPD* g_frame_display = nullptr;
 
 struct ReaderBackend {
     void (*init)(FASTEPD&, int, int, int, int);
@@ -139,9 +145,11 @@ bool g_reading_active = false;
 uint64_t g_open_reading_seconds = 0;
 uint64_t g_session_started_rtc = 0;
 uint64_t g_session_excluded_seconds = 0;
+uint64_t g_session_carried_seconds = 0;
 uint64_t g_inactive_started_rtc = 0;
 uint32_t g_page_changes_since_save = 0;
 bool g_daily_enabled = false;
+bool g_primary_document = false;
 uint64_t g_daily_checkpoint_rtc = 0;
 
 constexpr uint64_t MIN_DAILY_TIMESTAMP = 946684800ULL; // 2000-01-01
@@ -210,7 +218,7 @@ void commit_daily_until(uint64_t now) {
 
 uint64_t session_reading_seconds(uint64_t now) {
     if (g_session_started_rtc == 0 || now < g_session_started_rtc)
-        return g_open_reading_seconds;
+        return g_open_reading_seconds + g_session_carried_seconds;
 
     uint64_t excluded = g_session_excluded_seconds;
     if (!g_reading_active && g_inactive_started_rtc != 0 &&
@@ -220,7 +228,7 @@ uint64_t session_reading_seconds(uint64_t now) {
 
     const uint64_t elapsed = now - g_session_started_rtc;
     if (excluded > elapsed) excluded = elapsed;
-    return g_open_reading_seconds + elapsed - excluded;
+    return g_open_reading_seconds + g_session_carried_seconds + elapsed - excluded;
 }
 
 void resume_reading_at(uint64_t now) {
@@ -322,7 +330,7 @@ bool reader_document_open(FASTEPD& disp, const char* path,
     strncpy(g_document_title, g_document_name,
             sizeof(g_document_title) - 1);
     g_document_title[sizeof(g_document_title) - 1] = 0;
-    if (type == READER_DOCUMENT_EPUB && !reader_storage_is_secondary()) {
+    if (type == READER_DOCUMENT_EPUB) {
         EpubMetadata metadata = {};
         if (epub_metadata_read(path, &metadata) && metadata.title[0]) {
             strncpy(g_document_title, metadata.title,
@@ -345,6 +353,8 @@ bool reader_document_open(FASTEPD& disp, const char* path,
 
     g_backend = backend;
     g_type = type;
+    g_frame_display = &disp;
+    g_current_frame.reserve(disp);
     reset_state(numeric_id);
     ReaderPersistentState saved = {};
     if (reader_storage_state_load(g_book_id, &saved) &&
@@ -360,9 +370,11 @@ bool reader_document_open(FASTEPD& disp, const char* path,
     g_open_reading_seconds = g_state.reading_seconds;
     g_session_started_rtc = 0;
     g_session_excluded_seconds = 0;
+    g_session_carried_seconds = 0;
     g_inactive_started_rtc = 0;
     g_page_changes_since_save = 0;
-    g_daily_enabled = !reader_storage_is_secondary();
+    g_primary_document = !reader_storage_is_secondary();
+    g_daily_enabled = g_primary_document && app_settings_daily_stats_enabled();
     g_daily_checkpoint_rtc = 0;
     // Parsing and the first display update are not reading time. The app shell
     // starts the active interval once the first page is physically visible.
@@ -371,6 +383,9 @@ bool reader_document_open(FASTEPD& disp, const char* path,
 }
 
 void reader_document_close() {
+    const bool sync_primary = g_backend && g_primary_document;
+    g_current_frame.release();
+    g_frame_display = nullptr;
     if (g_backend) {
         save_state_internal("close");
         if (g_book_id[0] &&
@@ -388,15 +403,19 @@ void reader_document_close() {
     g_open_reading_seconds = 0;
     g_session_started_rtc = 0;
     g_session_excluded_seconds = 0;
+    g_session_carried_seconds = 0;
     g_inactive_started_rtc = 0;
     g_page_changes_since_save = 0;
     g_daily_enabled = false;
+    g_primary_document = false;
     g_daily_checkpoint_rtc = 0;
+    if (sync_primary) reader_cloud_book_closed(true);
 }
 
 bool reader_document_is_open() { return g_backend != nullptr; }
 ReaderDocumentType reader_document_type() { return g_type; }
 const char* reader_document_name() { return g_document_name; }
+const char* reader_document_title() { return g_document_title; }
 
 void reader_document_next_page() {
     if (!g_backend) return;
@@ -465,6 +484,19 @@ bool reader_document_toc_jump(int index) {
 }
 
 void reader_document_render() { if (g_backend) g_backend->render(); }
+void reader_document_capture_current_frame() {
+    if (g_backend && g_frame_display)
+        g_current_frame.capture(*g_frame_display, reader_document_current_page());
+}
+const uint8_t* reader_document_current_frame() {
+    return g_backend && g_frame_display
+        ? g_current_frame.get(*g_frame_display, reader_document_current_page()) : nullptr;
+}
+bool reader_document_restore_current_frame() {
+    return g_backend && g_frame_display &&
+        g_current_frame.restore(*g_frame_display, reader_document_current_page());
+}
+void reader_document_invalidate_current_frame() { g_current_frame.invalidate(); }
 void reader_document_render_screenshot() {
     if (!g_backend) return;
     if (g_type == READER_DOCUMENT_EPUB) reader_epub_render_screenshot();
@@ -479,6 +511,7 @@ void reader_document_save_progress() {
 
 bool reader_document_rebuild_index() {
     if (!g_backend || !g_backend->rebuild_index) return false;
+    g_current_frame.release(); // let the index builder use this PSRAM as well
     save_state_internal("before-rebuild");
     if (!g_backend->rebuild_index()) {
         Serial.println("reader-state: index rebuild failed");
@@ -559,4 +592,17 @@ bool reader_document_bookmark_jump(int slot) {
     note_navigation(page_distance(before, g_backend->current_page()));
     save_state_internal("bookmark-jump");
     return true;
+}
+
+void reader_document_clock_changed(uint64_t old_time, uint64_t new_time) {
+    if (!g_backend || !new_time) return;
+    const uint64_t accumulated = session_reading_seconds(old_time);
+    commit_daily_until(old_time);
+    g_session_carried_seconds = accumulated >= g_open_reading_seconds
+        ? accumulated - g_open_reading_seconds : 0;
+    g_session_started_rtc = new_time;
+    g_session_excluded_seconds = 0;
+    g_inactive_started_rtc = g_reading_active ? 0 : new_time;
+    g_daily_checkpoint_rtc = g_reading_active && valid_daily_timestamp(new_time)
+        ? new_time : 0;
 }

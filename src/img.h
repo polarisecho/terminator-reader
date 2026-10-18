@@ -1,4 +1,5 @@
 #pragma once
+#include <stdint.h>
 
 class FASTEPD;
 
@@ -13,16 +14,20 @@ int  img_get_rotation();
 // should disable it after rendering so normal image-path policy is preserved.
 void img_set_force_linear_gray(bool enabled);
 
-// Experimental Floyd-Steinberg error diffusion. PNG is processed by scanline;
-// JPEG MCU callbacks are first collected into a complete MCU-height strip.
+// Floyd-Steinberg runs after resizing continuous gray to the final dimensions.
+// PNG uses scanlines; JPEG callbacks first assemble complete MCU-height strips.
 void img_set_floyd_steinberg(bool enabled);
 
 // Scale small images up as well as large images down, preserving aspect ratio.
 void img_set_force_fullscreen(bool enabled);
 
 // Limit enlargement after aspect fitting. 0 means unlimited, 1 means native
-// size only, and 3 allows at most three destination pixels per source pixel.
+// size only, and N allows at most N destination pixels per source pixel.
 void img_set_max_upscale(int factor);
+
+// Read the source dimensions without decoding pixels. Supports the same JPEG
+// and PNG inputs as the image renderer.
+bool img_get_dimensions(const char* path, int* width, int* height);
 
 // Restrict aspect-fit rendering to a logical screen rectangle. This is used
 // by small 4bpp UI previews; clear it after drawing.
@@ -74,3 +79,12 @@ int img_get_last_error();
 // The caller remains responsible for issuing the panel update.
 void img_draw_error_placeholder(FASTEPD& disp, const char* img_path,
                                 int error);
+
+// Group page composition: snapshot cache misses now, persist after the caller's
+// physical update. Always pair begin/end, including error exits. Nested batches
+// flush only at the outer end; allocation failure/budget overflow writes
+// synchronously. Optional stable_framebuffer lends the single-image reader's
+// buffer without a snapshot: it MUST remain alive and unmodified until end,
+// including through any nested batch. Only the outer begin sets this option.
+void img_cache_batch_begin(const uint8_t* stable_framebuffer = nullptr);
+void img_cache_batch_end();

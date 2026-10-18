@@ -362,7 +362,7 @@ void draw_cover_name(const BookEntry& book, int x, int y) {
     if (truncated && used + 4 <= sizeof(label)) memcpy(label + used, dots, 4);
     const int lines = min(line + 1, max_lines);
     const int text_y = y + max(24, (kCoverH - lines * line_h) / 2);
-    utf8font_drawSentance_buf(label, left, text_y, right - left, line_h,
+    utf8font_drawSentance_buf(label, left, text_y, right, line_h,
                               g_disp->currentBuffer(), screen_w(), screen_h());
 }
 
@@ -542,7 +542,13 @@ void draw_focus(uint8_t color) {
     for (int inset = 0; inset < kSelectionWidth; ++inset)
         g_disp->drawRect(x + inset, y + inset, w - inset * 2,
                          h - inset * 2, color);
-    if (color == BBEP_WHITE)
+    const bool on_black_tab = g_focus == FOCUS_TAB && g_tab_cursor == g_tab;
+    // Cleanup belongs to erasure, not to showing the focus. The active tab
+    // has an inverted white frame: expand only its return to black.
+    if (on_black_tab && color == BBEP_BLACK)
+        g_disp->seed1bppPreviousWhiteFrameMask(
+            x, y, w, h, kSelectionWidth);
+    else if (!on_black_tab && color == BBEP_WHITE)
         g_disp->seed1bppPreviousBlackFrameMask(
             x, y, w, h, kSelectionWidth);
 }
@@ -598,6 +604,20 @@ void refresh_focus(Focus old_focus, int old_selected, int old_page) {
     partial_logical_x(min(l0, l1) - 1, max(r0, r1) + 1);
 }
 
+void draw_tab_shift_line(int tab, uint8_t color) {
+    const int x = tab_left(tab) + 20;
+    const int y = tab_strip_bottom() + 8;
+    const int w = tab_width(tab) - 40;
+    if (color == BBEP_WHITE) {
+        // Erase the solid underline plus its one-pixel perimeter. Seed the
+        // history too, so even already-white neighbors receive cleanup pulses.
+        g_disp->fillRect(x - 1, y - 1, w + 2, 9, BBEP_WHITE);
+        g_disp->seed1bppPreviousBlackRect(x - 1, y - 1, w + 2, 9);
+    } else {
+        g_disp->fillRect(x, y, w, 7, color);
+    }
+}
+
 void refresh_tab_cursor(int old_cursor) {
     const int current = g_tab_cursor;
     g_disp->setMode(BB_MODE_1BPP);
@@ -610,11 +630,8 @@ void refresh_tab_cursor(int old_cursor) {
     const int new_left = tab_left(current) + 10;
     const int new_right = tab_left(current) + tab_width(current) - 10;
     if (app_is_shift()) {
-        const int line_y = tab_strip_bottom() + 8;
-        g_disp->fillRect(tab_left(old_cursor) + 20, line_y,
-                         tab_width(old_cursor) - 40, 7, BBEP_WHITE);
-        g_disp->fillRect(tab_left(current) + 20, line_y,
-                         tab_width(current) - 40, 7, BBEP_BLACK);
+        draw_tab_shift_line(old_cursor, BBEP_WHITE);
+        draw_tab_shift_line(current, BBEP_BLACK);
     }
     partial_logical_x(min(old_left, new_left) - 1,
                       max(old_right, new_right) + 1);
@@ -669,9 +686,11 @@ void refresh_full() {
     loading_ui_begin();
     if (visible_page_needs_cover_index())
         loading_ui_promote(LOADING_UI_COVER_INDEX);
+    img_cache_batch_begin();
     draw_page_4bpp();
     loading_ui_take_shown();
     g_disp->fullUpdate(CLEAR_FAST, false);
+    img_cache_batch_end();
     loading_ui_end();
     g_disp->begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
     // The active tab was physically rendered as a black 4bpp rectangle. Seed
@@ -686,9 +705,7 @@ void refresh_full() {
         const int mode_left = tab_left(g_tab_cursor) + 20;
         const int mode_right = tab_left(g_tab_cursor) +
                                tab_width(g_tab_cursor) - 20;
-        g_disp->fillRect(mode_left, tab_strip_bottom() + 8,
-                         mode_right - mode_left, 7,
-                         BBEP_BLACK);
+        draw_tab_shift_line(g_tab_cursor, BBEP_BLACK);
         left = min(left, mode_left);
         right = max(right, mode_right);
     }
@@ -823,14 +840,8 @@ bool app_bookshelf_move_vertical(int delta) {
 void app_bookshelf_shift_changed(bool enabled) {
     if (!g_disp) return;
     if (g_focus == FOCUS_TAB) {
-        const int x0 = tab_left(g_tab_cursor) + 20;
-        const int x1 = tab_left(g_tab_cursor) + tab_width(g_tab_cursor) - 20;
         g_disp->setMode(BB_MODE_1BPP);
-        g_disp->fillRect(kTabStripLeft, tab_strip_bottom() + 8,
-                         tab_strip_right() - kTabStripLeft, 7, BBEP_WHITE);
-        if (enabled)
-            g_disp->fillRect(x0, tab_strip_bottom() + 8,
-                             x1 - x0, 7, BBEP_BLACK);
+        draw_tab_shift_line(g_tab_cursor, enabled ? BBEP_BLACK : BBEP_WHITE);
         partial_logical_x(kTabStripLeft, tab_strip_right());
     }
     sysmode_refresh_shift_indicator(*g_disp);

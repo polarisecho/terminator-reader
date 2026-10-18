@@ -1,4 +1,5 @@
 #include "app_reader_txt_set.h"
+#include "app_reader_txt.h"
 #include "reader_document.h"
 #include "utf8font.h"
 #include "FastEPD.h"
@@ -76,7 +77,9 @@ static void draw_bar(int idx, uint8_t c) {
         g_disp->seed1bppPreviousBlackFrameMask(x, y, w, h, 4);
 }
 
-static int bookmark_x() { return g_x + g_ui.px(520); }
+static int bookmark_x() {
+    return g_ui.compact() ? g_x + g_line_h : g_x + g_ui.px(520);
+}
 static int bookmark_top() { return item_y(TXT_SET_BOOKMARK) - 2 * g_line_h; }
 static int bookmark_y(int idx) { return bookmark_top() + idx * g_line_h; }
 static int bookmark_bar_w() { return g_line_h * 6 / 10; }
@@ -87,12 +90,20 @@ static int bookmark_line_x() {
     return g_x + utf8font_measure_text(kItems[TXT_SET_BOOKMARK]) +
            g_ui.px(20);
 }
-static int action_x() { return bookmark_x() + g_ui.px(720); }
+static int action_x() {
+    if (g_ui.compact())
+        return g_max_w - utf8font_measure_text("覆盖") - 28;
+    return bookmark_x() + g_ui.px(720);
+}
 // Keep the five-digit page column compact: digits are narrower than CJK
 // glyphs, so shifting it left by roughly 1/4 line height still leaves room.
 static int action_left() { return action_x() - g_ui.px(80); }
 static int bookmark_value_right() { return action_left() - g_ui.px(35); }
-static int bookmark_field_w() { return utf8font_measure_text("00000"); }
+static int bookmark_field_w() {
+    char pages[16];
+    snprintf(pages, sizeof(pages), "%d", max(99999, reader_document_total_pages()));
+    return utf8font_measure_text(pages);
+}
 static int bookmark_value_left() {
     return bookmark_value_right() - bookmark_field_w();
 }
@@ -105,12 +116,13 @@ static int action_right() {
     int text_w = utf8font_measure_text("读取");
     int overwrite_w = utf8font_measure_text("覆盖");
     if (overwrite_w > text_w) text_w = overwrite_w;
-    int right = action_x() + g_ui.px(20) + text_w + g_ui.px(8);
+    // Match the unscaled text inset used by render_bookmark_action().
+    int right = action_x() + 20 + text_w + 8;
     return right < scr_w() ? right : scr_w();
 }
 
 static int toc_rows() {
-    const int rows = (scr_h() - g_y - 2 * g_line_h) / g_line_h;
+    const int rows = (scr_h() - g_y - (g_ui.compact() ? 3 : 2) * g_line_h) / g_line_h;
     return rows > 0 ? rows : 1;
 }
 
@@ -121,7 +133,8 @@ static int toc_text_x(int index) {
 }
 
 static int toc_row_y(int index) {
-    return g_y + g_line_h + (index - g_toc_first) * g_line_h;
+    return g_y + (g_ui.compact() ? 2 : 1) * g_line_h +
+           (index - g_toc_first) * g_line_h;
 }
 
 static int toc_bar_x(int index) {
@@ -184,7 +197,11 @@ static int toc_return_left() {
 static int toc_header_current_x() {
     return g_x + utf8font_measure_text("目录") + g_ui.px(35);
 }
-static int toc_header_number_w() { return utf8font_measure_text("0000"); }
+static int toc_header_number_w() {
+    char count[16];
+    snprintf(count, sizeof(count), "%d", max(9999, reader_document_toc_count()));
+    return utf8font_measure_text(count);
+}
 static int toc_header_slash_x() {
     return toc_header_current_x() + toc_header_number_w() + g_ui.px(15);
 }
@@ -222,7 +239,9 @@ static void draw_toc_header() {
 
     char range[40];
     snprintf(range, sizeof(range), "范围%d-%d", g_toc_first + 1, end);
-    utf8font_drawSentance_buf(range, toc_header_range_x(), g_y,
+    utf8font_drawSingleLine_buf(range,
+                              g_ui.compact() ? g_x : toc_header_range_x(),
+                              g_y + (g_ui.compact() ? g_line_h : 0),
                               toc_return_left() - 20,
                               g_line_h, scr_buf(), scr_w(), scr_h());
 }
@@ -250,7 +269,8 @@ static void render_toc() {
     draw_toc_header();
     const char* return_hint = toc_return_hint();
     const int return_w = utf8font_measure_text(return_hint);
-    utf8font_drawSentance_buf(return_hint, toc_page_right() - return_w, g_y,
+    utf8font_drawSingleLine_buf(return_hint, toc_page_right() - return_w,
+                              g_y + (g_ui.compact() ? g_line_h : 0),
                               toc_page_right(), g_line_h,
                               buf, scr_w(), scr_h());
     const int end = min(count, g_toc_first + toc_rows());
@@ -316,12 +336,14 @@ static void refresh_toc_selection(int old_first) {
     const int update_right = max(
         right, toc_header_current_x() + toc_header_number_w());
     // One more guard pixel outside the one-pixel cleanup mask.
-    partial_logical_x(left - 1, update_right - left + 3);
+    partial_logical_x(left - 1, update_right - left + 2);
     t2_btn_capture_end();
 }
 
 static void finish_partial(int s, int e) {
-    int limit = g_disp->width() - 1;
+    const int rot = g_disp->getRotation();
+    const int limit = (rot == 90 || rot == 270)
+        ? g_disp->width() - 1 : g_disp->height() - 1;
     if (s < 0) s = 0;
     if (e > limit) e = limit;
     if (e < s) return;
@@ -338,8 +360,10 @@ static void partial_logical_x(int x, int width) {
     int s, e;
     const int rot = g_disp->getRotation();
     if (rot == 90 || rot == 270) {
-        s = logical_w - x - width;
-        e = logical_w - x; // inclusive end gives the established +1 guard
+        // The supplied interval includes the cleanup mask. Both inclusive
+        // native endpoints stay one more pixel outside it.
+        s = logical_w - x - width - 1;
+        e = logical_w - x;
     } else {
         // The current panel is rotated 90 degrees. Fall back to the complete
         // logical-height band if that configuration is ever changed.
@@ -388,7 +412,7 @@ static void render_bookmark_panel() {
                                   bookmark_value_right(), g_line_h, buf, w, h);
         if (bookmark_is_current(i)) {
             const int marker_x = bookmark_x() + utf8font_measure_text(label) + 10;
-            utf8font_drawSingleLine_buf("（当前）", marker_x,
+            utf8font_drawSingleLine_buf(g_ui.compact() ? "当前" : "（当前）", marker_x,
                                         bookmark_y(i + 1),
                                         bookmark_value_left() - 10,
                                         g_line_h, buf, w, h);
@@ -418,6 +442,7 @@ static void clear_bookmark_panel(bool include_action) {
     int top = bookmark_top() - 10;
     int bottom = bookmark_y(READER_BOOKMARK_COUNT) +
                  (include_action ? 2 * g_line_h : g_line_h);
+    draw_bookmark_bar(g_bookmark_select, BBEP_WHITE);
     g_disp->fillRect(left, top, right - left, bottom - top, BBEP_WHITE);
 }
 
@@ -429,13 +454,13 @@ static void render_bookmark_action() {
     const int top = center_y - g_line_h;
 
     g_disp->fillRect(ax, top, 4, 3 * g_line_h, BBEP_BLACK);
-    utf8font_drawSentance_buf("读取", ax + 20, top, action_right(),
+    utf8font_drawSingleLine_buf("读取", ax + 20, top, action_right(),
                               g_line_h, buf, w, h);
     // Connect the selected bookmark row directly into the action bar.
     const int arrow_y = center_y + g_line_h / 2;
     g_disp->fillRect(action_left(), arrow_y - 2,
                      ax - action_left() + 4, 4, BBEP_BLACK);
-    utf8font_drawSentance_buf("覆盖", ax + 20, center_y + g_line_h,
+    utf8font_drawSingleLine_buf("覆盖", ax + 20, center_y + g_line_h,
                               action_right(), g_line_h, buf, w, h);
 }
 
@@ -453,6 +478,7 @@ static void open_bookmark_panel() {
     g_bookmark_select = 0;
     g_bookmark_prev = 0;
     g_action_slot = -1;
+    if (g_ui.compact()) { refresh_full(); return; }
     t2_btn_capture_begin();
     render_bookmark_panel();
     partial_logical_x(bookmark_line_x(), action_left() - bookmark_line_x());
@@ -460,6 +486,12 @@ static void open_bookmark_panel() {
 }
 
 static void close_bookmark_panel() {
+    if (g_ui.compact()) {
+        g_view = TXT_SET_VIEW_MAIN;
+        g_action_slot = -1;
+        refresh_full();
+        return;
+    }
     t2_btn_capture_begin();
     clear_bookmark_panel(true);
     // The panel overlaps the right half of the lower main-menu labels. Restore
@@ -482,7 +514,7 @@ static void refresh_bookmark_selection() {
     t2_btn_capture_begin();
     draw_bookmark_bar(g_bookmark_prev, BBEP_WHITE);
     draw_bookmark_bar(g_bookmark_select, BBEP_BLACK);
-    partial_logical_x(bookmark_bar_x() - 1, bookmark_bar_w() + 3);
+    partial_logical_x(bookmark_bar_x() - 1, bookmark_bar_w() + 2);
     t2_btn_capture_end();
     g_bookmark_prev = g_bookmark_select;
 }
@@ -518,7 +550,7 @@ static void render_footer(uint8_t* buf, int w, int h) {
     char pn[32];
     snprintf(pn, sizeof(pn), "%d / %d",
              reader_document_current_page() + 1, reader_document_total_pages());
-    int pn_w = (int)(strlen(pn) * g_line_h * 0.6f);
+    int pn_w = utf8font_measure_text(pn);
     int pn_x = (w - pn_w) / 2;
     if (pn_x < 0) pn_x = 0;
     // 左下角电压
@@ -563,11 +595,13 @@ static void render_list() {
     utf8font_drawSentance_buf("阅读设置", g_x, g_y, g_max_w, g_line_h, buf, w, h);
 
     // 条目（左对齐，与目录一致）
-    for (int i = 0; i < TXT_SET_COUNT; i++) {
-        const char* label = i == TXT_SET_JUMP && reader_document_toc_count() > 0
-            ? "目录" : kItems[i];
-        utf8font_drawSentance_buf(label, g_x, item_y(i), g_max_w,
-                                  g_line_h, buf, w, h);
+    if (!g_ui.compact() || g_view == TXT_SET_VIEW_MAIN) {
+        for (int i = 0; i < TXT_SET_COUNT; i++) {
+            const char* label = i == TXT_SET_JUMP && reader_document_toc_count() > 0
+                ? "目录" : kItems[i];
+            utf8font_drawSentance_buf(label, g_x, item_y(i), g_max_w,
+                                      g_line_h, buf, w, h);
+        }
     }
 
     // Keep this hint on the same top row as “阅读设置”. ASCII O is present
@@ -589,7 +623,9 @@ static void refresh_full() {
     g_disp->setMode(BB_MODE_1BPP);
     g_disp->fillScreen(BBEP_WHITE);
     render_list();
-    if (g_view != TXT_SET_VIEW_TOC) draw_bar(g_select, BBEP_BLACK);
+    if (g_view != TXT_SET_VIEW_TOC &&
+        (!g_ui.compact() || g_view == TXT_SET_VIEW_MAIN))
+        draw_bar(g_select, BBEP_BLACK);
     g_select_prev = g_select;
     g_disp->fullUpdate(CLEAR_FAST, false);
     g_disp->backupPlane();
@@ -652,6 +688,9 @@ void reader_txt_set_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
 }
 
 void reader_txt_set_open() {
+    // MID lends the next-page work arena to the menu. The displayed page is
+    // retained separately by reader_document and survives all menu drawing.
+    reader_txt_invalidate_pre_render();
     g_select = TXT_SET_RETURN;
     g_select_prev = TXT_SET_RETURN;
     reset_view_state();

@@ -1,13 +1,16 @@
 #include "page_screenshot.h"
 
 #include "FastEPD.h"
+#include "sysmode.h"
 
 #include <Arduino.h>
+#include <dirent.h>
 #include <esp32s3/rom/miniz.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <utime.h>
 
 namespace {
 
@@ -118,24 +121,79 @@ void safe_stem(const char* source, char* out, size_t out_size) {
     out[used] = 0;
 }
 
-bool choose_path(const char* document_name, int page_number,
+bool choose_path(const char* book_title, int page_number,
                  char* path, size_t path_size) {
     struct stat st = {};
     if (stat(kScreenshotDir, &st) != 0 && mkdir(kScreenshotDir, 0755) != 0)
         return false;
 
+    char folder[241];
+    safe_stem(book_title, folder, sizeof(folder));
+    char book_dir[kPathSize];
+    const int dir_count = snprintf(book_dir, sizeof(book_dir), "%s/%s",
+                                   kScreenshotDir, folder);
+    if (dir_count <= 0 || static_cast<size_t>(dir_count) >= sizeof(book_dir) ||
+        (stat(book_dir, &st) != 0 && mkdir(book_dir, 0755) != 0)) return false;
+
     char stem[241];
-    safe_stem(document_name, stem, sizeof(stem));
+    safe_stem(book_title, stem, sizeof(stem));
     for (unsigned suffix = 0; suffix < 10000; ++suffix) {
         const int count = suffix == 0
-            ? snprintf(path, path_size, "%s/%s_p%04d.png", kScreenshotDir,
+            ? snprintf(path, path_size, "%s/%s_p%04d.png", book_dir,
                        stem, page_number)
             : snprintf(path, path_size, "%s/%s_p%04d_%03u.png",
-                       kScreenshotDir, stem, page_number, suffix);
+                       book_dir, stem, page_number, suffix);
         if (count <= 0 || static_cast<size_t>(count) >= path_size) return false;
         if (stat(path, &st) != 0) return true;
     }
     return false;
+}
+
+bool path_is_under(const char* path, const char* root) {
+    const size_t length = strlen(root);
+    return strncmp(path, root, length) == 0 &&
+           (path[length] == '/' || path[length] == 0);
+}
+
+bool remove_tree(const char* path, const char* allowed_root) {
+    if (!path_is_under(path, allowed_root) || strcmp(path, allowed_root) == 0)
+        return false;
+    struct stat st = {};
+    if (stat(path, &st) != 0) return true;
+    if (!S_ISDIR(st.st_mode)) return remove(path) == 0;
+    DIR* dir = opendir(path);
+    if (!dir) return false;
+    bool ok = true;
+    struct dirent* entry = nullptr;
+    while ((entry = readdir(dir)) != nullptr) {
+        if (strcmp(entry->d_name, ".") == 0 ||
+            strcmp(entry->d_name, "..") == 0) continue;
+        char child[kPathSize];
+        const int count = snprintf(child, sizeof(child), "%s/%s", path,
+                                   entry->d_name);
+        if (count <= 0 || static_cast<size_t>(count) >= sizeof(child) ||
+            !remove_tree(child, allowed_root)) ok = false;
+    }
+    closedir(dir);
+    return rmdir(path) == 0 && ok;
+}
+
+bool clear_children(const char* root) {
+    DIR* dir = opendir(root);
+    if (!dir) return true;
+    bool ok = true;
+    struct dirent* entry = nullptr;
+    while ((entry = readdir(dir)) != nullptr) {
+        if (strcmp(entry->d_name, ".") == 0 ||
+            strcmp(entry->d_name, "..") == 0) continue;
+        char child[kPathSize];
+        const int count = snprintf(child, sizeof(child), "%s/%s", root,
+                                   entry->d_name);
+        if (count <= 0 || static_cast<size_t>(count) >= sizeof(child) ||
+            !remove_tree(child, root)) ok = false;
+    }
+    closedir(dir);
+    return ok;
 }
 
 struct IdatWriter {
@@ -158,12 +216,10 @@ mz_bool idat_output(const void* data, int length, void* user) {
     return MZ_TRUE;
 }
 
-bool encode_png4(FILE* file, FASTEPD& disp) {
+bool encode_png4(FILE* file, FASTEPD& disp, const uint8_t* framebuffer) {
     const int width = disp.width();
     const int height = disp.height();
-    const uint8_t* framebuffer = disp.currentBuffer();
-    if (!file || !framebuffer || width <= 0 || height <= 0 ||
-        disp.getMode() != BB_MODE_4BPP) return false;
+    if (!file || !framebuffer || width <= 0 || height <= 0) return false;
 
     init_crc_table();
     static const uint8_t signature[8] = {
@@ -249,11 +305,11 @@ bool encode_png4(FILE* file, FASTEPD& disp) {
 
 } // namespace
 
-bool page_screenshot_save(FASTEPD& disp, const char* document_name,
+bool page_screenshot_save(FASTEPD& disp, const uint8_t* framebuffer, const char* book_title,
                           int page_number, char* out_path,
                           unsigned out_path_size) {
     char path[kPathSize];
-    if (!choose_path(document_name, page_number, path, sizeof(path))) {
+    if (!choose_path(book_title, page_number, path, sizeof(path))) {
         Serial.println("screenshot: cannot create output path");
         return false;
     }
@@ -263,13 +319,20 @@ bool page_screenshot_save(FASTEPD& disp, const char* document_name,
         return false;
     }
     const uint32_t started = millis();
-    const bool ok = encode_png4(file, disp) && fflush(file) == 0;
+    const bool ok = encode_png4(file, disp, framebuffer) && fflush(file) == 0;
     const long final_size = ftell(file);
     fclose(file);
     if (!ok) {
         remove(path);
         Serial.printf("screenshot: encode failed %s\n", path);
         return false;
+    }
+    const uint64_t saved_at = sysmode_rtc_timestamp();
+    if (saved_at) {
+        utimbuf times = {};
+        times.actime = times.modtime = static_cast<time_t>(saved_at);
+        if (utime(path, &times) != 0)
+            Serial.printf("screenshot: timestamp failed %s\n", path);
     }
     if (out_path && out_path_size) {
         strncpy(out_path, path, out_path_size - 1);
@@ -280,3 +343,21 @@ bool page_screenshot_save(FASTEPD& disp, const char* document_name,
     return true;
 }
 
+bool page_screenshot_clear_book(const char* book_title) {
+    char folder[241];
+    safe_stem(book_title, folder, sizeof(folder));
+    char path[kPathSize];
+    const int count = snprintf(path, sizeof(path), "%s/%s", kScreenshotDir,
+                               folder);
+    const bool ok = count > 0 && static_cast<size_t>(count) < sizeof(path) &&
+                    remove_tree(path, kScreenshotDir);
+    Serial.printf("screenshot: clear book status=%d path=%s\n", ok ? 1 : 0,
+                  count > 0 ? path : "");
+    return ok;
+}
+
+bool page_screenshot_clear_all() {
+    const bool ok = clear_children(kScreenshotDir);
+    Serial.printf("screenshot: clear all status=%d\n", ok ? 1 : 0);
+    return ok;
+}

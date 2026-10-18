@@ -67,6 +67,13 @@ void configure_layout() {
     kMainTextRight = kConnectorStart - g_ui.px(30);
     kConnectorWidth = g_ui.px(300);
     kPanelTextOffset = g_ui.px(1250);
+    if (g_ui.compact()) {
+        // At 1404px a side column cannot hold the 60/80px choice labels.
+        // Choices replace the list while the cover and metadata stay above.
+        kMainTextRight = g_right - g_x;
+        kPanelTextOffset = 0;
+        kPanelBarOffset = -g_line_h * 3 / 5 - g_ui.px(12);
+    }
 }
 
 int preview_x() { return g_x; }
@@ -123,7 +130,7 @@ int bar_x() {
                    : g_x - bar_w() - g_ui.px(12);
 }
 int row_y(int item) {
-    if (panel())
+    if (panel() && !g_ui.compact())
         return g_y + (kMenuFirstRow + g_parent_selected + item) * g_line_h;
     return g_y + (kMenuFirstRow + item) * g_line_h;
 }
@@ -301,39 +308,51 @@ void draw_image_info() {
     const int max_width = right - x;
     snprintf(line, sizeof(line), "图片名  %s", filename);
     fit_ellipsis(line, clipped, sizeof(clipped), max_width);
-    utf8font_drawSingleLine_buf(clipped, x, preview_y() + g_ui.px(35),
+    const int info_y = preview_y() + g_ui.px(35);
+    const int info_step = max(g_line_h, g_ui.px(115));
+    utf8font_drawSingleLine_buf(clipped, x, info_y,
                                 right, g_line_h, g_disp->currentBuffer(),
                                 g_disp->width(), g_disp->height());
     snprintf(line, sizeof(line), "大小  %s", size_text);
-    utf8font_drawSingleLine_buf(line, x, preview_y() + g_ui.px(150),
+    utf8font_drawSingleLine_buf(line, x, info_y + info_step,
                                 right, g_line_h, g_disp->currentBuffer(),
                                 g_disp->width(), g_disp->height());
-    snprintf(line, sizeof(line), "上传时间  %s", time_text);
-    utf8font_drawSingleLine_buf(line, x, preview_y() + g_ui.px(265),
+    snprintf(line, sizeof(line), g_ui.compact() ? "上传时间" : "上传时间  %s", time_text);
+    utf8font_drawSingleLine_buf(line, x, info_y + 2 * info_step,
                                 right, g_line_h, g_disp->currentBuffer(),
                                 g_disp->width(), g_disp->height());
+    if (g_ui.compact())
+        utf8font_drawSingleLine_buf(time_text, x, info_y + 3 * info_step,
+                                    right, g_line_h, g_disp->currentBuffer(),
+                                    g_disp->width(), g_disp->height());
 }
 
-void draw_screen() {
-    g_disp->setMode(BB_MODE_4BPP);
-    g_disp->fillScreen(0x0f);
-    utf8font_drawSingleLine_buf("图片设置", g_x, g_y, g_right, g_line_h,
+void draw_controls() {
+    const char* heading = "图片设置";
+    if (g_ui.compact() && panel()) {
+        static const char* const titles[] = {
+            "图片设置", "图片设置 / 角度", "图片设置 / 色阶",
+            "图片设置 / 大小", "图片设置 / 抖动", "图片设置 / 删除"
+        };
+        heading = titles[g_view];
+    }
+    utf8font_drawSingleLine_buf(heading, g_x, g_y, g_right, g_line_h,
                                 g_disp->currentBuffer(), g_disp->width(),
                                 g_disp->height());
     char text[160];
     const View saved = g_view;
     if (panel()) g_view = VIEW_MAIN;
-    draw_preview();
-    draw_image_info();
-    for (int i = 0; i < 8; ++i)
-        utf8font_drawSingleLine_buf(label(i, text, sizeof(text)), g_x,
-                                    row_y(i), g_x + kMainTextRight, g_line_h,
-                                    g_disp->currentBuffer(), g_disp->width(),
-                                    g_disp->height());
+    if (!g_ui.compact() || saved == VIEW_MAIN) {
+        for (int i = 0; i < 8; ++i)
+            utf8font_drawSingleLine_buf(label(i, text, sizeof(text)), g_x,
+                                        row_y(i), g_x + kMainTextRight, g_line_h,
+                                        g_disp->currentBuffer(), g_disp->width(),
+                                        g_disp->height());
+    }
     g_view = saved;
     if (panel()) {
         const int connector_y = row_y(0) + g_ui.px(35);
-        g_disp->fillRect(g_x + kConnectorStart, connector_y,
+        if (!g_ui.compact()) g_disp->fillRect(g_x + kConnectorStart, connector_y,
                          kConnectorWidth, max(2, g_ui.px(4)), BBEP_BLACK);
         for (int i = 0; i < count(); ++i)
             utf8font_drawSingleLine_buf(label(i, text, sizeof(text)),
@@ -343,18 +362,32 @@ void draw_screen() {
     }
 }
 
+void draw_screen() {
+    g_disp->setMode(BB_MODE_4BPP);
+    g_disp->fillScreen(0x0f);
+    draw_preview();
+    draw_image_info();
+    draw_controls();
+}
+
 void refresh_full() {
     t2_btn_capture_begin();
     loading_ui_begin();
     if (preview_needs_cache())
         loading_ui_promote(LOADING_UI_IMAGE_CACHE, g_path);
+    img_cache_batch_begin();
     draw_screen();
     loading_ui_take_shown();
     // The selection bar below is the final refresh and closes the rails.
     g_disp->fullUpdate(CLEAR_FAST, true);
+    img_cache_batch_end();
     g_disp->backupPlane();
     loading_ui_end();
     g_disp->begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
+    // Model the already displayed controls so subpanels can erase them in
+    // 1bpp. Keep the grayscale preview out of both overlay planes.
+    draw_controls();
+    g_disp->backupPlane();
     draw_bar(g_selected, BBEP_BLACK);
     const int x = bar_x();
     int start = 0, end = g_disp->height() - 1;
@@ -385,43 +418,30 @@ void refresh_selection() {
     g_previous = g_selected;
 }
 
-void refresh_thumbnail_cache_line(bool old_value) {
-    char old_text[64], new_text[64];
-    snprintf(old_text, sizeof(old_text), "缩略图缓存  [%s]",
-             old_value ? "更新" : "保持");
-    snprintf(new_text, sizeof(new_text), "缩略图缓存  [%s]",
-             g_update_thumbnail_on_exit ? "更新" : "保持");
-    const int text_w = max(utf8font_measure_text(old_text),
-                           utf8font_measure_text(new_text));
-    const int width = min(kMainTextRight,
-                          text_w + max(8, g_ui.px(12)));
-    const int y = row_y(5);
-
+void refresh_controls(View next_view, int next_selected) {
     t2_btn_capture_begin();
-    // The physical base page is 4bpp, while this small update is 1bpp. Build a
-    // fresh overlay model containing the selection frame, then describe the
-    // old and new label independently in the comparison/current planes.
-    g_disp->begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
+    g_disp->setMode(BB_MODE_1BPP);
+    draw_bar(g_selected, BBEP_WHITE);
+    const int left = g_x - bar_w() - g_ui.px(12) - 1;
+    const int top = g_y + kMenuFirstRow * g_line_h - 1;
+    // Only controls are replaced; the thumbnail and metadata above stay put.
+    g_disp->fillRect(left, top, g_right - left,
+                     g_disp->height() - g_y - top, BBEP_WHITE);
+    if (g_ui.compact())
+        g_disp->fillRect(g_x, g_y, g_right - g_x, g_line_h, BBEP_WHITE);
+    g_view = next_view;
+    g_selected = g_previous = next_selected;
+    draw_controls();
     draw_bar(g_selected, BBEP_BLACK);
-    g_disp->backupPlane();
-    utf8font_drawSingleLine_buf(old_text, g_x, y, g_x + width, g_line_h,
-                                g_disp->previousBuffer(), g_disp->width(),
-                                g_disp->height());
-    utf8font_drawSingleLine_buf(new_text, g_x, y, g_x + width, g_line_h,
-                                g_disp->currentBuffer(), g_disp->width(),
-                                g_disp->height());
-
-    int start, end;
+    int start = 0, end = g_disp->height() - 1;
     const int rot = g_disp->getRotation();
     if (rot == 90 || rot == 270) {
-        start = g_disp->width() - g_x - width - 1;
-        end = g_disp->width() - g_x;
-    } else {
-        start = y - 1;
-        end = y + g_line_h;
+        // left already includes the erased frame's one-pixel cleanup ring.
+        // Leave one further native scan line outside both changed endpoints.
+        start = g_disp->width() - g_right - 1;
+        end = g_disp->width() - left;
     }
-    g_disp->partialUpdate(false, max(0, start - 1),
-                          min(g_disp->height() - 1, end + 1));
+    g_disp->partialUpdate(false, max(0, start), end);
     t2_btn_capture_end();
 }
 
@@ -443,15 +463,11 @@ ImageSetResult finish_editing() {
 
 void open_panel(View view, int selected) {
     g_parent_selected = g_selected;
-    g_view = view;
-    g_selected = g_previous = selected;
-    refresh_full();
+    refresh_controls(view, selected);
 }
 
 void close_panel() {
-    g_view = VIEW_MAIN;
-    g_selected = g_previous = g_parent_selected;
-    refresh_full();
+    refresh_controls(VIEW_MAIN, g_parent_selected);
 }
 
 } // namespace
@@ -566,14 +582,13 @@ ImageSetResult image_set_enter() {
     if (g_selected == 3) { open_panel(VIEW_SIZE, g_fullscreen ? 1 : 0); return IMAGE_SET_STAY; }
     if (g_selected == 4) { open_panel(VIEW_DITHER, g_dither ? 1 : 0); return IMAGE_SET_STAY; }
     if (g_selected == 5) {
-        const bool old_value = g_update_thumbnail_on_exit;
         g_update_thumbnail_on_exit = !g_update_thumbnail_on_exit;
-        refresh_thumbnail_cache_line(old_value);
+        refresh_controls(g_view, g_selected);
         return IMAGE_SET_STAY;
     }
     if (g_selected == 6) {
         img_clear_caches(g_path); g_cache_cleared = g_changed = true;
-        refresh_full(); return IMAGE_SET_STAY;
+        refresh_controls(g_view, g_selected); return IMAGE_SET_STAY;
     }
     if (g_allow_delete) open_panel(VIEW_DELETE, 0);
     return IMAGE_SET_STAY;

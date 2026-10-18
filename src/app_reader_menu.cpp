@@ -2,6 +2,7 @@
 #include "app_reader.h"
 #include "sd.h"
 #include "utf8font.h"
+#include "ui_text.h"
 #include "FastEPD.h"
 #include "sysmode.h"
 #include "btn.h"
@@ -84,8 +85,6 @@ static void render_list() {
     int w = scr_w(), h = scr_h();
     const int text_x = list_text_x();
 
-    char title[512];
-    snprintf(title, sizeof(title), "%s  (%d项)", sd_dir_path(), n);
     // Rebuild the header with a measured trailing count. The path receives
     // exactly the remaining pixels, regardless of the count's digit length.
     char count_text[32], clipped_path[448];
@@ -95,8 +94,11 @@ static void render_list() {
     fit_text_ellipsis(sd_dir_path(), clipped_path, sizeof(clipped_path),
                       header_right - text_x - count_width -
                           max(1, g_line_h / 3));
-    snprintf(title, sizeof(title), "%s  %s", clipped_path, count_text);
-    utf8font_drawSingleLine_buf(title, text_x, g_y, header_right,
+    const int count_x = header_right - count_width;
+    utf8font_drawSingleLine_buf(clipped_path, text_x, g_y,
+                                count_x - max(1, g_line_h / 3),
+                                g_line_h, buf, w, h);
+    utf8font_drawSingleLine_buf(count_text, count_x, g_y, header_right,
                                 g_line_h, buf, w, h);
     t2_btn_capture_poll();
 
@@ -159,13 +161,20 @@ static void render_list() {
     char page[32];
     snprintf(page, sizeof(page), "%d/%d页", total > 0 ? g_page + 1 : 0,
              total);
-    const int page_w = utf8font_measure_text(page);
-    sysmode_draw_footer_text(*g_disp, footer_warning, page,
-                             (w - page_w) / 2, foot_y, w - 5, g_line_h);
-
     char time_text[16];
     sysmode_format_rtc_time(time_text, sizeof(time_text));
     const int time_w = utf8font_measure_text(time_text);
+    const int center_left = 5 + utf8font_measure_text(voltage) + g_line_h / 3;
+    int center_right = w - time_w - 5 - g_line_h / 3;
+    if (app_is_shift())
+        center_right = min(center_right,
+            w * 3 / 4 - utf8font_measure_text("SHIFT") / 2 - g_line_h / 3);
+    char fitted_page[32];
+    ui_fit_text(page, fitted_page, sizeof(fitted_page), center_right - center_left);
+    const int page_w = utf8font_measure_text(fitted_page);
+    const int page_x = max(center_left, min((w - page_w) / 2, center_right - page_w));
+    sysmode_draw_footer_text(*g_disp, footer_warning, fitted_page,
+                             page_x, foot_y, center_right, g_line_h);
     if (app_is_shift()) {
         const int shift_w = utf8font_measure_text("SHIFT");
         const int shift_x = w * 3 / 4 - shift_w / 2;

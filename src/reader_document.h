@@ -42,6 +42,8 @@ void reader_document_close();
 bool reader_document_is_open();
 ReaderDocumentType reader_document_type();
 const char* reader_document_name();
+// Metadata title when available, otherwise the extension-free filename.
+const char* reader_document_title();
 
 void reader_document_next_page();
 void reader_document_prev_page();
@@ -64,6 +66,12 @@ bool reader_document_toc_jump(int index);
 
 void reader_document_render();
 void reader_document_render_screenshot();
+// Retain only successfully displayed 4bpp pages before the work arena is
+// reused for pre-rendering/menus/overlays. Released when closing the book.
+void reader_document_capture_current_frame();
+const uint8_t* reader_document_current_frame();
+bool reader_document_restore_current_frame();
+void reader_document_invalidate_current_frame();
 void reader_document_show_current();
 void reader_document_pre_render();
 void reader_document_save_progress();
@@ -84,3 +92,6 @@ uint64_t reader_document_total_reading_time_sec();
 int reader_document_bookmark_page(int slot);
 bool reader_document_bookmark_set_current(int slot);
 bool reader_document_bookmark_jump(int slot);
+
+// Preserve elapsed reading time when a wall-clock source corrects the RTC.
+void reader_document_clock_changed(uint64_t old_time, uint64_t new_time);

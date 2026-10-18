@@ -1559,15 +1559,42 @@ void bbepRowControl(FASTEPDSTATE *pState, int iType)
     return;
 } /* bbepRowControl() */
 
-// The data needs to come from a DMA buffer or the Espressif DMA driver
-// will allocate (and leak) an internal buffer each time
-void bbepWriteRow(FASTEPDSTATE *pState, uint8_t *pData, int iLen, int bRowStep)
+// Keep the complete DMA transactions disjoint, including trailing clocks.
+// ED115OC1 has a 690-byte payload, which also needs alignment padding between
+// the two buffers (the transmitted byte count itself stays unchanged).
+static int bbepDMAStride(const FASTEPDSTATE *pState)
 {
-    esp_err_t err;
+    return (pState->native_width / 4 + pState->panelDef.iLinePadding + 15) & ~15;
+}
 
+static int bbepWaitDMA(void)
+{
+    if (dma_is_done) return BBEP_SUCCESS;
+    const uint32_t started = (uint32_t)micros();
     while (!dma_is_done) {
+        if ((uint32_t)((uint32_t)micros() - started) >= 100000U) {
+#ifdef ARDUINO
+            Serial.println("EPD: row DMA completion timeout");
+#endif
+            // Do not pretend that an outstanding DMA owns no buffer. A later
+            // update must wait for its real completion before reusing memory.
+            return BBEP_IO_ERROR;
+        }
         delayMicroseconds(1);
     }
+    return BBEP_SUCCESS;
+}
+
+static int bbepUpdateError(FASTEPDSTATE *pState, int error)
+{
+    pState->last_error = error;
+    if (pState->pfnEinkPower) (*pState->pfnEinkPower)(pState, 0);
+    return error;
+}
+
+int bbepWriteRow(FASTEPDSTATE *pState, uint8_t *pData, int iLen, int bRowStep)
+{
+    if (bbepWaitDMA() != BBEP_SUCCESS) return BBEP_IO_ERROR;
     if (pState->pfnUpdateCallback &&
         ((++pState->updateCallbackDivider & 31U) == 0)) {
         (*pState->pfnUpdateCallback)(pState->pUpdateCallbackUser);
@@ -1577,19 +1604,59 @@ void bbepWriteRow(FASTEPDSTATE *pState, uint8_t *pData, int iLen, int bRowStep)
     }
     if (bSlowSPH) {
         gpio_set_level(u8SPH, 0); // SPH/CS active
-//        gpio_set_level(u8CKV, 1); // CKV on
     }
+    memset(pData + iLen, 0, pState->panelDef.iLinePadding);
     dma_is_done = false;
     gpio_set_level((gpio_num_t)pState->panelDef.ioCKV, 1); // CKV on
-    err = esp_lcd_panel_io_tx_color(io_handle, -1, pData, iLen + pState->panelDef.iLinePadding);
+    const esp_err_t err = esp_lcd_panel_io_tx_color(io_handle, -1, pData, iLen + pState->panelDef.iLinePadding);
     if (err != ESP_OK) {
-     //   Serial.printf("Error %d sending LCD data\n", (int)err);
+        // Rejected transactions do not produce a completion callback.
+        dma_is_done = true;
+        if (bSlowSPH) gpio_set_level(u8SPH, 1);
+#ifdef ARDUINO
+        Serial.printf("EPD: row DMA submission failed rc=%d\n", (int)err);
+#endif
+        return BBEP_IO_ERROR;
     }
-//    while (!dma_is_done) {
-//        delayMicroseconds(1);
-//        vTaskDelay(0);
-//    }
+    return BBEP_SUCCESS;
 } /* bbepWriteRow() */
+
+// One source byte always represents eight monochrome pixels. Iterating by
+// bytes also handles the last eight pixels of widths such as 2760 and 1448.
+static void bbepMonoRow(const FASTEPDSTATE *pState, uint8_t *dst,
+                        const uint8_t *src, uint8_t invert)
+{
+    const int count = pState->native_width / 8;
+    const bool mirror = (pState->iFlags & BB_PANEL_FLAG_MIRROR_X) != 0;
+    const uint16_t invert16 = invert ? 0xffff : 0;
+    for (int x = 0; x < count; ++x) {
+        const uint8_t pixel = src[mirror ? count - 1 - x : x] ^ invert;
+        const uint16_t code = LUTB_16[pixel] ^ invert16;
+        memcpy(dst + x * 2, &code, sizeof(code));
+    }
+}
+
+static void bbepGrayRow(const FASTEPDSTATE *pState, uint8_t *dst,
+                        const uint8_t *src, const uint8_t *upper,
+                        const uint8_t *lower, uint8_t invert)
+{
+    const int count = pState->native_width / 4;
+    if (pState->iFlags & BB_PANEL_FLAG_MIRROR_X) {
+        for (int x = 0; x < count; ++x)
+            dst[x] = invert ^ (upper[src[count * 2 - 1 - x * 2] ^ invert] |
+                               lower[src[count * 2 - 2 - x * 2] ^ invert]);
+    } else {
+        int x = 0;
+        for (; x + 3 < count; x += 4, src += 8) {
+            dst[x]     = invert ^ (upper[src[0] ^ invert] | lower[src[1] ^ invert]);
+            dst[x + 1] = invert ^ (upper[src[2] ^ invert] | lower[src[3] ^ invert]);
+            dst[x + 2] = invert ^ (upper[src[4] ^ invert] | lower[src[5] ^ invert]);
+            dst[x + 3] = invert ^ (upper[src[6] ^ invert] | lower[src[7] ^ invert]);
+        }
+        for (; x < count; ++x, src += 2)
+            dst[x] = invert ^ (upper[src[0] ^ invert] | lower[src[1] ^ invert]);
+    }
+}
 
 uint8_t TPS65185PowerGood(void)
 {
@@ -1641,33 +1708,34 @@ int bbepSetDefinedPanel(FASTEPDSTATE *pState, int iPanel)
 {
     if (!pState) return BBEP_ERROR_BAD_PARAMETER;
     if (iPanel < 0 || iPanel >= BBEP_DISPLAY_COUNT) return BBEP_ERROR_BAD_PARAMETER;
+    int rc;
     switch (iPanel) {
         case BBEP_DISPLAY_EC060TC1:
-            bbepSetPanelSize(pState, 1024, 758, BB_PANEL_FLAG_NONE, -1600);
-            bbepSetCustomMatrix(pState, u8SixInchMatrix, sizeof(u8SixInchMatrix));
-            break;
+            rc = bbepSetPanelSize(pState, 1024, 758, BB_PANEL_FLAG_NONE, -1600);
+            if (rc != BBEP_SUCCESS) return rc;
+            return bbepSetCustomMatrix(pState, u8SixInchMatrix, sizeof(u8SixInchMatrix));
         case BBEP_DISPLAY_EC060KD1:
-            bbepSetPanelSize(pState, 1448, 1072, BB_PANEL_FLAG_NONE, -1600);
-            bbepSetCustomMatrix(pState, u8SixInchMatrix, sizeof(u8SixInchMatrix));
-            break;
+            rc = bbepSetPanelSize(pState, 1448, 1072, BB_PANEL_FLAG_NONE, -1600);
+            if (rc != BBEP_SUCCESS) return rc;
+            return bbepSetCustomMatrix(pState, u8SixInchMatrix, sizeof(u8SixInchMatrix));
         case BBEP_DISPLAY_ED0970TC1:
-            bbepSetPanelSize(pState, 1280, 825, BB_PANEL_FLAG_NONE, -1600);
-            bbepSetCustomMatrix(pState, u8NineInchMatrix, sizeof(u8NineInchMatrix));
-            break;
+            rc = bbepSetPanelSize(pState, 1280, 825, BB_PANEL_FLAG_NONE, -1600);
+            if (rc != BBEP_SUCCESS) return rc;
+            return bbepSetCustomMatrix(pState, u8NineInchMatrix, sizeof(u8NineInchMatrix));
         case BBEP_DISPLAY_ED103TC2:
-            bbepSetPanelSize(pState, 1872, 1404, BB_PANEL_FLAG_MIRROR_X, -1600);
-            bbepSetCustomMatrix(pState, u8TenPointThreeMatrix, sizeof(u8TenPointThreeMatrix));
-            break;
+            rc = bbepSetPanelSize(pState, 1872, 1404, BB_PANEL_FLAG_MIRROR_X, -1600);
+            if (rc != BBEP_SUCCESS) return rc;
+            return bbepSetCustomMatrix(pState, u8TenPointThreeMatrix, sizeof(u8TenPointThreeMatrix));
         case BBEP_DISPLAY_ED052TC4:
-            bbepSetPanelSize(pState, 1280, 720, BB_PANEL_FLAG_MIRROR_X, -1600);
-            bbepSetCustomMatrix(pState, u8FivePointTwoMatrix, sizeof(u8FivePointTwoMatrix));
-            break;
+            rc = bbepSetPanelSize(pState, 1280, 720, BB_PANEL_FLAG_MIRROR_X, -1600);
+            if (rc != BBEP_SUCCESS) return rc;
+            return bbepSetCustomMatrix(pState, u8FivePointTwoMatrix, sizeof(u8FivePointTwoMatrix));
         case BBEP_DISPLAY_ED1150C1:
             // Experimental ED115OC1 VCOM value matching current FastEPD upstream.
             // This is a comparison test, not a substitute for panel-specific calibration.
-            bbepSetPanelSize(pState, 2760, 2070, BB_PANEL_FLAG_NONE, -1000);
-            bbepSetCustomMatrix(pState, u8ED115OC1Matrix, sizeof(u8ED115OC1Matrix));
-            break;
+            rc = bbepSetPanelSize(pState, 2760, 2070, BB_PANEL_FLAG_NONE, -1000);
+            if (rc != BBEP_SUCCESS) return rc;
+            return bbepSetCustomMatrix(pState, u8ED115OC1Matrix, sizeof(u8ED115OC1Matrix));
     } // switch on panel
     return BBEP_SUCCESS;
 } /* bbepSetDefinedPanel() */
@@ -1679,33 +1747,48 @@ int bbepSetPanelSize(FASTEPDSTATE *pState, int width, int height, int flags, int
     int iPasses;
     uint8_t *pMatrix;
 
+    if (!pState || width <= 0 || height <= 0) return BBEP_ERROR_BAD_PARAMETER;
+    if (pState->iPanelType != BB_PANEL_VIRTUAL &&
+        ((width & 7) || width / 4 + pState->panelDef.iLinePadding > MAX_TX_SIZE ||
+         pState->panelDef.iLinePadding < 0)) return BBEP_ERROR_BAD_PARAMETER;
     if (pState->pCurrent) return BBEP_ERROR_BAD_PARAMETER; // panel size is already set
 
     pState->width = pState->native_width = width;
     pState->height = pState->native_height = height;
     pState->iFlags = flags;
     pState->iVCOM = iVCOM;
-    pState->pCurrent = (uint8_t *)heap_caps_aligned_alloc(16, (pState->width * pState->height) / 2, MALLOC_CAP_SPIRAM); // current pixels
+    // 4bpp streams directly into DMA. In 1bpp the same arena holds the
+    // current plane, history and expanded 2bpp drive codes, all disjoint.
+    const size_t pixels = (size_t)width * height;
+    const size_t monoStride = (pixels / 8 + 15) & ~(size_t)15;
+    const size_t arenaSize = pState->iPanelType == BB_PANEL_VIRTUAL
+        ? pixels / 2 : 2 * monoStride + pixels / 4;
+    pState->pCurrent = (uint8_t *)heap_caps_aligned_alloc(16, arenaSize, MALLOC_CAP_SPIRAM);
     if (!pState->pCurrent) return BBEP_ERROR_NO_MEMORY;
     if (pState->iPanelType == BB_PANEL_VIRTUAL) {
         return BBEP_SUCCESS; // for graphics only
     }
-    pState->pPrevious = &pState->pCurrent[(width/4) * height]; // comparison with previous buffer (only 1-bpp mode)
-    pState->pTemp = (uint8_t *)heap_caps_aligned_alloc(16, (pState->width * pState->height) / 4, MALLOC_CAP_SPIRAM); // LUT data
-    if (!pState->pTemp) {
+    pState->pPrevious = pState->pCurrent + monoStride;
+    pState->pTemp = pState->pCurrent + 2 * monoStride;
+    // Each DMA slot includes its own trailing clocks and alignment bytes.
+    pState->dma_buf = (uint8_t *)heap_caps_aligned_alloc(
+        16, 2 * bbepDMAStride(pState), MALLOC_CAP_DMA | MALLOC_CAP_INTERNAL);
+    iPasses = (pState->panelDef.iMatrixSize / 16);
+    uint8_t *grayLower = (uint8_t *)malloc(256 * iPasses);
+    uint8_t *grayUpper = (uint8_t *)malloc(256 * iPasses);
+    if (!pState->dma_buf || !grayLower || !grayUpper) {
+        free(grayLower);
+        free(grayUpper);
+        free(pState->dma_buf);
         free(pState->pCurrent);
+        pState->dma_buf = pState->pTemp = pState->pPrevious = pState->pCurrent = NULL;
         return BBEP_ERROR_NO_MEMORY;
     }
-    // Allocate memory for each line to transmit
-    pState->dma_buf = (uint8_t *)heap_caps_malloc((pState->width / 2) + pState->panelDef.iLinePadding + 16, MALLOC_CAP_DMA);
-    iPasses = (pState->panelDef.iMatrixSize / 16); // number of passes
-    pGrayLower = (uint8_t *)malloc(256 * iPasses);
-    if (!pGrayLower) return BBEP_ERROR_NO_MEMORY;
-    pGrayUpper = (uint8_t *)malloc(256 * iPasses);
-    if (!pGrayUpper) {
-        free(pGrayLower);
-        return BBEP_ERROR_NO_MEMORY;
-    }
+    memset(pState->dma_buf, 0, 2 * bbepDMAStride(pState));
+    free(pGrayLower);
+    free(pGrayUpper);
+    pGrayLower = grayLower;
+    pGrayUpper = grayUpper;
     //Serial.printf("passes = %d\n", iPasses);
     // Prepare grayscale lookup tables
     pMatrix = (uint8_t *)pState->panelDef.pGrayMatrix;
@@ -1862,19 +1945,22 @@ int bbepSetCustomMatrix(FASTEPDSTATE *pState, const uint8_t *pMatrix, size_t mat
 int iPasses;
 
     if (pState == NULL || pMatrix == NULL) return BBEP_ERROR_BAD_PARAMETER;
-    if ((matrix_size & 15) != 0) return BBEP_ERROR_BAD_PARAMETER; // must be divisible by 16
-    if (pGrayLower) free(pGrayLower);
-    if (pGrayUpper) free(pGrayUpper);
-    iPasses = (int)matrix_size / 16; // number of passes
-    pState->panelDef.pGrayMatrix = (uint8_t *)pMatrix;
+    if (matrix_size == 0 || (matrix_size & 15) != 0) return BBEP_ERROR_BAD_PARAMETER;
+    iPasses = (int)matrix_size / 16;
+    uint8_t *grayLower = (uint8_t *)malloc(256 * iPasses);
+    uint8_t *grayUpper = (uint8_t *)malloc(256 * iPasses);
+    if (!grayLower || !grayUpper) {
+        free(grayLower);
+        free(grayUpper);
+        return BBEP_ERROR_NO_MEMORY;
+    }
+    // Publish only after both allocations succeed; an OOM keeps the old LUT.
+    free(pGrayLower);
+    free(pGrayUpper);
+    pGrayLower = grayLower;
+    pGrayUpper = grayUpper;
+    pState->panelDef.pGrayMatrix = pMatrix;
     pState->panelDef.iMatrixSize = matrix_size;
-    pGrayLower = (uint8_t *)malloc(256 * iPasses);
-    if (!pGrayLower) return BBEP_ERROR_NO_MEMORY;
-    pGrayUpper = (uint8_t *)malloc(256 * iPasses);
-        if (!pGrayUpper) {
-            free(pGrayLower);
-            return BBEP_ERROR_NO_MEMORY;
-        }
     // Prepare grayscale lookup tables
     for (int j = 0; j < iPasses; j++) {
         for (int i = 0; i < 256; i++) {
@@ -1910,97 +1996,96 @@ bool bbepEinkPowerService(FASTEPDSTATE *pState)
 //
 int bbepFixRect(FASTEPDSTATE *pState, BB_RECT *pRect, int *iStartCol, int *iEndCol, int *iStartRow, int *iEndRow)
 {
+    if (pRect->w <= 0 || pRect->h <= 0) return 1;
+    int64_t right = (int64_t)pRect->x + pRect->w - 1;
+    int64_t bottom = (int64_t)pRect->y + pRect->h - 1;
+    if (pRect->x >= pState->width || pRect->y >= pState->height ||
+        right < 0 || bottom < 0) return 1;
+    *iStartCol = pRect->x < 0 ? 0 : pRect->x;
+    *iStartRow = pRect->y < 0 ? 0 : pRect->y;
+    *iEndCol = right >= pState->width ? pState->width - 1 : (int)right;
+    *iEndRow = bottom >= pState->height ? pState->height - 1 : (int)bottom;
     int i;
-        *iStartCol = pRect->x;
-        *iEndCol = *iStartCol + pRect->w - 1;
-        *iStartRow = pRect->y;
-        *iEndRow = *iStartRow + pRect->h - 1;
-        if (*iStartCol >= *iEndCol || *iStartRow >= *iEndRow) return 1; // invalid area
-
-        if (*iStartCol < 0) *iStartCol = 0;
-        if (*iStartRow < 0) *iStartRow = 0;
-        if (*iEndCol >= pState->width) *iEndCol = pState->width - 1;
-        if (*iEndRow >= pState->height) *iEndRow = pState->height - 1;
-        switch (pState->rotation) { // rotate to native panel direction
-            case 0: // nothing to do
-                break;
-            case 90:
-                i = *iStartCol;
-                *iStartCol = *iStartRow;
-                *iStartRow = pState->width - 1 - *iEndCol;
-                *iEndCol = *iEndRow;
-                *iEndRow = pState->width - 1 - i; // iStartCol
-                break;
-            case 270:
-                i = *iStartCol;
-                *iStartCol = pState->height - 1 - *iEndRow;
-                *iEndRow = *iEndCol;
-                *iEndCol = pState->height - 1 - *iStartRow;
-                *iStartRow = i; // iStartCol
-                break;
-            case 180:
-                i = *iStartCol;
-                *iStartCol = pState->width - 1 - *iEndCol;
-                *iEndCol = pState->width - 1 - i;
-                i = *iStartRow;
-                *iStartRow = pState->height - 1 - *iEndRow;
-                *iEndRow = pState->height - 1 - i;
-                break;
+    switch (pState->rotation) {
+        case 90:
+            i = *iStartCol;
+            *iStartCol = *iStartRow;
+            *iStartRow = pState->width - 1 - *iEndCol;
+            *iEndCol = *iEndRow;
+            *iEndRow = pState->width - 1 - i;
+            break;
+        case 270: {
+            const int oldLeft = *iStartCol, oldRight = *iEndCol;
+            *iStartCol = pState->height - 1 - *iEndRow;
+            *iEndCol = pState->height - 1 - *iStartRow;
+            *iStartRow = oldLeft;
+            *iEndRow = oldRight;
+            break;
         }
+        case 180:
+            i = *iStartCol;
+            *iStartCol = pState->width - 1 - *iEndCol;
+            *iEndCol = pState->width - 1 - i;
+            i = *iStartRow;
+            *iStartRow = pState->height - 1 - *iEndRow;
+            *iEndRow = pState->height - 1 - i;
+            break;
+    }
     return 0;
 } /* bbepFixRect() */
 
-//
-// Clear the display with the given code for the given number of repetitions
-//
-void bbepClear(FASTEPDSTATE *pState, uint8_t val, uint8_t count, BB_RECT *pRect)
+static void bbepBuildRowMask(const FASTEPDSTATE *pState, int left, int right)
 {
-    uint8_t u8;
-    int i, k, dy, iStartCol, iEndCol, iStartRow, iEndRow; // clipping area
+    if (pState->iFlags & BB_PANEL_FLAG_MIRROR_X) {
+        const int oldLeft = left;
+        left = pState->native_width - 1 - right;
+        right = pState->native_width - 1 - oldLeft;
+    }
+    memset(u8Cache, 0, pState->native_width / 4);
+    const int first = left / 4, last = right / 4;
+    memset(u8Cache + first, 0xff, last - first + 1);
+    u8Cache[first] &= 0xff >> ((left & 3) * 2);
+    u8Cache[last] &= 0xff << ((3 - (right & 3)) * 2);
+}
+
+#define BBEP_TRY_UPDATE(call) do { \
+    const int update_rc = (call); \
+    if (update_rc != BBEP_SUCCESS) return bbepUpdateError(pState, update_rc); \
+} while (0)
+
+// Clear passes use the same disjoint ping-pong slots as image data. Waiting
+// before a frame boundary also prevents ROW_START from interrupting its tail.
+int bbepClear(FASTEPDSTATE *pState, uint8_t val, uint8_t count, BB_RECT *pRect)
+{
+    int left = 0, top = 0, right = pState->native_width - 1;
+    int bottom = pState->native_height - 1;
+    if (pRect && bbepFixRect(pState, pRect, &left, &right, &top, &bottom))
+        return BBEP_ERROR_BAD_PARAMETER;
+    if (!pState->dma_buf) return BBEP_ERROR_NO_MEMORY;
+    BBEP_TRY_UPDATE(bbepWaitDMA());
     if (val == BB_CLEAR_LIGHTEN) val = 0xaa;
     else if (val == BB_CLEAR_DARKEN) val = 0x55;
-    else if (val == BB_CLEAR_NEUTRAL) val = 0x00;
-    else val = 0xff; // skip
-
-    if (pRect) {
-        if (bbepFixRect(pState, pRect, &iStartCol, &iEndCol, &iStartRow, &iEndRow)) return;
-    } else { // use the whole display
-        iStartCol = iStartRow = 0;
-        iEndCol = pState->native_width - 1;
-        iEndRow = pState->native_height - 1;
-    }
-    // Prepare masked row
-    memset(u8Cache, val, pState->native_width / 4);
-    i = iStartCol/4;
-    memset(u8Cache, 0xff, i); // whole bytes on left side
-    if ((iStartCol & 3) != 0) { // partial byte
-        u8 = 0xff << ((4-(iStartCol & 3))*2);
-        u8 |= val;
-        u8Cache[i] = u8;
-    }
-    i = (iEndCol + 3)/4;
-    memset(&u8Cache[i], 0xff, (pState->native_width / 4) - i); // whole bytes on right side
-    if ((iEndCol & 3) != 3) { // partial byte
-        u8 = 0xff >> (((iEndCol & 3)+1)*2);
-        u8 |= val;
-        u8Cache[i-1] = u8;
-    }
-    for (k = 0; k < count; k++) {
+    else if (val == BB_CLEAR_NEUTRAL) val = 0;
+    else val = 0xff;
+    const int bytes = pState->native_width / 4;
+    const int stride = bbepDMAStride(pState);
+    bbepBuildRowMask(pState, left, right);
+    for (int x = 0; x < bytes; ++x)
+        u8Cache[x] = (val & u8Cache[x]) | (uint8_t)~u8Cache[x];
+    for (int pass = 0; pass < count; ++pass) {
         bbepRowControl(pState, ROW_START);
-        for (i = 0; i < pState->native_height; i++)
-        {
-            dy = (pState->iFlags & BB_PANEL_FLAG_MIRROR_Y) ? pState->native_height - 1 - i : i;
-            // Send the data
-            if (dy < iStartRow || dy > iEndRow) { // skip this row
-                memset(pState->dma_buf, 0xff, pState->native_width / 4);
-            } else { // mask the area we want to change
-                memcpy(pState->dma_buf, u8Cache, pState->native_width / 4);
-            }
-            bbepWriteRow(pState, pState->dma_buf, pState->native_width / 4, (i!=0));
-            //bbepRowControl(pState, ROW_STEP);
+        for (int y = 0; y < pState->native_height; ++y) {
+            const int dy = (pState->iFlags & BB_PANEL_FLAG_MIRROR_Y)
+                ? pState->native_height - 1 - y : y;
+            uint8_t *dst = pState->dma_buf + (y & 1) * stride;
+            if (dy < top || dy > bottom) memset(dst, 0xff, bytes);
+            else memcpy(dst, u8Cache, bytes);
+            BBEP_TRY_UPDATE(bbepWriteRow(pState, dst, bytes, y != 0));
         }
+        BBEP_TRY_UPDATE(bbepWaitDMA());
         delayMicroseconds(230);
     }
+    return BBEP_SUCCESS;
 } /* bbepClear() */
 //
 // Perform a full update with a single color transition (user selected)
@@ -2009,12 +2094,17 @@ void bbepClear(FASTEPDSTATE *pState, uint8_t val, uint8_t count, BB_RECT *pRect)
 //
 int bbepSmoothUpdate(FASTEPDSTATE *pState, bool bKeepOn, uint8_t u8Color)
 {
-    int i, n, pass;
+    int i, pass;
     
     if (pState->iPanelType == BB_PANEL_VIRTUAL) return BBEP_ERROR_BAD_PARAMETER;
+    if (pState->mode != BB_MODE_1BPP && pState->mode != BB_MODE_4BPP)
+        return BBEP_ERROR_BAD_PARAMETER;
 
+    if (!pState->pCurrent || !pState->pTemp || !pState->dma_buf)
+        return BBEP_ERROR_NO_MEMORY;
+    BBEP_TRY_UPDATE(bbepWaitDMA());
     if (bbepEinkPower(pState, 1) != BBEP_SUCCESS) return BBEP_IO_ERROR;
-    bbepClear(pState, (u8Color == BBEP_WHITE) ? BB_CLEAR_LIGHTEN : BB_CLEAR_DARKEN, 5, NULL);
+    BBEP_TRY_UPDATE(bbepClear(pState, (u8Color == BBEP_WHITE) ? BB_CLEAR_LIGHTEN : BB_CLEAR_DARKEN, 5, NULL));
     // The other update methods transition everything from white. In this case, we
     // need to allow the user to update from black also
     if (pState->mode == BB_MODE_1BPP) {
@@ -2023,28 +2113,11 @@ int bbepSmoothUpdate(FASTEPDSTATE *pState, bool bKeepOn, uint8_t u8Color)
         uint8_t *s, *d;
         int dy; // destination Y for flipped displays
         uint8_t u8Invert = (u8Color == BBEP_WHITE) ? 0x00 : 0xff;
-        uint16_t u16Invert = (u8Color == BBEP_WHITE) ? 0x00 : 0xffff;
         for (i = 0; i < pState->native_height; i++) {
             dy = (pState->iFlags & BB_PANEL_FLAG_MIRROR_Y) ? pState->native_height - 1 - i : i;
             s = &pState->pCurrent[i * (pState->native_width/8)];
             d = &pState->pTemp[dy * (pState->native_width/4)];
-            memcpy(&pState->pPrevious[i * (pState->native_width/8)], s, pState->native_width / 8); // previous = current
-            if (pState->iFlags & BB_PANEL_FLAG_MIRROR_X) {
-                s += (pState->native_width/8) - 1;
-                for (n = 0; n < (pState->native_width / 4); n += 4) {
-                    uint8_t dram2 = *s--;
-                    uint8_t dram1 = *s--;
-                    *(uint16_t *)&d[n] = u16Invert ^ LUTB_16[dram2 ^ u8Invert];
-                    *(uint16_t *)&d[n+2] = u16Invert ^ LUTB_16[dram1 ^ u8Invert];
-                }
-            } else {
-                for (n = 0; n < (pState->native_width / 4); n += 4) {
-                    uint8_t dram1 = *s++;
-                    uint8_t dram2 = *s++;
-                    *(uint16_t *)&d[n+2] = u16Invert ^ LUTB_16[dram2 ^ u8Invert];
-                    *(uint16_t *)&d[n] = u16Invert ^ LUTB_16[dram1 ^ u8Invert];
-                }
-            }
+            bbepMonoRow(pState, d, s, u8Invert);
         } // for i
         // Write N passes of the black data to the whole display
         for (pass = 0; pass < pState->iFullPasses; pass++) {
@@ -2052,15 +2125,16 @@ int bbepSmoothUpdate(FASTEPDSTATE *pState, bool bKeepOn, uint8_t u8Color)
             for (i = 0; i < pState->native_height; i++) {
                 s = &pState->pTemp[i * (pState->native_width / 4)];
                 // Send the data for the row
-                memcpy(pState->dma_buf, s, pState->native_width/4);
-                bbepWriteRow(pState, pState->dma_buf, (pState->native_width / 4), 0);
-                bbepRowControl(pState, ROW_STEP);
+                uint8_t *row = pState->dma_buf + (i & 1) * bbepDMAStride(pState);
+                memcpy(row, s, pState->native_width/4);
+                BBEP_TRY_UPDATE(bbepWriteRow(pState, row, (pState->native_width / 4), i != 0));
             }
+            BBEP_TRY_UPDATE(bbepWaitDMA());
             delayMicroseconds(230);
         } // for pass
     } else { // must be 4BPP mode
         int dy, iPasses = (pState->panelDef.iMatrixSize / 16); // number of passes
-        uint8_t u8Invert = (u8Color = BBEP_WHITE) ? 0x00 : 0xff;
+        uint8_t u8Invert = (u8Color == BBEP_WHITE) ? 0x00 : 0xff;
         for (pass = 0; pass < iPasses; pass++) { // number of passes to make 16 unique gray levels
             uint8_t *s, *d = pState->dma_buf;
             uint8_t *pGrayU, *pGrayL;
@@ -2070,33 +2144,19 @@ int bbepSmoothUpdate(FASTEPDSTATE *pState, bool bKeepOn, uint8_t u8Color)
             for (i = 0; i < pState->native_height; i++) {
                 dy = (pState->iFlags & BB_PANEL_FLAG_MIRROR_Y) ? pState->native_height - 1 - i : i;
                 s = &pState->pCurrent[dy * (pState->native_width / 2)];
-                if (pState->iFlags & BB_PANEL_FLAG_MIRROR_X) {
-                    s += (pState->native_width / 2) - 8;
-                    for (n = 0; n < (pState->native_width / 4); n += 4) {
-                        d[n + 0] = u8Invert ^ (pGrayU[(s[7] ^ u8Invert)] | pGrayL[(s[6] ^ u8Invert)]);
-                        d[n + 1] = u8Invert ^ (pGrayU[(s[5] ^ u8Invert)] | pGrayL[(s[4] ^ u8Invert)]);
-                        d[n + 2] = u8Invert ^ (pGrayU[(s[3] ^ u8Invert)] | pGrayL[(s[2] ^ u8Invert)]);
-                        d[n + 3] = u8Invert ^ (pGrayU[(s[1] ^ u8Invert)] | pGrayL[(s[0] ^ u8Invert)]);
-                        s -= 8;
-                    } // for n
-                } else {
-                    for (n = 0; n < (pState->native_width / 4); n += 4) {
-                        d[n + 0] = u8Invert ^ (pGrayU[(s[0] ^ u8Invert)] | pGrayL[(s[1] ^ u8Invert)]);
-                        d[n + 1] = u8Invert ^ (pGrayU[(s[2] ^ u8Invert)] | pGrayL[(s[3] ^ u8Invert)]);
-                        d[n + 2] = u8Invert ^ (pGrayU[(s[4] ^ u8Invert)] | pGrayL[(s[5] ^ u8Invert)]);
-                        d[n + 3] = u8Invert ^ (pGrayU[(s[6] ^ u8Invert)] | pGrayL[(s[7] ^ u8Invert)]);
-                        s += 8;
-                    } // for n
-                    //  vTaskDelay(0);
-                }
-                bbepWriteRow(pState, pState->dma_buf, (pState->native_width / 4), 0);
-                bbepRowControl(pState, ROW_STEP);
+                d = pState->dma_buf + (i & 1) * bbepDMAStride(pState);
+                bbepGrayRow(pState, d, s, pGrayU, pGrayL, u8Invert);
+                BBEP_TRY_UPDATE(bbepWriteRow(pState, d, pState->native_width / 4, i != 0));
             } // for i
+            BBEP_TRY_UPDATE(bbepWaitDMA());
             delayMicroseconds(230);
         } // for pass
     } // 4bpp
     // Set the drivers inside epaper panel into discharge state.
-    bbepClear(pState, BB_CLEAR_NEUTRAL, 1, NULL);
+    BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_NEUTRAL, 1, NULL));
+    if (pState->mode == BB_MODE_1BPP)
+        memcpy(pState->pPrevious, pState->pCurrent,
+               (pState->native_width / 8) * pState->native_height);
     if (!bKeepOn) bbepEinkPower(pState, 0);
     return BBEP_SUCCESS;
 } /* bbepSmoothUpdate() */
@@ -2105,75 +2165,96 @@ int bbepSmoothUpdate(FASTEPDSTATE *pState, bool bKeepOn, uint8_t u8Color)
 // The time to perform the update can vary greatly depending on the pixel mode
 // and selected options
 //
+// Remember only the deep/light distinction needed by a contrast overlay.
+// These are native buffer coordinates, before hardware mirror flags apply.
+static void bbepRememberVisible(FASTEPDSTATE *pState, int left, int top,
+                                int right, int bottom)
+{
+    if (!pState->pVisibleBW) return;
+    const int pitch = pState->native_width / 8;
+    for (int y = top; y <= bottom; ++y) {
+        for (int bx = left / 8; bx <= right / 8; ++bx) {
+            uint8_t light = 0;
+            if (pState->mode == BB_MODE_1BPP) {
+                light = pState->pCurrent[y * pitch + bx];
+            } else if (pState->mode == BB_MODE_4BPP) {
+                const uint8_t *s = &pState->pCurrent[(y * pitch + bx) * 4];
+                for (int n = 0; n < 4; ++n) {
+                    light |= (s[n] & 0x80) >> (n * 2);
+                    light |= ((s[n] & 0x08) << 3) >> (n * 2);
+                }
+            } else {
+                const uint8_t *s = &pState->pCurrent[(y * pitch + bx) * 2];
+                for (int n = 0; n < 8; ++n)
+                    if (s[n / 4] & (0x80 >> ((n % 4) * 2))) light |= 0x80 >> n;
+            }
+            uint8_t mask = 0xff;
+            if (bx == left / 8) mask &= 0xff >> (left & 7);
+            if (bx == right / 8) mask &= 0xff << (7 - (right & 7));
+            uint8_t *dst = &pState->pVisibleBW[y * pitch + bx];
+            *dst = (*dst & (uint8_t)~mask) | (light & mask);
+        }
+    }
+}
+
 int bbepFullUpdate(FASTEPDSTATE *pState, int iClearMode, bool bKeepOn, BB_RECT *pRect)
 {
     int i, n, pass, iDMAOff = 0;
     int iStartCol, iStartRow, iEndCol, iEndRow;
-    uint8_t u8;
 
 #ifdef SHOW_TIME
     long l = millis();
 #endif
     if (pState->iPanelType == BB_PANEL_VIRTUAL) return BBEP_ERROR_BAD_PARAMETER;
 
+    if (pRect && bbepFixRect(pState, pRect, &iStartCol, &iEndCol,
+                             &iStartRow, &iEndRow)) return BBEP_ERROR_BAD_PARAMETER;
+    if (!pState->pCurrent || !pState->pTemp || !pState->dma_buf)
+        return BBEP_ERROR_NO_MEMORY;
+    BBEP_TRY_UPDATE(bbepWaitDMA());
     if (bbepEinkPower(pState, 1) != BBEP_SUCCESS) return BBEP_IO_ERROR;
     switch (iClearMode) {
         case CLEAR_SLOW:
-            bbepClear(pState, BB_CLEAR_DARKEN, 4, pRect);
-            bbepClear(pState, BB_CLEAR_LIGHTEN, 8, pRect);
-            bbepClear(pState, BB_CLEAR_DARKEN, 4, pRect);
-            bbepClear(pState, BB_CLEAR_LIGHTEN, 8, pRect);
+            BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_DARKEN, 4, pRect));
+            BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_LIGHTEN, 8, pRect));
+            BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_DARKEN, 4, pRect));
+            BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_LIGHTEN, 8, pRect));
             break;
         case CLEAR_FAST:
-            bbepClear(pState, BB_CLEAR_DARKEN, 3, pRect);
-            bbepClear(pState, BB_CLEAR_LIGHTEN, 4, pRect);
+            BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_DARKEN, 3, pRect));
+            BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_LIGHTEN, 4, pRect));
             break;
         case CLEAR_WHITE:
-            bbepClear(pState, BB_CLEAR_LIGHTEN, 8, pRect);
+            BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_LIGHTEN, 8, pRect));
             break;
         case CLEAR_EXTRA_WHITE:
-            bbepClear(pState, BB_CLEAR_LIGHTEN, 12, pRect);
+            BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_LIGHTEN, 12, pRect));
             break;
         case CLEAR_BLACK: // probably a mistake
-            bbepClear(pState, BB_CLEAR_DARKEN, 8, pRect);
+            BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_DARKEN, 8, pRect));
             break;
         case CLEAR_EX_FAST:
             // Four white-driving passes only. The common neutral discharge
             // below is still required before sending the final image.
-            bbepClear(pState, BB_CLEAR_LIGHTEN, 4, pRect);
+            BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_LIGHTEN, 4, pRect));
             break;
         case CLEAR_NONE: // nothing to do
         default:
             break;
     }
-    bbepClear(pState, BB_CLEAR_NEUTRAL, 1, pRect);
+    BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_NEUTRAL, 1, pRect));
 #if defined( SHOW_TIME ) && defined( ARDUINO )
     l = millis() - l;
     Serial.printf("clear time = %dms\n", (int)l);
     l = millis();
 #endif // SHOW_TIME
 
-    if (pRect) {
-        if (bbepFixRect(pState, pRect, &iStartCol, &iEndCol, &iStartRow, &iEndRow)) return BBEP_ERROR_BAD_PARAMETER;
-        // Prepare masked row
-        memset(u8Cache, 0xff, pState->native_width / 4);
-        i = iStartCol/4;
-        memset(u8Cache, 0, i); // whole bytes on left side
-        if ((iStartCol & 3) != 0) { // partial byte
-            u8 = 0xff >> ((iStartCol & 3)*2);
-            u8Cache[i] = u8;
-        }
-        i = (iEndCol + 3)/4;
-        memset(&u8Cache[i], 0, (pState->native_width / 4) - i); // whole bytes on right side
-        if ((iEndCol & 3) != 3) { // partial byte
-            u8 = 0xff << ((3-(iEndCol & 3))*2);
-            u8Cache[i-1] = u8;
-        }
-    } else { // use the whole display
+    if (!pRect) {
         iStartCol = iStartRow = 0;
         iEndCol = pState->native_width - 1;
         iEndRow = pState->native_height - 1;
     }
+    bbepBuildRowMask(pState, iStartCol, iEndCol);
     if (pState->mode == BB_MODE_2BPP) {
         // Do the update as a 'push-all' with both black and white pixels
         // getting pushed at each step. This will allow for this mode to
@@ -2241,9 +2322,10 @@ int bbepFullUpdate(FASTEPDSTATE *pState, int iClearMode, bool bKeepOn, BB_RECT *
                     } // for n
                 }
                 // Send the data for the row
-                bbepWriteRow(pState, &pState->dma_buf[iDMAOff], (pState->native_width / 4), (i!=0));
-                iDMAOff ^= (pState->native_width/4);
+                BBEP_TRY_UPDATE(bbepWriteRow(pState, &pState->dma_buf[iDMAOff], (pState->native_width / 4), (i!=0)));
+                iDMAOff ^= bbepDMAStride(pState);
             } // for i
+            BBEP_TRY_UPDATE(bbepWaitDMA());
             delayMicroseconds(230);
         } // for pass
         for (pass = 0; pass < 1; pass++) { // final 3 passes push to grays
@@ -2266,9 +2348,10 @@ int bbepFullUpdate(FASTEPDSTATE *pState, int iClearMode, bool bKeepOn, BB_RECT *
                     } // for n
                 }
                 // Send the data for the row
-                bbepWriteRow(pState, &pState->dma_buf[iDMAOff], (pState->native_width / 4), (i!=0));
-                iDMAOff ^= (pState->native_width/4);
+                BBEP_TRY_UPDATE(bbepWriteRow(pState, &pState->dma_buf[iDMAOff], (pState->native_width / 4), (i!=0)));
+                iDMAOff ^= bbepDMAStride(pState);
             } // for i
+            BBEP_TRY_UPDATE(bbepWaitDMA());
             delayMicroseconds(230);
         } // for pass
     } else if (pState->mode == BB_MODE_1BPP) {
@@ -2281,30 +2364,10 @@ int bbepFullUpdate(FASTEPDSTATE *pState, int iClearMode, bool bKeepOn, BB_RECT *
             if (i >= iStartRow && i <= iEndRow) {
                 s = &pState->pCurrent[i * (pState->native_width/8)];
                 d = &pState->pTemp[dy * (pState->native_width/4)];
-                memcpy(&pState->pPrevious[i * (pState->native_width/8)], s, pState->native_width / 8); // previous = current
-                if (pState->iFlags & BB_PANEL_FLAG_MIRROR_X) {
-                    s += (pState->native_width/8) - 1;
-                    for (n = 0; n < (pState->native_width / 4); n += 4) {
-                        uint8_t dram2 = *s--;
-                        uint8_t dram1 = *s--;
-                        *(uint16_t *)&d[n] = LUTB_16[dram2];
-                        *(uint16_t *)&d[n+2] = LUTB_16[dram1];
-                    }
-                } else {
-                    for (n = 0; n < (pState->native_width / 4); n += 4) {
-                        uint8_t dram1 = *s++;
-                        uint8_t dram2 = *s++;
-                        *(uint16_t *)&d[n+2] = LUTB_16[dram2];
-                        *(uint16_t *)&d[n] = LUTB_16[dram1];
-                    }
-                }
-                if (iStartCol > 0 || iEndCol < pState->native_width-1) { // There is a region rectangle defined, clip the output to it
-                    uint32_t *src, *dst;
-                    src = (uint32_t *)u8Cache;
-                    dst = (uint32_t *)d;
-                    for (n=0; n<pState->native_width/16; n++) { // mask off non-changing pixels to 0s
-                        dst[n] &= src[n];
-                    }
+                bbepMonoRow(pState, d, s, 0);
+                if (pRect) {
+                    for (n = 0; n < pState->native_width / 4; ++n)
+                        d[n] &= u8Cache[n];
                 }
             } else { // row is not in update area
                 d = &pState->pTemp[dy * (pState->native_width/4)];
@@ -2321,9 +2384,10 @@ int bbepFullUpdate(FASTEPDSTATE *pState, int iClearMode, bool bKeepOn, BB_RECT *
                 s = &pState->pTemp[i * (pState->native_width / 4)];
                 // Send the data for the row
                 memcpy(d, s, pState->native_width/4);
-                bbepWriteRow(pState, d, (pState->native_width / 4), (i!=0));
-                iDMAOff ^= (pState->native_width/4);
+                BBEP_TRY_UPDATE(bbepWriteRow(pState, d, (pState->native_width / 4), (i!=0)));
+                iDMAOff ^= bbepDMAStride(pState);
             }
+            BBEP_TRY_UPDATE(bbepWaitDMA());
             delayMicroseconds(230);
         } // for pass
     } else { // must be 4BPP mode
@@ -2340,46 +2404,39 @@ int bbepFullUpdate(FASTEPDSTATE *pState, int iClearMode, bool bKeepOn, BB_RECT *
                 dy = (pState->iFlags & BB_PANEL_FLAG_MIRROR_Y) ? pState->native_height - 1 - i : i;
                 if (dy >= iStartRow && dy <= iEndRow) { // within the clip rectangle
                     s = &pState->pCurrent[dy * (pState->native_width / 2)];
-                    if (pState->iFlags & BB_PANEL_FLAG_MIRROR_X) {
-                        s += (pState->native_width / 2) - 8;
-                        for (n = 0; n < (pState->native_width / 4); n += 4) {
-                            d[n + 0] = (pGrayU[s[7]] | pGrayL[s[6]]);
-                            d[n + 1] = (pGrayU[s[5]] | pGrayL[s[4]]);
-                            d[n + 2] = (pGrayU[s[3]] | pGrayL[s[2]]);
-                            d[n + 3] = (pGrayU[s[1]] | pGrayL[s[0]]);
-                            s -= 8;
-                        } // for n
-                    } else {
-                        for (n = 0; n < (pState->native_width / 4); n += 4) {
-                            d[n + 0] = (pGrayU[s[0]] | pGrayL[s[1]]);
-                            d[n + 1] = (pGrayU[s[2]] | pGrayL[s[3]]);
-                            d[n + 2] = (pGrayU[s[4]] | pGrayL[s[5]]);
-                            d[n + 3] = (pGrayU[s[6]] | pGrayL[s[7]]);
-                            s += 8;
-                        } // for n
-                      //  vTaskDelay(0);
-                    }
-                    if (iStartCol > 0 || iEndCol < pState->native_width-1) { // There is a region rectangle defined, clip the output to it
-                        uint32_t *src, *dst;
-                        src = (uint32_t *)u8Cache;
-                        dst = (uint32_t *)pState->dma_buf;
-                        for (n=0; n<pState->native_width/16; n++) { // mask off non-changing pixels to 0s
-                            dst[n] &= src[n];
-                        }
+                    bbepGrayRow(pState, d, s, pGrayU, pGrayL, 0);
+                    if (pRect) {
+                        for (n = 0; n < pState->native_width / 4; ++n)
+                            d[n] &= u8Cache[n];
                     }
                 } else { // outside the clip rectangle
                     memset(d, 0, pState->native_width/4);
                 }
-                bbepWriteRow(pState, d, (pState->native_width / 4), (i!=0));
-                iDMAOff ^= (pState->native_width / 4); // toggle offset
+                BBEP_TRY_UPDATE(bbepWriteRow(pState, d, (pState->native_width / 4), (i!=0)));
+                iDMAOff ^= bbepDMAStride(pState); // toggle offset
                 //bbepRowControl(pState, ROW_STEP);
             } // for i
+            BBEP_TRY_UPDATE(bbepWaitDMA());
             delayMicroseconds(230);
         } // for pass
     } // 4bpp
     // Set the drivers inside epaper panel into discharge state.
-    bbepClear(pState, BB_CLEAR_NEUTRAL, 1, pRect);
+    BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_NEUTRAL, 1, pRect));
     if (!bKeepOn) bbepEinkPower(pState, 0);
+    if (pState->mode == BB_MODE_1BPP) {
+        const int pitch = pState->native_width / 8;
+        for (int y = iStartRow; y <= iEndRow; ++y) {
+            for (int bx = iStartCol / 8; bx <= iEndCol / 8; ++bx) {
+                uint8_t mask = 0xff;
+                if (bx == iStartCol / 8) mask &= 0xff >> (iStartCol & 7);
+                if (bx == iEndCol / 8) mask &= 0xff << (7 - (iEndCol & 7));
+                const int offset = y * pitch + bx;
+                pState->pPrevious[offset] = (pState->pPrevious[offset] & (uint8_t)~mask) |
+                                           (pState->pCurrent[offset] & mask);
+            }
+        }
+    }
+    bbepRememberVisible(pState, iStartCol, iStartRow, iEndCol, iEndRow);
     
 #ifdef SHOW_TIME
     l = millis() - l;
@@ -2392,63 +2449,40 @@ int bbepFullUpdate(FASTEPDSTATE *pState, int iClearMode, bool bKeepOn, BB_RECT *
     return BBEP_SUCCESS;
 } /* bbepFullUpdate() */
 
-int bbepPartialUpdate(FASTEPDSTATE *pState, bool bKeepOn, int iStartLine, int iEndLine)
+// Generate only a small overlay's drive codes, without borrowing any of
+// pCurrent/pPrevious/pTemp: these all alias the reader's next gray page.
+static void bbepPartialRegionRow(FASTEPDSTATE *pState, uint8_t *dst,
+                                  const uint8_t *pixels, int x, int width,
+                                  const uint8_t *active)
 {
-    int i, n, pass, iDMAOff;
-#ifdef SHOW_TIME
-    long l = millis();
-#endif
-    if (pState->iPanelType == BB_PANEL_VIRTUAL) return BBEP_ERROR_BAD_PARAMETER;
-
-// Only supported in 1-bit mode (for now)
-    if (pState->mode != BB_MODE_1BPP) return BBEP_ERROR_BAD_PARAMETER;
-
-    if (bbepEinkPower(pState, 1) != BBEP_SUCCESS) return BBEP_IO_ERROR;
-    if (iStartLine < 0) iStartLine = 0;
-    if (iEndLine >= pState->native_height) iEndLine = pState->native_height-1;
-    if (iEndLine < iStartLine) return BBEP_ERROR_BAD_PARAMETER;
-
-    uint8_t *pCur, *pPrev, *d;
-    uint8_t diffw, diffb, cur, prev;
-    
-    for (i = iStartLine; i <= iEndLine; i++) {
-        d = &pState->pTemp[i * (pState->native_width/4)]; // LUT temp storage
-        pCur = &pState->pCurrent[i * (pState->native_width / 8)];
-        pPrev = &pState->pPrevious[i * (pState->native_width / 8)];
-        if (pState->iFlags & BB_PANEL_FLAG_MIRROR_X) {
-            pCur += (pState->native_width / 8) - 1;
-            pPrev += (pState->native_width / 8) - 1;
-            for (n = 0; n < pState->native_width / 16; n++) {
-                cur = *pCur--; prev = *pPrev;
-                *pPrev-- = cur; // new->old
-                diffw = prev & ~cur;
-                diffb = ~prev & cur;
-                *(uint16_t *)&d[0] = LUTW_16[diffw] & LUTB_16[diffb];
-
-                cur = *pCur--; prev = *pPrev;
-                *pPrev-- = cur; // new->old
-                diffw = prev & ~cur;
-                diffb = ~prev & cur;
-                *(uint16_t *)&d[2] = LUTW_16[diffw] & LUTB_16[diffb];
-                d += 4;
-            }
-        } else {
-            for (n = 0; n < pState->native_width / 16; n++) {
-                cur = *pCur++; prev = *pPrev;
-                *pPrev++ = cur; // new->old
-                diffw = prev & ~cur;
-                diffb = ~prev & cur;
-                *(uint16_t *)&d[0] = LUTW_16[diffw] & LUTB_16[diffb];
-
-                cur = *pCur++; prev = *pPrev;
-                *pPrev++ = cur; // new->old
-                diffw = prev & ~cur;
-                diffb = ~prev & cur;
-                *(uint16_t *)&d[2] = LUTW_16[diffw] & LUTB_16[diffb];
-                d += 4;
-            }
+    const int pitch = pState->native_width / 8;
+    memset(dst, 0, pState->native_width / 4);
+    for (int bx = x / 8; bx <= (x + width - 1) / 8; ++bx) {
+        uint8_t white = 0, black = 0;
+        for (int bit = 0; bit < 8; ++bit) {
+            const int local = bx * 8 + bit - x;
+            if (local < 0 || local >= width) continue;
+            if (active && !(active[local / 8] & (0x80 >> (local & 7)))) continue;
+            const uint8_t mask = 0x80 >> bit;
+            if (pixels[local / 8] & (0x80 >> (local & 7))) white |= mask;
+            else black |= mask;
         }
+        const uint16_t code = LUTW_16[black] & LUTB_16[white];
+        const int target = (pState->iFlags & BB_PANEL_FLAG_MIRROR_X)
+            ? pitch - 1 - bx : bx;
+        memcpy(dst + target * 2, &code, sizeof(code));
     }
+}
+
+// Share gate timing, neutral latch flushing and DMA ownership with ordinary
+// partial updates. A null pixels pointer reads the full-size 2bpp code plane.
+static int bbepScanPartialRows(FASTEPDSTATE *pState, int iStartLine, int iEndLine,
+                               const uint8_t *pixels, int x, int width,
+                               const uint8_t *mask)
+{
+    int i, pass, iDMAOff;
+    const int originalStart = iStartLine;
+    const bool skipRows = pState->iPanelType == BB_PANEL_EPDIY_V7_16;
     if (pState->iFlags & BB_PANEL_FLAG_MIRROR_Y) {
         // adjust start/end line to be flipped
         int i;
@@ -2460,37 +2494,144 @@ int bbepPartialUpdate(FASTEPDSTATE *pState, bool bKeepOn, int iStartLine, int iE
         iEndLine = i;
     }
     for (pass = 0; pass < pState->iPartialPasses; pass++) { // each pass is about 32ms
-        uint8_t *d, *dp = pState->pTemp;
-        int iDelta = pState->native_width / 4; // 2 bits per pixel
-        int iSkipped = 0;
-        if (pState->iFlags & BB_PANEL_FLAG_MIRROR_Y) {
-            dp = &pState->pTemp[(pState->native_height-1) * iDelta]; // read the memory upside down
-            iDelta = -iDelta;
-        }
+        uint8_t *d;
         bbepRowControl(pState, ROW_START);
         iDMAOff = 0;
+        int neutralRows = 0;
         for (i = 0; i < pState->native_height; i++) {
             d = &pState->dma_buf[iDMAOff];
             if (i >= iStartLine && i <= iEndLine) {
+                neutralRows = 0;
                 // Send the data
-                memcpy(d, dp, pState->native_width/4);
-                bbepWriteRow(pState, d, (pState->native_width / 4), (i!=0));
-                iSkipped = 0;
-            } else {
-               // write a neutral row
-                if (iSkipped == 0) { // new skipped section
-                    memset((void *)d, 0, pState->native_width/4);
+                const int sourceY = (pState->iFlags & BB_PANEL_FLAG_MIRROR_Y)
+                    ? pState->native_height - 1 - i : i;
+                if (pixels) {
+                    bbepPartialRegionRow(pState, d,
+                        pixels + (sourceY - originalStart) * ((width + 7) / 8),
+                        x, width, mask ? mask + (sourceY - originalStart) * ((width + 7) / 8) : NULL);
+                } else {
+                    memcpy(d, pState->pTemp + sourceY * (pState->native_width / 4),
+                           pState->native_width / 4);
                 }
-                bbepWriteRow(pState, d, (pState->native_width / 4), (i!=0));
-                iSkipped++;
+                BBEP_TRY_UPDATE(bbepWriteRow(pState, d, (pState->native_width / 4), (i!=0)));
+            } else if (skipRows && neutralRows >= 2) {
+                // Two ordinary neutral transfers first flush the source
+                // shift register AND output latch. Keep advancing every gate
+                // row; omitting CL data alone would repeat the last colour.
+                BBEP_TRY_UPDATE(bbepWaitDMA());
+                if (pState->pfnUpdateCallback &&
+                    ((++pState->updateCallbackDivider & 31U) == 0))
+                    (*pState->pfnUpdateCallback)(pState->pUpdateCallbackUser);
+                bbepRowControl(pState, ROW_STEP);
+                delayMicroseconds(5);
+                gpio_set_level((gpio_num_t)pState->panelDef.ioCKV, 1);
+                delayMicroseconds(5);
+            } else {
+                // Both alternating slots may still contain an active row.
+                // Initialize every skipped row, not only the first one.
+                memset(d, 0, pState->native_width / 4);
+                BBEP_TRY_UPDATE(bbepWriteRow(pState, d, pState->native_width / 4, i != 0));
+                ++neutralRows;
             }
-            dp += iDelta;
-            iDMAOff ^= (pState->native_width/4);
+            iDMAOff ^= bbepDMAStride(pState);
         }
+        BBEP_TRY_UPDATE(bbepWaitDMA());
     } // for each pass
 
+    return BBEP_SUCCESS;
+}
+
+int bbepPartialUpdateRegion(FASTEPDSTATE *pState, const uint8_t *pixels,
+                            int x, int y, int width, int height, bool bKeepOn,
+                            const uint8_t *mask)
+{
+    if (pState->iPanelType == BB_PANEL_VIRTUAL || !pixels ||
+        x < 0 || y < 0 || width <= 0 || height <= 0 ||
+        x >= pState->native_width || y >= pState->native_height ||
+        width > pState->native_width - x || height > pState->native_height - y)
+        return BBEP_ERROR_BAD_PARAMETER;
+    if (!pState->dma_buf) return BBEP_ERROR_NO_MEMORY;
+    BBEP_TRY_UPDATE(bbepWaitDMA());
+    if (bbepEinkPower(pState, 1) != BBEP_SUCCESS) return BBEP_IO_ERROR;
+    BBEP_TRY_UPDATE(bbepScanPartialRows(pState, y, y + height - 1, pixels, x, width, mask));
+    // Preserve the mandatory final discharge scan, including outside the slot.
+    BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_NEUTRAL, 1, NULL));
+    if (pState->pVisibleBW) {
+        const int pitch = pState->native_width / 8, regionPitch = (width + 7) / 8;
+        for (int row = 0; row < height; ++row) for (int col = 0; col < width; ++col) {
+            if (mask && !(mask[row * regionPitch + col / 8] & (0x80 >> (col & 7)))) continue;
+            uint8_t *dst = pState->pVisibleBW + (y + row) * pitch + (x + col) / 8;
+            const uint8_t bit = 0x80 >> ((x + col) & 7);
+            if (pixels[row * regionPitch + col / 8] & (0x80 >> (col & 7)))
+                *dst |= bit;
+            else
+                *dst &= (uint8_t)~bit;
+        }
+    }
+    if (!bKeepOn) bbepEinkPower(pState, 0);
+    return BBEP_SUCCESS;
+}
+
+int bbepPartialUpdate(FASTEPDSTATE *pState, bool bKeepOn, int iStartLine, int iEndLine)
+{
+    int i, n;
+#ifdef SHOW_TIME
+    long l = millis();
+#endif
+    if (pState->iPanelType == BB_PANEL_VIRTUAL) return BBEP_ERROR_BAD_PARAMETER;
+
+// Only supported in 1-bit mode (for now)
+    if (pState->mode != BB_MODE_1BPP) return BBEP_ERROR_BAD_PARAMETER;
+
+    if (iStartLine < 0) iStartLine = 0;
+    if (iEndLine >= pState->native_height) iEndLine = pState->native_height-1;
+    if (iEndLine < iStartLine) return BBEP_ERROR_BAD_PARAMETER;
+    if (!pState->pCurrent || !pState->pPrevious || !pState->pTemp || !pState->dma_buf)
+        return BBEP_ERROR_NO_MEMORY;
+    BBEP_TRY_UPDATE(bbepWaitDMA());
+
+    const int originalStart = iStartLine, originalEnd = iEndLine;
+    const int pitch = pState->native_width / 8;
+    // Do not narrow the caller's bounds: overlays deliberately include a
+    // one-pixel margin. A completely unchanged update needs no scan at all.
+    if (memcmp(pState->pCurrent + iStartLine * pitch,
+               pState->pPrevious + iStartLine * pitch,
+               (iEndLine - iStartLine + 1) * pitch) == 0) {
+        if (!bKeepOn && pState->pwr_on) bbepEinkPower(pState, 0);
+        return BBEP_SUCCESS;
+    }
+    if (bbepEinkPower(pState, 1) != BBEP_SUCCESS) return BBEP_IO_ERROR;
+    for (i = iStartLine; i <= iEndLine; ++i) {
+        uint8_t *dst = pState->pTemp + i * pitch * 2;
+        for (n = 0; n < pitch; ++n) {
+            const int source = i * pitch + ((pState->iFlags & BB_PANEL_FLAG_MIRROR_X)
+                ? pitch - 1 - n : n);
+            const uint8_t cur = pState->pCurrent[source];
+            const uint8_t prev = pState->pPrevious[source];
+            const uint16_t code = LUTW_16[prev & (uint8_t)~cur] &
+                                  LUTB_16[(uint8_t)~prev & cur];
+            memcpy(dst + n * 2, &code, sizeof(code));
+        }
+    }
+    BBEP_TRY_UPDATE(bbepScanPartialRows(pState, iStartLine, iEndLine, NULL, 0, 0, NULL));
+
 // This clear to neutral step is necessary; do not remove
-    bbepClear(pState, BB_CLEAR_NEUTRAL, 1, NULL);
+    BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_NEUTRAL, 1, NULL));
+    // Unchanged overlay bits are transparent: preserve the underlying gray
+    // classification instead of replacing it with the overlay's white canvas.
+    if (pState->pVisibleBW) {
+        const int pitch = pState->native_width / 8;
+        for (int offset = originalStart * pitch; offset < (originalEnd + 1) * pitch; ++offset) {
+            const uint8_t current = pState->pCurrent[offset];
+            const uint8_t changed = current ^ pState->pPrevious[offset];
+            pState->pVisibleBW[offset] =
+                (pState->pVisibleBW[offset] & (uint8_t)~changed) | (current & changed);
+        }
+    }
+
+    memcpy(pState->pPrevious + originalStart * pitch,
+           pState->pCurrent + originalStart * pitch,
+           (originalEnd - originalStart + 1) * pitch);
     if (!bKeepOn) {
         bbepEinkPower(pState, 0);
     }
@@ -2512,7 +2653,7 @@ int bbepPartialUpdate(FASTEPDSTATE *pState, bool bKeepOn, int iStartLine, int iE
 void bbepBackupPlane(FASTEPDSTATE *pState)
 {
     if (!pState->pPrevious || !pState->pCurrent) return;
-    // pPrevious is the 1-bpp comparison plane embedded in the second half of
+    // pPrevious is the 1-bpp comparison plane embedded in
     // pCurrent's allocation.  Copying a 4-bpp plane here overruns that
     // allocation and corrupts the following PSRAM heap block.  Grayscale full
     // updates do not use the 1-bpp comparison plane, so only back it up when
@@ -2536,4 +2677,5 @@ void bbepBegin1bppOverlay(FASTEPDSTATE *pState, uint8_t currentColor,
     memset(pState->pCurrent, current, size);
     memset(pState->pPrevious, previous, size);
 }
+#undef BBEP_TRY_UPDATE
 #endif // __BB_EP__

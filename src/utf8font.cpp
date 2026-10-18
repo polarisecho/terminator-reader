@@ -85,7 +85,8 @@ static uint8_t* glyph_cache_get(uint16_t cp, uint16_t* out_size) {
     return nullptr;
 }
 
-static void glyph_cache_put(uint16_t cp, uint8_t* data, uint16_t size) {
+// Ownership transfers only on success; the caller can still draw on OOM.
+static bool glyph_cache_put(uint16_t cp, uint8_t* data, uint16_t size) {
     // 如果已存在同码点，先删旧
     for (GlyphCacheEntry* e = g_cache_head; e; e = e->next) {
         if (e->font_id == g_active_font && e->cp == cp && e->data) {
@@ -96,12 +97,12 @@ static void glyph_cache_put(uint16_t cp, uint8_t* data, uint16_t size) {
             g_cache_bytes += size;
             cache_move_to_head(e);
             cache_evict(GLYPH_CACHE_MAX_BYTES);
-            return;
+            return true;
         }
     }
     // 新建节点（节点本身用 malloc，字形位图已在 PSRAM）
     GlyphCacheEntry* e = (GlyphCacheEntry*)malloc(sizeof(GlyphCacheEntry));
-    if (!e) { free(data); return; }
+    if (!e) return false;
     e->font_id = g_active_font;
     e->cp = cp;
     e->data_size = size;
@@ -113,6 +114,7 @@ static void glyph_cache_put(uint16_t cp, uint8_t* data, uint16_t size) {
     if (!g_cache_tail) g_cache_tail = e;
     g_cache_bytes += size;
     cache_evict(GLYPH_CACHE_MAX_BYTES);
+    return true;
 }
 
 // 从 SD 读取 .fdx 索引到 PSRAM，后续所有查表都只用内存
@@ -387,7 +389,7 @@ bool utf8font_read_glyph(uint16_t cp, uint8_t* out_buf, size_t buf_len, GlyphInf
     const GlyphInfo* gi = utf8font_find_glyph(cp);
     const uint32_t data_size = glyph_data_size(gi);
     if (!gi || data_size == 0 || data_size > UINT16_MAX || !g_font_data) return false;
-    if (buf_len < data_size) return false;
+    if (!out_buf || buf_len < data_size) return false;
 
     if (out_info) {
         *out_info = *gi;
@@ -410,10 +412,37 @@ bool utf8font_read_glyph(uint16_t cp, uint8_t* out_buf, size_t buf_len, GlyphInf
     uint8_t* copy = (uint8_t*)ps_malloc(data_size);
     if (copy) {
         memcpy(copy, out_buf, data_size);
-        glyph_cache_put(cp, copy, (uint16_t)data_size);
+        if (!glyph_cache_put(cp, copy, (uint16_t)data_size)) free(copy);
     }
     return true;
 }
+
+// Buffer renderers are synchronous and cannot evict the glyph while drawing.
+// Borrow cache hits directly; on a miss the decoded allocation becomes the
+// cache entry. If its node cannot be allocated, retain it just for this draw.
+// The public pixel-callback path keeps its copy because callbacks may reenter.
+class GlyphBitmap {
+public:
+    const uint8_t* data;
+    GlyphBitmap(uint16_t cp, const GlyphInfo* gi, uint32_t size)
+        : data(nullptr), owned(nullptr) {
+        if (!gi || !size || size > UINT16_MAX || !g_font_data) return;
+        uint16_t cached_size = 0;
+        const uint8_t* cached = glyph_cache_get(cp, &cached_size);
+        if (cached && cached_size == size) { data = cached; return; }
+        owned = (uint8_t*)ps_malloc(size);
+        if (!owned) return;
+        if (fseek(g_font_data, gi->data_offset, SEEK_SET) != 0 ||
+            fread(owned, 1, size, g_font_data) != size) return;
+        data = owned;
+        if (glyph_cache_put(cp, owned, (uint16_t)size)) owned = nullptr;
+    }
+    ~GlyphBitmap() { free(owned); }
+    GlyphBitmap(const GlyphBitmap&) = delete;
+    GlyphBitmap& operator=(const GlyphBitmap&) = delete;
+private:
+    uint8_t* owned;
+};
 
 static void glyph_cache_clear() {
     GlyphCacheEntry* e = g_cache_head;
@@ -603,12 +632,9 @@ uint8_t utf8font_draw_glyph_4bpp(uint16_t cp, int x, int y,
     if (!gi || data_size == 0)
         return draw_missing_glyph_buf(x, y, buf, buf_w, buf_h, 3, false);
 
-    uint8_t* glyph_buf = (uint8_t*)ps_malloc(data_size);
+    GlyphBitmap glyph(cp, gi, data_size);
+    const uint8_t* glyph_buf = glyph.data;
     if (!glyph_buf) return 0;
-    if (!utf8font_read_glyph(cp, glyph_buf, data_size, nullptr)) {
-        free(glyph_buf);
-        return 0;
-    }
 
     int w = gi->glyph_width;
     int src_pitch = (w + 1) / 2;
@@ -657,7 +683,6 @@ uint8_t utf8font_draw_glyph_4bpp(uint16_t cp, int x, int y,
         }
     }
 
-    free(glyph_buf);
     return gi->advance_width;
 }
 
@@ -683,12 +708,9 @@ uint8_t utf8font_draw_glyph_1bpp(uint16_t cp, int x, int y,
     if (!gi || data_size == 0)
         return draw_missing_glyph_buf(x, y, buf, buf_w, buf_h, 1, false);
 
-    uint8_t* glyph_buf = (uint8_t*)ps_malloc(data_size);
+    GlyphBitmap glyph(cp, gi, data_size);
+    const uint8_t* glyph_buf = glyph.data;
     if (!glyph_buf) return 0;
-    if (!utf8font_read_glyph(cp, glyph_buf, data_size, nullptr)) {
-        free(glyph_buf);
-        return 0;
-    }
 
     int w = gi->glyph_width;
     int h = glyph_render_rows(gi, glyph_buf, data_size, (w + 1) / 2);
@@ -727,7 +749,6 @@ uint8_t utf8font_draw_glyph_1bpp(uint16_t cp, int x, int y,
         }
     }
 
-    free(glyph_buf);
     return gi->advance_width;
 }
 
@@ -825,12 +846,9 @@ static uint8_t utf8font_draw_glyph_inverted_buf(uint16_t cp, int x, int y,
         const int mode = g_get_mode ? g_get_mode() : 3;
         return draw_missing_glyph_buf(x, y, buf, buf_w, buf_h, mode, true);
     }
-    uint8_t* glyph_buf = (uint8_t*)ps_malloc(data_size);
+    GlyphBitmap glyph(cp, gi, data_size);
+    const uint8_t* glyph_buf = glyph.data;
     if (!glyph_buf) return 0;
-    if (!utf8font_read_glyph(cp, glyph_buf, data_size, nullptr)) {
-        free(glyph_buf);
-        return 0;
-    }
 
     const int mode = g_get_mode ? g_get_mode() : 3;
     const int native_w = (g_native_width > 0) ? g_native_width : buf_w;
@@ -876,7 +894,6 @@ static uint8_t utf8font_draw_glyph_inverted_buf(uint16_t cp, int x, int y,
         }
     }
 
-    free(glyph_buf);
     return gi->advance_width;
 }
 
@@ -1040,13 +1057,17 @@ void utf8font_drawSingleLine_buf(const char* str, int x, int y, int right_x,
         const uint16_t cp = decode_utf8_to_codepoint(p, len);
         if (utf8font_is_line_break(cp)) break;
         int advance = get_glyph_adv_width(cp);
-        const int blank = unicode_blank_advance(cp, line_height);
+        const FontIndexHeader* hdr = utf8font_header();
+        const int blank = unicode_blank_advance(cp, hdr ? hdr->glyph_height : line_height);
         if (blank >= 0) advance = blank;
         else if (cp == 0x09) {
             const int tab_width = max(1, line_height * 2);
             advance = tab_width - (cur_x % tab_width);
         }
         if (advance > 0 && cur_x + advance > right_x) break;
+        const GlyphInfo* glyph = blank < 0 ? utf8font_find_glyph(cp) : nullptr;
+        if (glyph && cur_x + glyph->glyph_offset_width + glyph->glyph_width > right_x)
+            break;
         const int drawn = blank >= 0
             ? advance
             : utf8font_draw_glyph_buf(cp, cur_x, y, buf, buf_w, buf_h);
@@ -1067,13 +1088,17 @@ void utf8font_drawSingleLine_inverted_buf(const char* str, int x, int y,
         const uint16_t cp = decode_utf8_to_codepoint(p, len);
         if (utf8font_is_line_break(cp)) break;
         int advance = get_glyph_adv_width(cp);
-        const int blank = unicode_blank_advance(cp, line_height);
+        const FontIndexHeader* hdr = utf8font_header();
+        const int blank = unicode_blank_advance(cp, hdr ? hdr->glyph_height : line_height);
         if (blank >= 0) advance = blank;
         else if (cp == 0x09) {
             const int tab_width = max(1, line_height * 2);
             advance = tab_width - (cur_x % tab_width);
         }
         if (advance > 0 && cur_x + advance > right_x) break;
+        const GlyphInfo* glyph = blank < 0 ? utf8font_find_glyph(cp) : nullptr;
+        if (glyph && cur_x + glyph->glyph_offset_width + glyph->glyph_width > right_x)
+            break;
         const int drawn = blank >= 0
             ? advance
             : utf8font_draw_glyph_inverted_buf(

@@ -1,0 +1,44 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ED103TC2 UI 预览</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#e8e8e5;color:#222;font:14px system-ui,sans-serif}
+header{position:sticky;top:0;z-index:2;background:#fff;border-bottom:1px solid #ccc;padding:12px 20px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+strong{font-size:16px}select,button{font:inherit;padding:7px 10px;border:1px solid #bbb;border-radius:5px;background:#fff;color:#222}button{cursor:pointer}button:hover{background:#eee}
+label{display:flex;gap:6px;align-items:center}.note{width:100%;color:#666;font-size:12px}main{padding:20px;display:flex;justify-content:center;overflow:auto}#screen{display:block;box-shadow:0 2px 18px #0002;background:#fff;width:auto;max-width:100%;max-height:calc(100vh - 145px);object-fit:contain}body.actual main{justify-content:flex-start}body.actual #screen{max-width:none;max-height:none;width:1404px;height:1872px}#position{color:#666;font-variant-numeric:tabular-nums}
+</style>
+<header>
+  <strong>ED103TC2 · 1404 × 1872 竖屏</strong>
+  <label>字号<select id="font"><option value="60">60 px</option><option value="80" selected>80 px</option></select></label>
+  <label>界面<select id="scene"></select></label>
+  <button id="prev">← 上一页</button><button id="next">下一页 →</button>
+  <span id="position"></span><button id="zoom">100% 像素</button>
+  <a id="original" target="_blank">打开原图</a>
+  <div class="note">本地布局预览，使用固件 UI 代码及真实字库。下方画面为静态渲染；图片与二维码使用占位，按键操作和墨水屏刷新需在设备上验证。修改代码后运行 render.cmd 重新生成。</div>
+</header>
+<main><img id="screen" width="1404" height="1872" alt="固件界面预览"></main>
+<script>
+const scenes=__SCENES__;
+const font=document.querySelector('#font'), scene=document.querySelector('#scene'), screen=document.querySelector('#screen');
+scenes.forEach(s=>{const o=document.createElement('option');o.value=s.id;o.textContent=s.title;scene.append(o)});
+const params=new URLSearchParams(location.hash.slice(1));
+if(['60','80'].includes(params.get('font')))font.value=params.get('font');
+if(scenes.some(s=>s.id===params.get('scene')))scene.value=params.get('scene');
+function render(){
+  const s=scenes[scene.selectedIndex], src=`${font.value}-${s.id}.png`;
+  screen.src=src;screen.alt=`${s.title} · ${font.value}px`;
+  document.querySelector('#original').href=src;
+  document.querySelector('#position').textContent=`${scene.selectedIndex+1} / ${scenes.length}`;
+  history.replaceState(null,'',`#font=${font.value}&scene=${s.id}`);
+}
+function move(delta){scene.selectedIndex=(scene.selectedIndex+delta+scenes.length)%scenes.length;render()}
+font.onchange=scene.onchange=render;
+document.querySelector('#prev').onclick=()=>move(-1);
+document.querySelector('#next').onclick=()=>move(1);
+document.querySelector('#zoom').onclick=e=>{const actual=document.body.classList.toggle('actual');e.target.textContent=actual?'适应窗口':'100% 像素'};
+document.addEventListener('keydown',e=>{if(['SELECT','INPUT'].includes(document.activeElement.tagName))return;if(e.key==='ArrowLeft')move(-1);if(e.key==='ArrowRight')move(1)});
+render();
+</script>
+</html>

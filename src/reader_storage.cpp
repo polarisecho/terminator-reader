@@ -139,6 +139,53 @@ bool read_exact(const char* path, void* data, size_t size) {
     return ok;
 }
 
+bool cache_path_is_under(const char* path, const char* root) {
+    const size_t length = strlen(root);
+    return strncmp(path, root, length) == 0 &&
+           (path[length] == '/' || path[length] == 0);
+}
+
+bool remove_cache_tree(const char* path, const char* allowed_root) {
+    if (!cache_path_is_under(path, allowed_root) ||
+        strcmp(path, allowed_root) == 0) return false;
+    struct stat st = {};
+    if (stat(path, &st) != 0) return true;
+    if (!S_ISDIR(st.st_mode)) return remove(path) == 0;
+    DIR* dir = opendir(path);
+    if (!dir) return false;
+    bool ok = true;
+    struct dirent* entry = nullptr;
+    while ((entry = readdir(dir)) != nullptr) {
+        if (strcmp(entry->d_name, ".") == 0 ||
+            strcmp(entry->d_name, "..") == 0) continue;
+        char child[640];
+        const int count = snprintf(child, sizeof(child), "%s/%s", path,
+                                   entry->d_name);
+        if (count <= 0 || static_cast<size_t>(count) >= sizeof(child) ||
+            !remove_cache_tree(child, allowed_root)) ok = false;
+    }
+    closedir(dir);
+    return rmdir(path) == 0 && ok;
+}
+
+bool clear_cache_children(const char* root) {
+    DIR* dir = opendir(root);
+    if (!dir) return true;
+    bool ok = true;
+    struct dirent* entry = nullptr;
+    while ((entry = readdir(dir)) != nullptr) {
+        if (strcmp(entry->d_name, ".") == 0 ||
+            strcmp(entry->d_name, "..") == 0) continue;
+        char child[640];
+        const int count = snprintf(child, sizeof(child), "%s/%s", root,
+                                   entry->d_name);
+        if (count <= 0 || static_cast<size_t>(count) >= sizeof(child) ||
+            !remove_cache_tree(child, root)) ok = false;
+    }
+    closedir(dir);
+    return ok;
+}
+
 bool load_state_file(const char* path, ReaderPersistentState* out) {
     StateFile disk = {};
     if (!read_exact(path, &disk, sizeof(disk)) ||
@@ -171,6 +218,34 @@ bool load_daily_file(const char* path, ReaderDailyRecord* out) {
     return true;
 }
 
+struct SyncAck {
+    uint32_t user_id;
+    uint32_t day_number;
+    uint64_t seconds;
+    uint32_t checksum;
+};
+
+bool sync_ack_path(uint32_t user_id, const char* device_id,
+                   const ReaderDailyRecord& record, char* path, size_t size) {
+    if (!user_id || !device_id || strlen(device_id) != 12) return false;
+    for (const char* p = device_id; *p; ++p)
+        if (!isdigit(static_cast<unsigned char>(*p)) && (*p < 'A' || *p > 'F')) return false;
+    if (!valid_book_id(record.book_id)) return false;
+    snprintf(path, size, "/sdcard/t2/data/reading-sync/%s/%lu/%s/%lu.bin", device_id,
+             static_cast<unsigned long>(user_id), record.book_id,
+             static_cast<unsigned long>(record.day_number));
+    return true;
+}
+
+bool already_synced(uint32_t user_id, const char* device_id, const ReaderDailyRecord& record) {
+    char path[256];
+    if (!sync_ack_path(user_id, device_id, record, path, sizeof(path))) return false;
+    SyncAck ack = {};
+    return read_exact(path, &ack, sizeof(ack)) && ack.user_id == user_id &&
+        ack.day_number == record.day_number && ack.seconds >= record.reading_seconds &&
+        ack.checksum == checksum32(&ack, offsetof(SyncAck, checksum));
+}
+
 int compare_days_desc(const void* lhs, const void* rhs) {
     const uint32_t a = *static_cast<const uint32_t*>(lhs);
     const uint32_t b = *static_cast<const uint32_t*>(rhs);
@@ -194,6 +269,14 @@ void reader_storage_set_secondary(bool secondary) {
 }
 
 bool reader_storage_is_secondary() { return g_secondary; }
+
+bool reader_storage_clear_all_caches() {
+    const bool main_ok = clear_cache_children("/sdcard/temp/reader");
+    const bool render_ok = clear_cache_children("/sdcard/temp/temp/reader");
+    Serial.printf("reader-storage: clear caches main=%d render=%d\n",
+                  main_ok ? 1 : 0, render_ok ? 1 : 0);
+    return main_ok && render_ok;
+}
 
 bool reader_storage_book_id(const char* source_path, uint64_t* out_id,
                             char out_hex[17]) {
@@ -404,8 +487,16 @@ bool reader_storage_daily_add(const char* book_id, uint32_t day_number,
     return atomic_write(path, &disk, sizeof(disk));
 }
 
-size_t reader_storage_daily_load(ReaderDailyRecord* records,
-                                 size_t capacity) {
+static int sync_record_order(const void* lhs, const void* rhs) {
+    const auto& a = *static_cast<const ReaderDailyRecord*>(lhs);
+    const auto& b = *static_cast<const ReaderDailyRecord*>(rhs);
+    if (a.day_number != b.day_number) return a.day_number > b.day_number ? -1 : 1;
+    return strcmp(a.book_id, b.book_id);
+}
+
+static size_t daily_load(ReaderDailyRecord* records, size_t capacity,
+                         uint64_t minimum_seconds, uint32_t pending_user, const char* device_id,
+                         bool full = false, const ReaderDailyRecord* after = nullptr) {
     if (!records || capacity == 0) return 0;
     const char* root = "/sdcard/t2/data/reading-days";
     DIR* dir = opendir(root);
@@ -432,26 +523,74 @@ size_t reader_storage_daily_load(ReaderDailyRecord* records,
     qsort(days, day_count, sizeof(uint32_t), compare_days_desc);
 
     size_t count = 0;
-    for (size_t d = 0; d < day_count && count < capacity; ++d) {
+    for (size_t d = 0; d < day_count && (full || count < capacity); ++d) {
         char day_path[512];
         snprintf(day_path, sizeof(day_path), "%s/%lu", root,
                  static_cast<unsigned long>(days[d]));
         DIR* day_dir = opendir(day_path);
         if (!day_dir) continue;
-        for (dirent* entry = readdir(day_dir); entry && count < capacity;
+        for (dirent* entry = readdir(day_dir); entry && (full || count < capacity);
              entry = readdir(day_dir)) {
             const size_t len = strlen(entry->d_name);
-            if (len != 20 || strcmp(entry->d_name + 16, ".bin") != 0)
+            const bool backup_only = len == 24 && strcmp(entry->d_name + 16, ".bin.bak") == 0;
+            if (!backup_only && (len != 20 || strcmp(entry->d_name + 16, ".bin") != 0))
                 continue;
+            char filename[21];
+            memcpy(filename, entry->d_name, 20); filename[20] = 0;
             char path[544];
-            snprintf(path, sizeof(path), "%s/%s", day_path, entry->d_name);
+            snprintf(path, sizeof(path), "%s/%s", day_path, filename);
+            struct stat st = {};
+            if (backup_only && stat(path, &st) == 0) continue;
             ReaderDailyRecord record = {};
-            if (load_daily_file(path, &record) &&
-                record.day_number == days[d]) records[count++] = record;
+            bool loaded = load_daily_file(path, &record);
+            if (!loaded) {
+                char backup[576];
+                snprintf(backup, sizeof(backup), "%s.bak", path);
+                loaded = load_daily_file(backup, &record);
+            }
+            if (loaded && record.day_number == days[d] &&
+                record.reading_seconds >= minimum_seconds &&
+                (!pending_user || !already_synced(pending_user, device_id, record))) {
+                if (!full) records[count++] = record;
+                else if (!after || sync_record_order(&record, after) > 0) {
+                    // Keep the next bounded batch in stable day/book order,
+                    // independent of FAT directory order and display titles.
+                    if (count < capacity) records[count++] = record;
+                    else if (sync_record_order(&record, &records[count - 1]) < 0)
+                        records[count - 1] = record;
+                    else continue;
+                    qsort(records, count, sizeof(ReaderDailyRecord), sync_record_order);
+                }
+            }
         }
         closedir(day_dir);
     }
     free(days);
-    qsort(records, count, sizeof(ReaderDailyRecord), compare_records_desc);
+    qsort(records, count, sizeof(ReaderDailyRecord), full ? sync_record_order : compare_records_desc);
     return count;
+}
+
+size_t reader_storage_daily_load(ReaderDailyRecord* records, size_t capacity,
+                                uint64_t minimum_seconds) {
+    return daily_load(records, capacity, minimum_seconds, 0, nullptr);
+}
+size_t reader_storage_daily_pending(uint32_t user_id, const char* device_id,
+                                    ReaderDailyRecord* records,
+                                    size_t capacity) {
+    return user_id ? daily_load(records, capacity, 0, user_id, device_id) : 0;
+}
+size_t reader_storage_daily_full(ReaderDailyRecord* records, size_t capacity,
+                                 const ReaderDailyRecord* after) {
+    return daily_load(records, capacity, 0, 0, nullptr, true, after);
+}
+bool reader_storage_daily_ack(uint32_t user_id, const char* device_id,
+                              const ReaderDailyRecord& record) {
+    char path[256];
+    if (!user_id || !sync_ack_path(user_id, device_id, record, path, sizeof(path))) return false;
+    SyncAck ack = {};
+    ack.user_id = user_id;
+    ack.day_number = record.day_number;
+    ack.seconds = record.reading_seconds;
+    ack.checksum = checksum32(&ack, offsetof(SyncAck, checksum));
+    return atomic_write(path, &ack, sizeof(ack));
 }

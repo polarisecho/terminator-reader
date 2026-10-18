@@ -1,0 +1,9 @@
+{
+  "name": "JPEGDEC",
+  "version": "1.8.4+reader.1",
+  "description": "JPEGDEC 1.8.4 with the reader's progressive grayscale skip-marker fix",
+  "license": "Apache-2.0",
+  "repository": {"type": "git", "url": "https://github.com/bitbank2/JPEGDEC"},
+  "frameworks": ["arduino"],
+  "platforms": ["espressif32"]
+}

@@ -7,7 +7,10 @@
 #include "sd.h"
 #include "Roboto_Black_40.h"
 #include "power.h"
+#include "reader_document.h"
+#include <time.h>
 #include "ui_layout.h"
+#include "reader_footer_overlay.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <sys/time.h>
@@ -19,6 +22,7 @@
 #include "esp_system.h"
 
 static FASTEPD* g_sys_epd = nullptr;
+static bool g_epd_ready = false;
 static PCF8563_Class* g_sys_rtc = nullptr;
 static bool g_sd_ready = false;
 static bool g_sd_mount_attempted = false;
@@ -121,6 +125,7 @@ void sysmode_sync_button_state(uint8_t state) {
 }
 
 void sysmode_handle_btn() {
+    if (!g_epd_ready) return;
     const uint8_t raw = t2_btnReadAll() & 0x0F;
     if (raw != g_button_candidate) {
         g_button_candidate = raw;
@@ -164,6 +169,8 @@ void sysmode_handle_btn() {
 // ═══════════════════════════════════════════
 
 void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
+    setenv("TZ", "CST-8", 1);
+    tzset();
     g_sys_epd = &epaper;
     g_sys_rtc = &rtc;
     Serial.begin(115200);
@@ -183,12 +190,19 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
     const uint32_t panel_bus_speed =
         (READER_DISPLAY_PANEL == BBEP_DISPLAY_ED1150C1) ? 20000000U : 0U;
     int epd_rc = epaper.initPanel(READER_PANEL_BOARD, panel_bus_speed);
-    if (epd_rc != BBEP_SUCCESS)
+    if (epd_rc != BBEP_SUCCESS) {
         Serial.printf("EPD initPanel failed rc=%d\n", epd_rc);
+        loading_ui_end();
+        return;
+    }
 
     epd_rc = epaper.setPanelSize(READER_DISPLAY_PANEL);
-    if (epd_rc != BBEP_SUCCESS)
+    if (epd_rc != BBEP_SUCCESS) {
         Serial.printf("EPD setPanelSize failed rc=%d\n", epd_rc);
+        loading_ui_end();
+        return;
+    }
+    g_epd_ready = true;
     epaper.setUpdateCallback(t2_btn_capture_update);
     loading_ui_init(epaper);
 
@@ -323,12 +337,15 @@ bool sysmode_show_deep_sleep_screen() {
 // ═══════════════════════════════════════════
 
 int sysmode_read_battery_mv() {
-    // ESP32-S3 ADC 默认 12-bit, 0-3.3V (11dB attenuation)
-    int raw = analogRead(4);
-    if (raw <= 0) raw = 1;  // 避免除零
-    float v_adc = (float)raw * 3.3f / 4095.0f;
-    float v_bat = v_adc * 1.5f;   // 分压比 2/3 → 实际 = ADC × 3/2
-    return (int)(v_bat * 1000.0f);
+    static bool adc_configured = false;
+    if (!adc_configured) {
+        analogSetPinAttenuation(4, ADC_11db);
+        adc_configured = true;
+    }
+    // 高阻分压由外部电容稳定；只读取一次校准毫伏值，不做多次平均。
+    const uint32_t adc_mv = analogReadMilliVolts(4);
+    // 分压比 2/3 → 电池电压 = ADC × 3/2，四舍五入到毫伏。
+    return (int)((adc_mv * 3U + 1U) / 2U);
 }
 
 int sysmode_battery_percent_from_mv(int mv) {
@@ -421,18 +438,22 @@ bool sysmode_set_rtc_datetime(int year, int month, int day,
     if (!g_sys_rtc || year < 2000 || year > 2199 || month < 1 || month > 12 ||
         day < 1 || day > 31 || hour < 0 || hour > 23 || minute < 0 ||
         minute > 59 || second < 0 || second > 59) return false;
+    const uint64_t old_timestamp = sysmode_rtc_timestamp();
     g_sys_rtc->setDateTime((uint16_t)year, (uint8_t)month, (uint8_t)day,
                            (uint8_t)hour, (uint8_t)minute, (uint8_t)second);
-    // The UI reads the external RTC, but FAT timestamps use the ESP32 system
-    // clock. Keep both clocks aligned so new uploads really sort first.
+    // External RTC is Beijing civil time; system/TLS use UTC and FAT converts
+    // through the configured local timezone.
     const uint64_t timestamp = sysmode_rtc_timestamp();
+    reader_document_clock_changed(old_timestamp, timestamp);
+    setenv("TZ", "CST-8", 1);
+    tzset();
     bool system_ok = false;
     if (timestamp) {
         timeval tv = {};
-        tv.tv_sec = (time_t)timestamp;
+        tv.tv_sec = (time_t)(timestamp - 8 * 3600ULL);
         system_ok = settimeofday(&tv, nullptr) == 0;
     }
-    Serial.printf("RTC: browser sync %04d-%02d-%02d %02d:%02d:%02d system=%d\n",
+    Serial.printf("RTC: time sync %04d-%02d-%02d %02d:%02d:%02d system=%d\n",
                   year, month, day, hour, minute, second, system_ok ? 1 : 0);
     return true;
 }
@@ -520,95 +541,15 @@ void sysmode_draw_statusbar(FASTEPD& disp) {
 // ═══════════════════════════════════════════
 
 void sysmode_refresh_shift_indicator(FASTEPD& disp) {
-    const FontIndexHeader* hdr = utf8font_header();
-    int font_h = hdr ? hdr->glyph_height : 100;
-    int scr_w = disp.width();
-    int scr_h = disp.height();
-
-    // ── 计算电压位置（与 draw_statusbar 一致） ──
-    const int s_w = utf8font_measure_text("SHIFT");
-    const int s_x = scr_w * 3 / 4 - s_w / 2;
-    int s_h = font_h;
-    int s_y = scr_h - font_h - 20; // match the file-browser footer margin
-
-    // ── 画/擦 shift 块 ──
-    // The normal fast black/white waveform is used for this small overlay.
-
-    // ── Native 行范围（rotation 90） ──
-    int s, e, rot = disp.getRotation();
-    if (rot == 90 || rot == 270) {
-        s = scr_w - s_x - s_w;
-        e = scr_w - s_x;             // inclusive: refresh width + 1
-    } else {
-        s = s_y;
-        e = s_y + s_h;               // inclusive: refresh height + 1
-    }
-
-    if (disp.getMode() != BB_MODE_1BPP) {
-        // A 4bpp full page occupies the storage aliased by the 1bpp history
-        // plane. Initialize both overlay planes before the first partial.
-        disp.begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
-    } else {
-        disp.setMode(BB_MODE_1BPP);
-    }
-    disp.fillRect(s_x, s_y, s_w + 1, s_h, BBEP_WHITE);
-    if (app_is_shift()) {
-        utf8font_drawSentance_buf("SHIFT", s_x, s_y, scr_w - 5, font_h,
-                                  disp.currentBuffer(), scr_w, scr_h);
-    } else {
-        // This footer slot is reserved exclusively for SHIFT. Force the old
-        // comparison plane black across its one-pixel-expanded bounding box,
-        // so hiding the label emits the same deliberate black-to-white cleanup
-        // pulse used by the known-empty selection frames.
-        disp.seed1bppPreviousBlackRect(s_x - 1, s_y - 1,
-                                       s_w + 3, s_h + 2);
-    }
-
-    disp.partialUpdate(false, max(0, s - 2),
-                       min(disp.height() - 1, e + 2));
-    // Stay in 1bpp so a second SHIFT press can erase the existing indicator
-    // using the comparison plane. Page rendering explicitly switches to 4bpp.
+    const bool shifted = app_is_shift();
+    // Non-reader full pages may already include SHIFT in their footer.
+    // Reading pages always paint it separately, preserving the future frame.
+    reader_footer_overlay(disp, shifted ? "SHIFT" : "",
+                          !shifted && !app_is_reader_mode() ? "SHIFT" : nullptr);
 }
 
 void sysmode_show_reader_action_indicator(FASTEPD& disp, const char* text) {
-    const FontIndexHeader* hdr = utf8font_header();
-    const int font_h = hdr ? hdr->glyph_height : 100;
-    const int scr_w = disp.width();
-    const int scr_h = disp.height();
-    const int shift_w = utf8font_measure_text("SHIFT");
-    const int action_w = utf8font_measure_text("saving");
-    const int area_w = max(shift_w, action_w);
-    const int center_x = scr_w * 3 / 4;
-    const int area_x = center_x - area_w / 2;
-    const int text_w = text && text[0] ? utf8font_measure_text(text) : 0;
-    const int text_x = center_x - text_w / 2;
-    const int y = scr_h - font_h - 20;
-
-    int start, end;
-    const int rotation = disp.getRotation();
-    if (rotation == 90 || rotation == 270) {
-        start = scr_w - area_x - area_w;
-        end = scr_w - area_x;
-    } else {
-        start = y;
-        end = y + font_h;
-    }
-
-    const bool rebuilt_overlay = disp.getMode() != BB_MODE_1BPP;
-    if (rebuilt_overlay)
-        disp.begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
-    else
-        disp.setMode(BB_MODE_1BPP);
-    disp.fillRect(area_x - 1, y - 1, area_w + 3, font_h + 2, BBEP_WHITE);
-    if (text && text[0]) {
-        utf8font_drawSentance_buf(text, text_x, y, scr_w - 5, font_h,
-                                  disp.currentBuffer(), scr_w, scr_h);
-    } else if (rebuilt_overlay) {
-        disp.seed1bppPreviousBlackRect(area_x - 1, y - 1,
-                                       area_w + 3, font_h + 2);
-    }
-    disp.partialUpdate(false, max(0, start - 3),
-                       min(disp.height() - 1, end + 3));
+    reader_footer_overlay(disp, text);
 }
 
 // ═══════════════════════════════════════════

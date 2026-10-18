@@ -21,7 +21,7 @@
 //  索引文件结构（v3：页偏移 u32 + 注释/图注内偏移 u16）
 // ═══════════════════════════════════
 
-#define IDX_FILE_VER    4
+#define IDX_FILE_VER    5
 #define IDX_HEADER_SLOTS 16      // 0-15 为头部保留
 #define IDX_MAGIC        0x31584449  // "IDX1"
 #define PAGE_FLAG_INDENT 0x80000000  // 页偏移高位=1 表示该页首行缩进
@@ -61,6 +61,7 @@ static FILE*     g_txt_file = nullptr;
 static ReaderTxtExternalPageFn g_external_page = nullptr;
 static ReaderTxtExternalRenderFn g_external_render = nullptr;
 static ReaderTxtInlineImageRenderFn g_inline_image_render = nullptr;
+static ReaderTxtInlineImageSizeFn g_inline_image_size = nullptr;
 static const ReaderTextStyleSpan* g_style_spans = nullptr;
 static int g_style_span_count = 0;
 static const ReaderTextDecorationSpan* g_decoration_spans = nullptr;
@@ -661,11 +662,11 @@ static constexpr int NOTE_PADDING_BOTTOM = 18;
 static constexpr int NOTE_BOX_GAP = 24;
 static constexpr int NOTE_FRAME_WIDTH = 3;
 
-static constexpr int INLINE_IMAGE_GAP = 20;
 static constexpr int CAPTION_BOX_GAP = 20;
 static constexpr int CAPTION_MIN_RESERVE = 14 + 18;
 static constexpr uint8_t IMAGE_RECORD = 0x1b;
 static constexpr size_t IMAGE_RECORD_HEADER_SIZE = 10;
+static constexpr uint8_t IMAGE_FLAG_INLINE = 1;
 static constexpr uint8_t CAPTION_RECORD = 0x1a;
 static constexpr size_t CAPTION_RECORD_HEADER_SIZE = 5;
 
@@ -683,6 +684,7 @@ struct InlineImageRecord {
     uint16_t path_size;
     size_t record_size;
     const char* path;
+    uint8_t flags;
 };
 
 static bool parse_image_record(const char* data, size_t available,
@@ -702,20 +704,38 @@ static bool parse_image_record(const char* data, size_t available,
         image->path_size = path_size;
         image->record_size = record_size;
         image->path = data + IMAGE_RECORD_HEADER_SIZE;
+        image->flags = (uint8_t)data[9];
     }
     return true;
 }
 
-static void inline_image_size(const InlineImageRecord& image, int* width,
+static void image_record_size(const InlineImageRecord& image, int* width,
                               int* height) {
-    const int source_w = max(1, (int)image.source_width);
-    const int source_h = max(1, (int)image.source_height);
+    int source_w = image.source_width;
+    int source_h = image.source_height;
+    if ((source_w <= 0 || source_h <= 0) && g_inline_image_size) {
+        char resource[512] = {};
+        const size_t copy_size = min((size_t)sizeof(resource) - 1,
+                                     (size_t)image.path_size);
+        memcpy(resource, image.path, copy_size);
+        g_inline_image_size(resource, &source_w, &source_h);
+    }
+    if (source_w <= 0 || source_h <= 0) {
+        source_w = current_font_height();
+        source_h = current_font_height();
+    }
+    if (image.flags & IMAGE_FLAG_INLINE) {
+        const int target_h = min(current_font_height(), source_h * 4);
+        *height = max(1, target_h);
+        *width = max(1, min(g_max_w,
+            (int)((int64_t)source_w * target_h / source_h)));
+        return;
+    }
     const int maximum_h = max(line_step(),
-        g_disp->height() - READER_MARGIN_BOTTOM - g_y -
-        INLINE_IMAGE_GAP - line_step() - CAPTION_MIN_RESERVE);
+        g_disp->height() - READER_MARGIN_BOTTOM - g_y);
     int64_t scale_num = min((int64_t)g_max_w * 1000 / source_w,
                             (int64_t)maximum_h * 1000 / source_h);
-    scale_num = min((int64_t)3000, max((int64_t)1, scale_num));
+    scale_num = min((int64_t)4000, max((int64_t)1, scale_num));
     *width = max(1, (int)(source_w * scale_num / 1000));
     *height = max(1, (int)(source_h * scale_num / 1000));
 }
@@ -1007,10 +1027,42 @@ static bool build_page_index() {
                     ++fpos;
                     continue;
                 }
+                select_font_for_offset(fpos);
+                step = line_step();
                 int image_w = 0, image_h = 0;
-                inline_image_size(image, &image_w, &image_h);
-                const int reserve = image_h + INLINE_IMAGE_GAP +
-                    line_step() + CAPTION_MIN_RESERVE;
+                image_record_size(image, &image_w, &image_h);
+                const int line_left = g_x + paragraph.left_indent;
+                if (image.flags & IMAGE_FLAG_INLINE) {
+                    if (indent_next) {
+                        cur_x = line_left + paragraph.first_indent;
+                        indent_next = false;
+                    }
+                    if (cur_x + image_w > g_x + g_max_w &&
+                        cur_x > line_left) {
+                        cur_x = line_left;
+                        cur_y += step;
+                        if (cur_y + step > content_bottom) {
+                            if (!append_page_entry(&offs, &note_offs, &cnt,
+                                                   &cap, fpos, 0)) {
+                                free(offs);
+                                free(note_offs);
+                                fclose(f);
+                                return false;
+                            }
+                            cur_y = g_y;
+                            content_bottom = bottom;
+                            page_has_content = false;
+                            continue;
+                        }
+                    }
+                    cur_x += image_w;
+                    page_has_content = true;
+                    in_word = false;
+                    i += record_size;
+                    fpos += record_size;
+                    continue;
+                }
+                const int reserve = image_h;
                 if (page_has_content && cur_y + reserve > content_bottom) {
                     if (!append_page_entry(&offs, &note_offs, &cnt, &cap,
                                            fpos, 0)) {
@@ -1024,7 +1076,7 @@ static bool build_page_index() {
                     page_has_content = false;
                 }
                 cur_x = g_x + paragraph.left_indent;
-                cur_y += image_h + INLINE_IMAGE_GAP;
+                cur_y += image_h;
                 page_has_content = true;
                 indent_next = false;
                 in_word = false;
@@ -1125,12 +1177,10 @@ static bool build_page_index() {
                         buf + i + 3 + note_pos, note_size - note_pos,
                         max_lines);
 
-                    // Do not leave a one-line shard below body text unless it
-                    // is the complete remainder of a short note.
-                    if (page_has_content &&
-                        (max_lines == 0 ||
-                         (max_lines < 2 &&
-                          fragment.bytes < note_size - note_pos))) {
+                    // Keep every complete line that still fits below the
+                    // reference, even when a long note must continue on the
+                    // next page. Defer only when no full note line fits.
+                    if (page_has_content && max_lines == 0) {
                         if (!append_page_entry(&offs, &note_offs, &cnt, &cap,
                                                record_offset,
                                                (uint16_t)note_pos)) {
@@ -1460,6 +1510,8 @@ bool reader_txt_open(const char* txt_path) {
 }
 
 void reader_txt_close() {
+    reader_document_invalidate_current_frame();
+    reader_txt_invalidate_pre_render();
     if (g_txt_file) { fclose(g_txt_file); g_txt_file = nullptr; }
     if (g_page_offsets) { free(g_page_offsets); g_page_offsets = nullptr; }
     if (g_page_note_offsets) {
@@ -1566,8 +1618,10 @@ void reader_txt_set_external_page_callbacks(ReaderTxtExternalPageFn is_external,
     g_pre_rendered_page = -1;
 }
 
-void reader_txt_set_inline_image_callback(ReaderTxtInlineImageRenderFn render) {
+void reader_txt_set_inline_image_callbacks(ReaderTxtInlineImageRenderFn render,
+                                           ReaderTxtInlineImageSizeFn size) {
     g_inline_image_render = render;
+    g_inline_image_size = size;
     g_pre_rendered_page = -1;
 }
 
@@ -1643,7 +1697,9 @@ static void turn_page(int new_page) {
     t2_btn_capture_begin();
 
     const bool pre_render_hit = (g_pre_rendered_page == new_page);
+    g_pre_rendered_page = -1; // this work frame is being consumed or overwritten
     const bool external = is_external_page(new_page);
+    int clear_mode = CLEAR_FAST;
     if (pre_render_hit) {
         // Keep the pre-rendered footer unchanged. Avoiding an RTC read and a
         // footer redraw here keeps the cache-hit page turn as short as possible.
@@ -1651,14 +1707,20 @@ static void turn_page(int new_page) {
         g_disp->fillScreen(0x0f);
         render_page_content(new_page);
     } else {
-        g_disp->clearWhite(true);
+        // Split the existing fast black/white cycle around rendering. Do not
+        // run clearWhite() here and then repeat the entire clearing cycle.
+        const int rc = g_disp->prepareFastUpdate();
+        if (rc == BBEP_SUCCESS) clear_mode = CLEAR_EX_FAST;
+        else Serial.printf("reader: prepareFastUpdate failed rc=%d\n", rc);
+        g_disp->fillScreen(0x0f);
         render_page_content(new_page);
     }
 
     loading_ui_take_shown();
-    // Normal TXT/EPUB body page turns favor the shorter waveform. Full-page
-    // menus and document entry points use CLEAR_FAST separately.
-    g_disp->fullUpdate(CLEAR_FAST, false);
+    // An uncached body page was already pushed black. Only the white half
+    // remains; pre-render hits and external pages retain the complete cycle.
+    if (g_disp->fullUpdate(clear_mode, false) == BBEP_SUCCESS)
+        reader_document_capture_current_frame();
     g_disp->backupPlane();
     loading_ui_end();
     if (pre_render_hit) g_footer_show_rtc = !g_footer_show_rtc;
@@ -1761,6 +1823,9 @@ bool reader_txt_jump_offset(uint32_t offset) {
 }
 
 void reader_txt_pre_render() {
+    // SHIFT and screenshots leave a valid future frame intact. Only restart
+    // after navigation/menu rendering has actually consumed that frame.
+    if (g_pre_rendered_page == g_cur_page + 1) return;
     if (!app_is_shift() && !t2_btn_capture_pending()) pre_render_next_page();
 }
 
@@ -1806,13 +1871,18 @@ bool reader_txt_bookmark_jump(int slot) {
 // 重新显示当前页（从设置菜单等界面返回时调用）
 void reader_txt_show_current() {
     if (!g_disp || !g_txt_file || !g_page_offsets) return;
+    g_pre_rendered_page = -1;
     loading_ui_begin();
     t2_btn_capture_begin();
     g_disp->setMode(BB_MODE_4BPP);
-    g_disp->fillScreen(0x0f);
-    render_page_content(g_cur_page);
+    const bool restored = reader_document_restore_current_frame();
+    if (!restored) {
+        g_disp->fillScreen(0x0f);
+        render_page_content(g_cur_page);
+    }
     loading_ui_take_shown();
-    g_disp->fullUpdate(CLEAR_FAST, false);
+    if (g_disp->fullUpdate(CLEAR_FAST, false) == BBEP_SUCCESS && !restored)
+        reader_document_capture_current_frame();
     g_disp->backupPlane();
     loading_ui_end();
     t2_btn_capture_end();
@@ -1936,10 +2006,47 @@ void reader_txt_render() {
                     ++i;
                     continue;
                 }
+                const uint32_t record_offset =
+                    (uint32_t)ftell(g_txt_file) - (uint32_t)n + (uint32_t)i;
+                select_font_for_offset(record_offset);
+                step = line_step();
                 int image_w = 0, image_h = 0;
-                inline_image_size(image, &image_w, &image_h);
-                const int reserve = image_h + INLINE_IMAGE_GAP + step +
-                    CAPTION_MIN_RESERVE;
+                image_record_size(image, &image_w, &image_h);
+                const int line_left = g_x + paragraph.left_indent;
+                if (image.flags & IMAGE_FLAG_INLINE) {
+                    if (indent_next) {
+                        cur_x = line_left + paragraph.first_indent;
+                        indent_next = false;
+                    }
+                    if (cur_x + image_w > g_x + g_max_w &&
+                        cur_x > line_left) {
+                        cur_x = line_left;
+                        cur_y += step;
+                        if (cur_y + step > content_bottom) {
+                            page_full = true;
+                            continue;
+                        }
+                    }
+                    char resource[512] = {};
+                    const size_t copy_size = min(
+                        (size_t)sizeof(resource) - 1,
+                        (size_t)image.path_size);
+                    memcpy(resource, image.path, copy_size);
+                    const int image_y = cur_y +
+                        max(0, (current_font_height() - image_h) / 2);
+                    const bool rendered = g_inline_image_render &&
+                        g_inline_image_render(resource, cur_x, image_y,
+                                              image_w, image_h);
+                    if (!rendered)
+                        g_disp->drawRect(cur_x, image_y, image_w, image_h,
+                                         BBEP_BLACK);
+                    cur_x += image_w;
+                    page_has_content = true;
+                    in_word = false;
+                    i += record_size;
+                    continue;
+                }
+                const int reserve = image_h;
                 if (page_has_content && cur_y + reserve > content_bottom) {
                     page_full = true;
                     continue;
@@ -1963,7 +2070,7 @@ void reader_txt_render() {
                                      BBEP_BLACK);
                 }
                 cur_x = g_x + paragraph.left_indent;
-                cur_y += image_h + INLINE_IMAGE_GAP;
+                cur_y += image_h;
                 page_has_content = true;
                 indent_next = false;
                 in_word = false;
@@ -2046,10 +2153,7 @@ void reader_txt_render() {
                 NoteFragment fragment = note_fragment_for_lines(
                     rbuf + i + 3 + note_start, note_size - note_start,
                     max_lines);
-                if (page_has_content &&
-                    (max_lines == 0 ||
-                     (max_lines < 2 &&
-                      fragment.bytes < note_size - note_start))) {
+                if (page_has_content && max_lines == 0) {
                     page_full = true;
                     continue;
                 }

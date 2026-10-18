@@ -3,6 +3,7 @@
 #include "FastEPD.h"
 #include "btn.h"
 #include "loading_ui.h"
+#include "sysmode.h"
 
 static const int SDA_PIN = 40;
 static const int SCL_PIN = 39;
@@ -13,7 +14,8 @@ extern int bbepI2CReadRegister(unsigned char addr, unsigned char reg,
 static bool g_capture_active = false;
 static uint8_t g_capture_stable = 0x0F;
 static uint8_t g_capture_candidate = 0x0F;
-static uint8_t g_capture_same = 0;
+static uint32_t g_capture_candidate_since = 0;
+static constexpr uint32_t CAPTURE_DEBOUNCE_MS = 20;
 static uint16_t g_capture_up = 0;
 static uint16_t g_capture_down = 0;
 
@@ -72,7 +74,7 @@ void t2_btn_capture_begin()
     const uint8_t raw = t2_btnReadAll();
     g_capture_stable = raw;
     g_capture_candidate = raw;
-    g_capture_same = 0;
+    g_capture_candidate_since = millis();
     g_capture_active = true;
 }
 
@@ -80,13 +82,14 @@ void t2_btn_capture_poll()
 {
     if (!g_capture_active) return;
     const uint8_t raw = t2_btnReadAll();
+    const uint32_t now = millis();
     if (raw != g_capture_candidate) {
         g_capture_candidate = raw;
-        g_capture_same = 1;
+        g_capture_candidate_since = now;
         return;
     }
-    if (g_capture_same < 2) ++g_capture_same;
-    if (g_capture_same >= 2 && raw != g_capture_stable) {
+    if ((uint32_t)(now - g_capture_candidate_since) >= CAPTURE_DEBOUNCE_MS &&
+        raw != g_capture_stable) {
         capture_released_edges(g_capture_stable, raw);
         g_capture_stable = raw;
     }
@@ -94,12 +97,9 @@ void t2_btn_capture_poll()
 
 void t2_btn_capture_record_current()
 {
-    if (!g_capture_active) return;
-    const uint8_t raw = t2_btnReadAll();
-    capture_released_edges(g_capture_stable, raw);
-    g_capture_stable = raw;
-    g_capture_candidate = raw;
-    g_capture_same = 0;
+    // Interrupts may abort rendering immediately, but must not bypass debounce
+    // and turn contact bounce into another queued release.
+    t2_btn_capture_poll();
 }
 
 void t2_btn_capture_end()
@@ -144,16 +144,8 @@ bool t2_sd_card_present()
 
 /**
  * @brief  读取锂电池电压（经过 2/3 分压后连接到 ESP32-S3 的 ADC 引脚）
- * @param  adcPin  ADC 引脚编号，例如 4（对应 GPIO4）
  * @return 电池电压（单位：V）
  */
 float readBatteryVoltage() {
-  const float ADC_MAX = 4095.0;      // 12位 ADC 最大值
-  const float V_REF  = 3.3;          // ADC 参考电压（衰减 11dB 时量程 ~3.3V）
-  const float DIVIDER_RATIO = 2.0 / 3.0; // 分压比：V_adc = V_bat * (2/3)
-
-  int raw = analogRead(4);
-  float v_adc = (raw / ADC_MAX) * V_REF;
-  float v_bat = v_adc / DIVIDER_RATIO;
-  return v_bat;
+  return sysmode_read_battery_mv() / 1000.0f;
 }

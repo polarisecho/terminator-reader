@@ -210,8 +210,9 @@ typedef struct tag_fastepdstate
     void *pFont;
     uint8_t *dma_buf;
     uint8_t *pCurrent; // current pixels
-    uint8_t *pPrevious; // comparison with previous buffer
-    uint8_t *pTemp; // temporary buffer for the patterns sent to the eink controller
+    uint8_t *pPrevious; // 1bpp history; aliases the pCurrent arena
+    uint8_t *pVisibleBW; // displayed gray threshold: 0..7 dark, 8..15 light
+    uint8_t *pTemp; // 1bpp drive codes; aliases the pCurrent arena (never free separately)
     BBPANELDEF panelDef;
     BB_SET_PIXEL *pfnSetPixel;
     BB_SET_PIXEL_FAST *pfnSetPixelFast;
@@ -223,6 +224,7 @@ typedef struct tag_fastepdstate
     BB_UPDATE_CALLBACK *pfnUpdateCallback;
     void *pUpdateCallbackUser;
     uint16_t updateCallbackDivider;
+    uint32_t fullUpdateSerial;
     // Non-blocking ED115OC1 power-down state.  The main loop services this
     // after a refresh so the TPS active-discharge interval does not stall UI.
     uint8_t powerDownPhase;
@@ -269,7 +271,17 @@ class FASTEPD
     bool powerTransitionPending(void) const { return _state.powerDownPhase != 0; }
     void deInit(void) {if (_state.pfnIODeInit) (*_state.pfnIODeInit)(&_state);}
     int fullUpdate(int iClearMode = CLEAR_SLOW, bool bKeepOn = false, BB_RECT *pRect = NULL);
+    uint32_t fullUpdateSerial(void) const { return _state.fullUpdateSerial; }
+    // Run the black half of CLEAR_FAST before rendering. Leaves a neutral
+    // panel powered on and the framebuffer intact; finish with CLEAR_EX_FAST.
+    int prepareFastUpdate(void);
     int partialUpdate(bool bKeepOn, int iStartRow = 0, int iEndRow = 4095);
+    // Paint a packed 1bpp rectangle in native coordinates (MSB first,
+    // ceil(width/8) bytes per row). Drives black AND white, including any
+    // supplied cleanup margin. Optional MSB-first mask: 1=drive, 0=transparent.
+    // Leaves the mode and framebuffer arena intact.
+    int partialUpdateRegion(const uint8_t *pixels, int x, int y, int width,
+                            int height, bool bKeepOn = false, const uint8_t *mask = NULL);
     int smoothUpdate(bool bKeepOn, uint8_t u8Color);
     void setPasses(uint8_t iPartialPasses, uint8_t iFullPasses = 5);
     void setUpdateCallback(BB_UPDATE_CALLBACK *pfn, void *pUser = NULL);
@@ -277,10 +289,16 @@ class FASTEPD
     int getRotation(void) { return _state.rotation;}
     void backupPlane(void);
     // Initialize both packed 1bpp planes after a 4bpp frame. pPrevious shares
-    // the second half of the grayscale allocation and otherwise still holds
+    // the grayscale allocation and otherwise still holds
     // grayscale pixels, which partialUpdate() would misread as old 1bpp state.
     void begin1bppOverlay(uint8_t currentColor = BBEP_WHITE,
                           uint8_t previousColor = BBEP_WHITE);
+    // Keep a compact brightness map of physical updates, independent of the
+    // drawing/overlay buffers. Used to contrast loading artwork with its base.
+    bool enableVisibleTracking(void);
+    // Treat black pixels in the current 1bpp plane as artwork. Drive each one
+    // white over a dark base or black over a light base; leave other pixels idle.
+    void apply1bppContrastMask(void);
     // Declare a logical rectangle that was physically black in the preceding
     // 4bpp update. Unregistered pixels are assumed white. Both 1bpp planes are
     // seeded identically, so later overlay drawing creates correct transitions.
@@ -289,8 +307,11 @@ class FASTEPD
     // white here, partialUpdate() emits a deliberate black-to-white pulse.
     void seed1bppPreviousBlackRect(int x, int y, int w, int h);
     // Force one-pixel black-to-white cleanup bands immediately outside and
-    // inside a known empty selection frame. No-op on panels other than ED115OC1.
+    // inside a known empty selection frame, including ED115OC1 and ED103TC2.
     void seed1bppPreviousBlackFrameMask(int x, int y, int w, int h,
+                                        int frameWidth);
+    // Inverse cleanup for erasing a white focus frame on a black background.
+    void seed1bppPreviousWhiteFrameMask(int x, int y, int w, int h,
                                         int frameWidth);
     void invertRect(int x, int y, int w, int h);
     void drawRoundRect(int x, int y, int w, int h, int r, uint8_t color);
@@ -328,6 +349,8 @@ class FASTEPD
 #endif
 
   protected:
+    void seed1bppPreviousFrameMask(int x, int y, int w, int h,
+                                    int frameWidth, uint8_t previousColor);
     FASTEPDSTATE _state;
 }; // class FASTEPD
 #endif // __cplusplus

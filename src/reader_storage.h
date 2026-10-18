@@ -61,4 +61,18 @@ bool reader_storage_daily_add(const char* book_id, uint32_t day_number,
                               const char* filename);
 // Loads the newest records first. The return value never exceeds capacity.
 size_t reader_storage_daily_load(ReaderDailyRecord* records,
-                                 size_t capacity);
+                                 size_t capacity, uint64_t minimum_seconds = 0);
+
+// Remove all disposable reader indexes/render caches, preserving progress.
+bool reader_storage_clear_all_caches();
+
+// Main-task only. Pending scans ignore display filters and secondary-shelf data.
+size_t reader_storage_daily_pending(uint32_t user_id, const char* device_id,
+                                    ReaderDailyRecord* records,
+                                    size_t capacity);
+bool reader_storage_daily_ack(uint32_t user_id, const char* device_id,
+                              const ReaderDailyRecord& record);
+
+// Bounded full-upload scan; cursor is the last successfully uploaded record.
+size_t reader_storage_daily_full(ReaderDailyRecord* records, size_t capacity,
+                                 const ReaderDailyRecord* after = nullptr);

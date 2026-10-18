@@ -64,9 +64,12 @@ typedef bool (*ReaderTxtExternalRenderFn)(int page);
 typedef bool (*ReaderTxtInlineImageRenderFn)(const char* resource,
                                              int x, int y,
                                              int width, int height);
+typedef bool (*ReaderTxtInlineImageSizeFn)(const char* resource,
+                                           int* width, int* height);
 void reader_txt_set_external_page_callbacks(ReaderTxtExternalPageFn is_external,
                                             ReaderTxtExternalRenderFn render);
-void reader_txt_set_inline_image_callback(ReaderTxtInlineImageRenderFn render);
+void reader_txt_set_inline_image_callbacks(ReaderTxtInlineImageRenderFn render,
+                                           ReaderTxtInlineImageSizeFn size);
 
 // 打开文本文件（首次自动建立可删除的 /sdcard/temp/reader/<id>/pages.idx）
 bool reader_txt_open(const char* txt_path);
@@ -92,8 +95,7 @@ bool reader_txt_jump_offset(uint32_t offset);
 void reader_txt_render();
 void reader_txt_render_screenshot();
 
-// 重新显示当前页（clearWhite + 渲染 + 全刷 + backup）
-// 用于从设置菜单等界面返回阅读器时恢复画面
+// Restore the retained current page and refresh it; render only on cache miss.
 void reader_txt_show_current();
 
 // 查询

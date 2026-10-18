@@ -48,9 +48,9 @@ UiLayout g_ui = {2070};
 void configure_layout() {
     g_ui = ui_layout(g_disp->width(), g_disp->height());
     kHeaderY = g_ui.px(45);
-    kBackY = g_ui.px(150);
+    kBackY = max(g_ui.px(150), kHeaderY + 100);
     kBackH = 100;
-    kGridY = g_ui.px(310);
+    kGridY = max(g_ui.px(310), kBackY + kBackH + g_ui.px(30));
     kFooterH = max(100, g_ui.px(102));
     kFrame = max(2, g_ui.px(3));
     kSelectionPad = max(5, g_ui.px(8));
@@ -201,10 +201,15 @@ void draw_footer() {
 
 void draw_header() {
     const char* relative = g_path + strlen("/sdcard");
-    char title[544], clipped[500];
-    fit_ellipsis(relative, clipped, sizeof(clipped), screen_w() - 500);
-    snprintf(title, sizeof(title), "图库 %s  %d项", clipped, g_count);
-    utf8font_drawSingleLine_buf(title, 120, kHeaderY, screen_w() - 40,
+    char path[544], clipped[544], count[32];
+    snprintf(path, sizeof(path), "图库 %s", relative);
+    snprintf(count, sizeof(count), "%d项", g_count);
+    const int count_x = screen_w() - 40 - utf8font_measure_text(count);
+    fit_ellipsis(path, clipped, sizeof(clipped), count_x - 30 - 120);
+    utf8font_drawSingleLine_buf(clipped, 120, kHeaderY, count_x - 30,
+                                100, g_disp->currentBuffer(), screen_w(),
+                                screen_h());
+    utf8font_drawSingleLine_buf(count, count_x, kHeaderY, screen_w() - 40,
                                 100, g_disp->currentBuffer(), screen_w(),
                                 screen_h());
     utf8font_drawSingleLine_buf("返回", 120, kBackY, screen_w() - 40,
@@ -410,11 +415,13 @@ void refresh_full() {
     loading_ui_begin();
     if (page_needs_thumbnails())
         loading_ui_promote(LOADING_UI_GALLERY_INDEX);
+    img_cache_batch_begin();
     draw_page();
     loading_ui_take_shown();
     // Gallery navigation favors a single black/white clearing cycle. This
     // covers page turns, folder entry/exit, and returning from a full image.
     g_disp->fullUpdate(CLEAR_FAST, false);
+    img_cache_batch_end();
     loading_ui_end();
     g_disp->begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
     draw_selection(g_selected, g_page, BBEP_BLACK);

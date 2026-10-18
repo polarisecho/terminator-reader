@@ -220,10 +220,26 @@ static void open_launcher_item_settings(AppLauncherItem item) {
     }
 }
 
-static void move_reader_chapters_keep_shift(int delta) {
-    // Chapter rendering is synchronous. Keep SHIFT logically active, then
-    // restore its indicator as a separate 1bpp overlay after the 4bpp page.
-    if (reader_document_move_chapters(delta)) {
+static void move_reader_with_shift(int delta) {
+    if (!delta) return;
+    bool moved = false;
+    // Keep SHIFT active throughout synchronous navigation. The reader already
+    // suppresses next-page rendering in this state, including captured input.
+    if (reader_document_chapter_count() > 0) {
+        moved = reader_document_move_chapters(delta);
+    } else {
+        const int current = reader_document_current_page();
+        const int total = reader_document_total_pages();
+        if (total <= 0) return;
+        int64_t target = (int64_t)current + (int64_t)delta * 10;
+        if (target < 0) target = 0;
+        if (target >= total) target = total - 1;
+        if (target != current) {
+            reader_document_move_pages((int)target - current);
+            moved = reader_document_current_page() != current;
+        }
+    }
+    if (moved) {
         reader_txt_invalidate_pre_render();
         sysmode_refresh_shift_indicator(*g_disp);
     }
@@ -256,6 +272,8 @@ static bool render_current_image() {
                     app_settings_gallery_default_linear_gray(),
                     app_settings_gallery_default_fullscreen(),
                     app_settings_gallery_floyd_steinberg());
+    // Decode once, then keep this 4bpp frame unchanged through refresh/write.
+    img_cache_batch_begin(g_disp->currentBuffer());
     const bool decoded = g_image_type == IMAGE_TYPE_JPG
         ? img_show_jpg_cached(*g_disp, g_image_path)
         : img_show_png_cached(*g_disp, g_image_path);
@@ -270,6 +288,7 @@ static bool render_current_image() {
     // Cache availability only changes loading time. Finish the image with one
     // black/white clearing cycle after either loading path.
     g_disp->fullUpdate(CLEAR_FAST, false);
+    img_cache_batch_end();
     g_disp->backupPlane();
     loading_ui_end();
     return true;
@@ -297,8 +316,7 @@ static bool open_image(const char* path, ImageType type,
 
     if (gallery_loading && cache_ready) {
         // A cache hit does not need the long text overlay. Give it a visible
-        // full-screen black loading transition, driven in the opposite
-        // direction to the white pre-clear used before cache generation.
+        // full-screen black loading transition.
         t2_btn_capture_begin();
         g_disp->setMode(BB_MODE_4BPP);
         g_disp->fillScreen(0x00);
@@ -306,19 +324,10 @@ static bool open_image(const char* path, ImageType type,
         g_disp->backupPlane();
         t2_btn_capture_end();
         Serial.printf("IMG: pre-clear BLACK cache=hit %s\n", g_image_path);
-    } else if (gallery_loading || !cache_ready) {
-        // Decoding from SD is noticeably slower than restoring the compact
-        // cache. Put a clean white page on the panel before the loading mark,
-        // rather than overlaying it on the gallery/file list.
-        t2_btn_capture_begin();
-        g_disp->setMode(BB_MODE_4BPP);
-        g_disp->fillScreen(0x0f);
-        g_disp->fullUpdate(CLEAR_WHITE, true);
-        g_disp->backupPlane();
-        t2_btn_capture_end();
-        Serial.printf("IMG: pre-clear WHITE cache=%s %s\n",
-                      cache_ready ? "hit" : "miss", g_image_path);
     }
+    // On a cache miss, keep the gallery/file list physically visible until
+    // the contrast loading overlay is drawn. The completed image owns the
+    // final clearing cycle; preparing its white RAM canvas does not refresh.
     app_set_mode(APP_MODE_IMAGE);
     const bool rendered = render_current_image();
     if (gallery_loading) loading_ui_end();
@@ -328,22 +337,27 @@ static bool open_image(const char* path, ImageType type,
 static void save_reader_screenshot() {
     if (!g_disp || !reader_document_is_open()) return;
 
-    // Consume SHIFT before rebuilding the clean page so neither SHIFT nor the
-    // transient saving label can enter the exported framebuffer.
+    // SHIFT+MID reads the retained displayed page. The small footer overlay
+    // preserves the next page in the work arena and never enters the PNG.
+    const uint8_t* frame = reader_document_current_frame();
     g_shift = false;
     sysmode_show_reader_action_indicator(*g_disp, "saving");
 
-    g_disp->setMode(BB_MODE_4BPP);
-    g_disp->fillScreen(0x0f);
-    reader_document_render_screenshot();
+    if (!frame) {
+        // Low-memory fallback: keep screenshot support if the second frame
+        // could not be allocated. Only this fallback overwrites the next page.
+        reader_txt_invalidate_pre_render();
+        g_disp->setMode(BB_MODE_4BPP);
+        g_disp->fillScreen(0x0f);
+        reader_document_render_screenshot();
+        frame = g_disp->currentBuffer();
+    }
     char saved_path[640] = {};
     const bool saved = page_screenshot_save(
-        *g_disp, reader_document_name(),
+        *g_disp, frame, reader_document_title(),
         reader_document_current_page() + 1, saved_path, sizeof(saved_path));
 
     sysmode_show_reader_action_indicator(*g_disp, "");
-    reader_txt_invalidate_pre_render();
-    if (!t2_btn_capture_pending()) reader_document_pre_render();
     Serial.printf("screenshot: result=%s path=%s\n",
                   saved ? "ok" : "failed", saved_path);
 }
@@ -464,7 +478,8 @@ static void handle_txt_set_action(TxtSetAction act) {
                 g_disp->fillScreen(0x0f);
                 reader_document_render();
                 loading_ui_take_shown();
-                g_disp->fullUpdate(CLEAR_FAST, false);
+                if (g_disp->fullUpdate(CLEAR_FAST, false) == BBEP_SUCCESS)
+                    reader_document_capture_current_frame();
                 g_disp->backupPlane();
                 reader_document_set_reading_active(true);
                 reader_document_pre_render();
@@ -527,7 +542,8 @@ static bool open_reader_document(const char* full_path,
     g_disp->fillScreen(0x0f);
     reader_document_render();
     loading_ui_take_shown();
-    g_disp->fullUpdate(CLEAR_FAST, false);
+    if (g_disp->fullUpdate(CLEAR_FAST, false) == BBEP_SUCCESS)
+        reader_document_capture_current_frame();
     g_disp->backupPlane();
     loading_ui_end();
     t2_btn_capture_end();
@@ -579,10 +595,11 @@ void app_handle_btn(uint8_t btn_state) {
             g_last_shift_press_ms = now;
             app_toggle_shift();
             sysmode_refresh_shift_indicator(*g_disp);
-            reader_txt_invalidate_pre_render();
-            // Preserve the held/released state after the slow full refresh so
-            // one SHIFT press cannot immediately trigger “return reading”.
+            // Synchronize before pre-render's button capture starts, so the
+            // SHIFT release cannot be replayed after this synchronous work.
             g_btn_prev = t2_btnReadAll() & 0x0F;
+            sysmode_sync_button_state(g_btn_prev);
+            if (!g_shift) reader_document_pre_render();
             return;
         }
         if (g_mode == APP_MODE_BOOK_SET) {
@@ -630,8 +647,8 @@ void app_handle_btn(uint8_t btn_state) {
                 image_set_move(-1);
                 break;
             case APP_MODE_READER:
-                if (g_shift && reader_document_chapter_count() > 0)
-                    move_reader_chapters_keep_shift(-1);
+                if (g_shift)
+                    move_reader_with_shift(-1);
                 else
                     reader_document_prev_page();
                 break;
@@ -678,8 +695,8 @@ void app_handle_btn(uint8_t btn_state) {
                 image_set_move(1);
                 break;
             case APP_MODE_READER:
-                if (g_shift && reader_document_chapter_count() > 0)
-                    move_reader_chapters_keep_shift(1);
+                if (g_shift)
+                    move_reader_with_shift(1);
                 else
                     reader_document_next_page();
                 break;
@@ -762,8 +779,6 @@ void app_handle_btn(uint8_t btn_state) {
                 reader_txt_set_open();
                 g_btn_prev = t2_btnReadAll() & 0x0F;
                 return;
-                // 阅读模式中键暂时留空；圆形 SHIFT 键进入阅读设置。
-                break;
 
             case APP_MODE_BOOK_SET: {
                 handle_txt_set_action(reader_txt_set_enter());
@@ -938,7 +953,8 @@ void app_handle_btn(uint8_t btn_state) {
                                 const uint32_t render_ms = millis() - render_start;
                                 const uint32_t update_start = millis();
                                 loading_ui_take_shown();
-                                g_disp->fullUpdate(CLEAR_FAST, false);
+                                if (g_disp->fullUpdate(CLEAR_FAST, false) == BBEP_SUCCESS)
+                                    reader_document_capture_current_frame();
                                 const uint32_t update_ms = millis() - update_start;
                                 g_disp->backupPlane();
                                 loading_ui_end();
@@ -1001,8 +1017,8 @@ void app_process_captured_buttons() {
             if (g_shift) menu_reader_goto_page(menu_reader_current_page() + delta);
             else menu_reader_move_selection(delta);
         } else if (g_mode == APP_MODE_READER) {
-            if (g_shift && reader_document_chapter_count() > 0)
-                move_reader_chapters_keep_shift(delta);
+            if (g_shift)
+                move_reader_with_shift(delta);
             else
                 reader_document_move_pages(delta);
         } else if (g_mode == APP_MODE_BOOK_SET) {

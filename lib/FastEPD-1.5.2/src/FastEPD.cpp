@@ -64,6 +64,30 @@ void FASTEPD::begin1bppOverlay(uint8_t currentColor, uint8_t previousColor)
     bbepBegin1bppOverlay(&_state, currentColor, previousColor);
 }
 
+bool FASTEPD::enableVisibleTracking(void)
+{
+    if (_state.pVisibleBW) return true;
+    const size_t size = (_state.native_width / 8) * _state.native_height;
+    if (!size) return false;
+    _state.pVisibleBW = (uint8_t *)heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+    if (!_state.pVisibleBW) return false;
+    memset(_state.pVisibleBW, 0xff, size);
+    return true;
+}
+
+void FASTEPD::apply1bppContrastMask(void)
+{
+    if (_state.mode != BB_MODE_1BPP || !_state.pCurrent ||
+        !_state.pPrevious) return;
+    const size_t size = (_state.native_width / 8) * _state.native_height;
+    for (size_t i = 0; i < size; ++i) {
+        const uint8_t ink = (uint8_t)~_state.pCurrent[i];
+        const uint8_t base = _state.pVisibleBW ? _state.pVisibleBW[i] : 0xff;
+        _state.pPrevious[i] = (uint8_t)~(ink & (uint8_t)~base);
+        _state.pCurrent[i] = (uint8_t)~(ink & base);
+    }
+}
+
 void FASTEPD::seed1bppOverlayBlackRect(int x, int y, int w, int h)
 {
     if (_state.mode != BB_MODE_1BPP || !_state.pCurrent ||
@@ -96,8 +120,19 @@ void FASTEPD::seed1bppPreviousBlackRect(int x, int y, int w, int h)
 void FASTEPD::seed1bppPreviousBlackFrameMask(int x, int y, int w, int h,
                                              int frameWidth)
 {
-    if (_state.native_width != 2760 || _state.native_height != 2070 ||
-        _state.mode != BB_MODE_1BPP || !_state.pCurrent ||
+    seed1bppPreviousFrameMask(x, y, w, h, frameWidth, BBEP_BLACK);
+}
+
+void FASTEPD::seed1bppPreviousWhiteFrameMask(int x, int y, int w, int h,
+                                             int frameWidth)
+{
+    seed1bppPreviousFrameMask(x, y, w, h, frameWidth, BBEP_WHITE);
+}
+
+void FASTEPD::seed1bppPreviousFrameMask(int x, int y, int w, int h,
+                                      int frameWidth, uint8_t previousColor)
+{
+    if (_state.mode != BB_MODE_1BPP || !_state.pCurrent ||
         !_state.pPrevious || w <= 0 || h <= 0 || frameWidth <= 0) return;
 
     uint8_t* current = _state.pCurrent;
@@ -105,7 +140,7 @@ void FASTEPD::seed1bppPreviousBlackFrameMask(int x, int y, int w, int h,
 
     // One-pixel perimeter outside the old frame.
     bbepRectangle(&_state, x - 1, y - 1, x + w, y + h,
-                  BBEP_BLACK, 0);
+                  previousColor, 0);
 
     // One-pixel perimeter in the empty area immediately inside its stroke.
     const int ix1 = x + frameWidth;
@@ -113,7 +148,7 @@ void FASTEPD::seed1bppPreviousBlackFrameMask(int x, int y, int w, int h,
     const int ix2 = x + w - frameWidth - 1;
     const int iy2 = y + h - frameWidth - 1;
     if (ix2 >= ix1 && iy2 >= iy1) {
-        bbepRectangle(&_state, ix1, iy1, ix2, iy2, BBEP_BLACK, 0);
+        bbepRectangle(&_state, ix1, iy1, ix2, iy2, previousColor, 0);
     }
 
     _state.pCurrent = current;
@@ -438,29 +473,48 @@ bool FASTEPD::servicePower(void)
 
 int FASTEPD::clearWhite(bool bKeepOn)
 {
+    if (!_state.pCurrent || !_state.dma_buf) return BBEP_ERROR_NO_MEMORY;
     if (bbepEinkPower(&_state, 1) != BBEP_SUCCESS) return BBEP_IO_ERROR;
+    int rc = bbepClear(&_state, BB_CLEAR_DARKEN, 7, NULL);
+    if (rc == BBEP_SUCCESS) rc = bbepClear(&_state, BB_CLEAR_LIGHTEN, 7, NULL);
+    if (rc == BBEP_SUCCESS) rc = bbepClear(&_state, BB_CLEAR_NEUTRAL, 1, NULL);
+    if (rc != BBEP_SUCCESS) return bbepUpdateError(&_state, rc);
     fillScreen((_state.mode == BB_MODE_1BPP) ? BBEP_WHITE : 0xf);
     backupPlane(); // previous buffer set to the same color
-    // 7 passes is enough to set all of the displays I've used to pure white or black
-    bbepClear(&_state, BB_CLEAR_DARKEN, 7, NULL);
-    bbepClear(&_state, BB_CLEAR_LIGHTEN, 7, NULL);
-    bbepClear(&_state, BB_CLEAR_NEUTRAL, 1, NULL);
+    if (_state.pVisibleBW)
+        memset(_state.pVisibleBW, 0xff, (_state.native_width / 8) * _state.native_height);
     if (!bKeepOn) bbepEinkPower(&_state, 0);
     return BBEP_SUCCESS;
 } /* clearWhite() */
 
 int FASTEPD::clearBlack(bool bKeepOn)
 {
+    if (!_state.pCurrent || !_state.dma_buf) return BBEP_ERROR_NO_MEMORY;
     if (bbepEinkPower(&_state, 1) != BBEP_SUCCESS) return BBEP_IO_ERROR;
+    int rc = bbepClear(&_state, BB_CLEAR_LIGHTEN, 7, NULL);
+    if (rc == BBEP_SUCCESS) rc = bbepClear(&_state, BB_CLEAR_DARKEN, 7, NULL);
+    if (rc == BBEP_SUCCESS) rc = bbepClear(&_state, BB_CLEAR_NEUTRAL, 1, NULL);
+    if (rc != BBEP_SUCCESS) return bbepUpdateError(&_state, rc);
     fillScreen(BBEP_BLACK);
     backupPlane(); // previous buffer set to the same color
-    // 7 passes is enough to set all of the displays I've used to pure white or black
-    bbepClear(&_state, BB_CLEAR_LIGHTEN, 7, NULL);
-    bbepClear(&_state, BB_CLEAR_DARKEN, 7, NULL);
-    bbepClear(&_state, BB_CLEAR_NEUTRAL, 1, NULL);
+    if (_state.pVisibleBW)
+        memset(_state.pVisibleBW, 0, (_state.native_width / 8) * _state.native_height);
     if (!bKeepOn) bbepEinkPower(&_state, 0);
     return BBEP_SUCCESS;
 } /* clearBlack() */
+
+int FASTEPD::prepareFastUpdate(void)
+{
+    if (!_state.pCurrent || !_state.dma_buf) return BBEP_ERROR_NO_MEMORY;
+    if (bbepEinkPower(&_state, 1) != BBEP_SUCCESS) return BBEP_IO_ERROR;
+    int rc = bbepClear(&_state, BB_CLEAR_DARKEN, 3, NULL);
+    // End active driving before the potentially long CPU/SD rendering stage.
+    if (rc == BBEP_SUCCESS) rc = bbepClear(&_state, BB_CLEAR_NEUTRAL, 1, NULL);
+    if (rc != BBEP_SUCCESS) return bbepUpdateError(&_state, rc);
+    if (_state.pVisibleBW)
+        memset(_state.pVisibleBW, 0, (_state.native_width / 8) * _state.native_height);
+    return BBEP_SUCCESS;
+}
 
 void FASTEPD::fillScreen(uint8_t u8Color)
 {
@@ -469,13 +523,20 @@ void FASTEPD::fillScreen(uint8_t u8Color)
 
 int FASTEPD::fullUpdate(int iClearMode, bool bKeepOn, BB_RECT *pRect)
 {
-    return bbepFullUpdate(&_state, iClearMode, bKeepOn, pRect);
+    const int rc = bbepFullUpdate(&_state, iClearMode, bKeepOn, pRect);
+    if (rc == BBEP_SUCCESS) ++_state.fullUpdateSerial;
+    return rc;
 } /* fullUpdate() */
 
 int FASTEPD::partialUpdate(bool bKeepOn, int iStartLine, int iEndLine)
 {
     return bbepPartialUpdate(&_state, bKeepOn, iStartLine, iEndLine);
 } /* partialUpdate() */
+int FASTEPD::partialUpdateRegion(const uint8_t *pixels, int x, int y, int width,
+                                int height, bool bKeepOn, const uint8_t *mask)
+{
+    return bbepPartialUpdateRegion(&_state, pixels, x, y, width, height, bKeepOn, mask);
+}
 int FASTEPD::smoothUpdate(bool bKeepOn, uint8_t u8Color)
 {
     return bbepSmoothUpdate(&_state, bKeepOn, u8Color);
