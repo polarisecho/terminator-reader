@@ -32,12 +32,20 @@ static void capture_released_edges(uint8_t old_state, uint8_t new_state)
 void t2_btn_init()
 {
     Wire.begin(SDA_PIN, SCL_PIN);
+#if READER_HAS_SD_POWER_SWITCH
+    // The output latch must be prepared before enabling the output driver.
+    // Do not rely on unrelated button/LED register writes to power the card.
+    bbepPCA9535DigitalWrite(SD_POWER_PCA_PIN, READER_TEST_SD_POWER_OFF ? 1 : 0);
+    bbepPCA9535PinMode(SD_POWER_PCA_PIN, OUTPUT);
+    delay(10);
+#endif
     bbepPCA9535PinMode(10, INPUT); // BTN4
     bbepPCA9535PinMode(11, INPUT); // BTN3
     bbepPCA9535PinMode(12, INPUT); // BTN2
     bbepPCA9535PinMode(13, INPUT); // BTN1      按照电路图B号，顺序待定
     bbepPCA9535PinMode(RTC_INT_PCA_PIN, INPUT); // PCF8563 INT, PCA9535 P1.6
-    bbepPCA9535PinMode(SD_CD_PCA_PIN, INPUT); // SD-CD, PCA9535 P1.7
+    // If the CD pull-up is removed, bias P1.7 low on the PCB to prevent false wakeups.
+    bbepPCA9535PinMode(SD_CD_PCA_PIN, INPUT);
     bbepPCA9535PinMode(9, OUTPUT); //指示灯，低有效
     LED_ON;
 }
@@ -60,6 +68,8 @@ static uint8_t read_pca9535_input_port(uint8_t port)
 
 uint8_t t2_pca9535_read_port0() { return read_pca9535_input_port(0); }
 uint8_t t2_pca9535_read_port1() { return read_pca9535_input_port(1); }
+uint8_t t2_pca9535_read_config(uint8_t port) { return read_pca9535_input_port(6 + (port & 1)); }
+uint8_t t2_pca9535_read_output(uint8_t port) { return read_pca9535_input_port(2 + (port & 1)); }
 
 uint8_t t2_btnReadAll()
 {
@@ -128,6 +138,7 @@ void t2_btn_capture_update(void* user)
     loading_ui_poll();
 }
 
+#if READER_USE_SD_CD
 bool t2_sd_card_present()
 {
     // Debounce the mechanical card-detect contact. Boot only pays about 8 ms.
@@ -140,6 +151,7 @@ bool t2_sd_card_present()
     }
     return inserted_samples >= 3;
 }
+#endif
 
 
 /**

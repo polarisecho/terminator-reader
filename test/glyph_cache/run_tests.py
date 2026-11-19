@@ -11,7 +11,8 @@ source = re.sub(r'^#include[^\n]*', '', source, flags=re.M)
 borrow = '''    GlyphBitmap glyph(cp, gi, data_size);
     const uint8_t* glyph_buf = glyph.data;
     if (!glyph_buf) return 0;'''
-assert source.count(borrow) == 3
+fallback_borrow = borrow.replace('= glyph.data;', '= fallback ? fallback : glyph.data;')
+assert source.count(borrow) == 1 and source.count(fallback_borrow) == 2
 copy = '''    uint8_t* glyph_buf = (uint8_t*)ps_malloc(data_size);
     if (!glyph_buf) return 0;
     if (!utf8font_read_glyph(cp, glyph_buf, data_size, nullptr)) {
@@ -19,11 +20,23 @@ copy = '''    uint8_t* glyph_buf = (uint8_t*)ps_malloc(data_size);
         return 0;
     }
     struct ReleaseCopy { uint8_t* p; ~ReleaseCopy() { free(p); } } release{glyph_buf};'''
+fallback_copy = '''    uint8_t* owned = nullptr;
+    if (!fallback) {
+        owned = (uint8_t*)ps_malloc(data_size);
+        if (!owned) return 0;
+        if (!utf8font_read_glyph(cp, owned, data_size, nullptr)) {
+            free(owned);
+            return 0;
+        }
+    }
+    struct ReleaseCopy { uint8_t* p; ~ReleaseCopy() { free(p); } } release{owned};
+    const uint8_t* glyph_buf = fallback ? fallback : owned;'''
 
 with tempfile.TemporaryDirectory(prefix='glyph-cache-') as directory:
     temp = Path(directory)
     hashes = []
-    for name, code in [('borrow', source), ('copy', source.replace(borrow, copy))]:
+    for name, code in [('borrow', source),
+                       ('copy', source.replace(borrow, copy).replace(fallback_borrow, fallback_copy))]:
         (temp / 'font_under_test.inc').write_text(code, encoding='utf-8')
         exe = temp / (name + '.exe')
         subprocess.run(['g++', '-std=c++11', '-O2', '-I' + str(ROOT / 'src'),

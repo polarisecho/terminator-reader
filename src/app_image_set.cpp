@@ -47,11 +47,11 @@ int kPreviewW = 500;
 int kPreviewH = 500 * 4 / 3;
 int kPreviewFrame = 3;
 int kMenuFirstRow = 11;
-int kPanelBarOffset = 1170;
+int kPanelBarOffset = 970;
 int kMainTextRight = 1050;
 int kConnectorStart = 850;
-int kConnectorWidth = 300;
-int kPanelTextOffset = 1250;
+int kConnectorWidth = 100;
+int kPanelTextOffset = 1050;
 UiLayout g_ui = {2070};
 
 void configure_layout() {
@@ -60,13 +60,13 @@ void configure_layout() {
     kPreviewH = kPreviewW * 4 / 3;
     kPreviewFrame = max(2, g_ui.px(3));
     kMenuFirstRow = g_ui.compact() ? 8 : 11;
-    kPanelBarOffset = g_ui.px(1170);
+    kPanelBarOffset = g_ui.px(970);
     kConnectorStart = g_ui.px(850);
     // Main labels and their inline values stop before the choice-panel
     // connector. They only need enough room not to overlap it.
     kMainTextRight = kConnectorStart - g_ui.px(30);
-    kConnectorWidth = g_ui.px(300);
-    kPanelTextOffset = g_ui.px(1250);
+    kConnectorWidth = g_ui.px(100);
+    kPanelTextOffset = g_ui.px(1050);
     if (g_ui.compact()) {
         // At 1404px a side column cannot hold the 60/80px choice labels.
         // Choices replace the list while the cover and metadata stay above.
@@ -536,6 +536,8 @@ bool image_set_open(const char* path, int default_angle,
     refresh_full();
     return true;
 }
+
+void image_set_refresh() { if (g_disp) refresh_full(); }
 
 void image_set_close() { g_path[0] = 0; }
 

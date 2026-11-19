@@ -38,6 +38,8 @@ AppMode app_get_mode();
 void app_set_mode(AppMode mode);
 bool app_deep_sleep_timeout_allowed();
 bool app_is_reader_mode();
+// Restore the active view if a shutdown screen was shown but sleep was aborted.
+void app_restore_after_cancelled_sleep();
 
 // 统一按钮入口
 // btn_state: t2_btnReadAll() 的返回值（4位，0=按下）
@@ -47,3 +49,6 @@ void app_process_captured_buttons();
 // ── Shift 状态（BACK 键切换，影响所有按钮行为） ──
 bool app_is_shift();
 void app_toggle_shift();
+
+// Normal close (including optional sync), retaining a valid UI on cancellation.
+bool app_close_book_for_sleep();

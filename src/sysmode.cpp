@@ -1,15 +1,19 @@
 #include "sysmode.h"
+#include <Preferences.h>
+#include "reader_alarm.h"
 #include "btn.h"
 #include "loading_ui.h"
 #include "app_reader.h"
 #include "FastEPD.h"
 #include "utf8font.h"
+#include "vectorfont.h"
+#include "system_text_screens.h"
+#include "boot_cover.h"
 #include "sd.h"
-#include "Roboto_Black_40.h"
+#include "ui_assets.h"
 #include "power.h"
 #include "reader_document.h"
 #include <time.h>
-#include "ui_layout.h"
 #include "reader_footer_overlay.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,10 +26,28 @@
 #include "esp_system.h"
 
 static FASTEPD* g_sys_epd = nullptr;
+void sysmode_portrait_size(int& width,int& height) {
+    width = height = 0;
+    if (!g_sys_epd) return;
+    const int w = g_sys_epd->width(), h = g_sys_epd->height();
+    width = w < h ? w : h;
+    height = w < h ? h : w;
+}
 static bool g_epd_ready = false;
 static PCF8563_Class* g_sys_rtc = nullptr;
 static bool g_sd_ready = false;
 static bool g_sd_mount_attempted = false;
+
+static uint16_t g_alarm_minutes = 0xffff;
+static bool g_alarm_boot = false;
+static bool g_alarm_checkpoint_boot = false;
+static uint64_t g_alarm_notice_until = 0;
+static uint32_t g_alarm_notice_revision = 0, g_alarm_notice_serial = 0;
+static bool g_alarm_armed = false;
+static uint32_t g_alarm_poll_at = 0;
+static bool g_alarm_poll_started = false;
+static bool schedule_refresh_alarm();
+
 static bool g_init_button_down = false;
 static uint8_t g_button_stable = 0x0F;
 static uint8_t g_button_candidate = 0x0F;
@@ -59,6 +81,129 @@ bool rtc_write_register(uint8_t reg, uint8_t value) {
 }
 } // namespace
 
+static bool schedule_refresh_alarm() {
+    const uint64_t now = sysmode_rtc_timestamp();
+    if (!now) return false;
+    const ReaderAlarmConfig config=reader_alarm_config();
+    const uint64_t next=reader_alarm_next(config,now);
+    if(!next){
+        uint8_t status=0;return rtc_read_register(PCF8563_STATUS2_REG,&status)&&
+            rtc_write_register(PCF8563_STATUS2_REG,(status&~(PCF8563_AF|PCF8563_AIE))|PCF8563_TF);
+    }
+    const uint8_t hour = (next / 3600) % 24, minute = (next / 60) % 60;
+    const uint8_t values[] = {uint8_t((minute / 10) * 16 + minute % 10),
+                              uint8_t((hour / 10) * 16 + hour % 10),
+                              uint8_t((reader_alarm_day_of_month(next/86400)/10)*16+reader_alarm_day_of_month(next/86400)%10), 0x80};
+    uint8_t status = 0;
+    if (!rtc_read_register(PCF8563_STATUS2_REG, &status)) return false;
+    // Preserve TF even if it arrives between the read and write. Clear only
+    // the alarm flag and disable AIE while replacing its comparison fields.
+    if (!rtc_write_register(PCF8563_STATUS2_REG, (status & ~0x0a) | PCF8563_TF)) return false;
+    for (uint8_t i = 0; i < 4; ++i) {
+        uint8_t actual = 0;
+        if (!rtc_write_register(0x09 + i, values[i]) ||
+            !rtc_read_register(0x09 + i, &actual) || actual != values[i]) return false;
+    }
+    if (!rtc_read_register(PCF8563_STATUS2_REG, &status) ||
+        !rtc_write_register(PCF8563_STATUS2_REG, status | PCF8563_AF | PCF8563_TF | PCF8563_AIE) ||
+        !rtc_read_register(PCF8563_STATUS2_REG, &status)) return false;
+    return (status & PCF8563_AIE) != 0;
+}
+
+bool sysmode_alarm_pending() { return g_alarm_notice_until != 0; }
+uint64_t sysmode_alarm_notice_remaining_us() {
+    const uint64_t now=sysmode_rtc_timestamp();
+    return g_alarm_notice_until>now ? (g_alarm_notice_until-now)*1000000ULL : 0;
+}
+bool sysmode_alarm_boot() { return g_alarm_boot||g_alarm_checkpoint_boot; }
+bool sysmode_alarm_format(char* out, size_t size) {
+    if (!out || !size || !sysmode_alarm_pending()) return false;
+    snprintf(out, size, "闹钟：%02u:%02u", g_alarm_minutes / 60, g_alarm_minutes % 60);
+    return true;
+}
+void sysmode_alarm_poll() {
+    if (g_alarm_poll_started && (uint32_t)(millis() - g_alarm_poll_at) < 200) return;
+    g_alarm_poll_started = true;
+    g_alarm_poll_at = millis();
+    const uint64_t now=sysmode_rtc_timestamp();
+    if (g_alarm_notice_until && now>=g_alarm_notice_until) g_alarm_notice_until=0;
+    if (!now) {
+        // Release a stale calendar interrupt, but leave the countdown timer alone.
+        uint8_t status = 0;
+        if (rtc_read_register(PCF8563_STATUS2_REG, &status))
+            rtc_write_register(PCF8563_STATUS2_REG, (status & ~(PCF8563_AF | PCF8563_AIE)) | PCF8563_TF);
+        g_alarm_boot = g_alarm_checkpoint_boot = g_alarm_armed = false;
+        g_alarm_notice_until = 0;
+        return;
+    }
+    uint8_t status = 0;
+    if (!rtc_read_register(PCF8563_STATUS2_REG, &status)) return;
+    if (status & PCF8563_AF) {
+        uint8_t minute = 0, hour = 0;
+        if (!rtc_read_register(0x09, &minute) || !rtc_read_register(0x0a, &hour)) return;
+        const unsigned m = (minute >> 4) * 10 + (minute & 15);
+        const unsigned h = (hour >> 4) * 10 + (hour & 15);
+        const ReaderAlarmConfig config=reader_alarm_config();
+        if (reader_alarm_matches_at(config,now)&&(now/60)%1440==h*60+m && !(minute & 0x80) && !(hour & 0x80) && m < 60 && h < 24)
+        {
+            g_alarm_minutes = h * 60 + m;
+            // A delayed flag must not revive a notice from a previous minute.
+            g_alarm_notice_until = now && (now/60)%1440==g_alarm_minutes ? (now/60+1)*60 : 0;
+            ++g_alarm_notice_revision;
+            g_alarm_notice_serial = g_sys_epd ? g_sys_epd->fullUpdateSerial() : 0;
+        }
+        else {g_alarm_notice_until=0;if(g_alarm_boot)g_alarm_checkpoint_boot=true;g_alarm_boot=false;}
+        g_alarm_armed = false;
+    }
+    if (!g_alarm_armed) g_alarm_armed = schedule_refresh_alarm();
+}
+
+void sysmode_alarm_update_footer() {
+    static uint32_t shown_revision = 0;
+    static bool visible = false;
+    static uint32_t overlay_serial = 0;
+    if (!g_epd_ready || !g_sd_ready || g_alarm_boot) return;
+    if (app_get_mode() == APP_MODE_IMAGE || app_get_mode() == APP_MODE_IMAGE_SET) {
+        g_alarm_notice_until=0;
+        reader_alarm_footer_discard();
+        visible=false;
+        return;
+    }
+    if (visible && overlay_serial != g_sys_epd->fullUpdateSerial()) {
+        reader_alarm_footer_discard();
+        visible=false;
+    }
+    // Any newer full screen owns the footer. Never replay a notice over it.
+    if (g_sys_epd->fullUpdateSerial() != g_alarm_notice_serial) {
+        g_alarm_notice_until=0;
+        reader_alarm_footer_discard();
+        visible=false;
+        return;
+    }
+    if (!sysmode_alarm_pending()) {
+        if (visible && reader_alarm_footer_restore(*g_sys_epd)) visible=false;
+        if (!visible) reader_alarm_footer_discard();
+        return;
+    }
+    if (visible && shown_revision==g_alarm_notice_revision) return;
+    char alarm[32], battery[16], clock[16];
+    sysmode_alarm_format(alarm, sizeof(alarm));
+    sysmode_format_footer_battery(battery, sizeof(battery), sysmode_read_battery_mv());
+    sysmode_format_rtc_time(clock, sizeof(clock));
+    utf8font_select_font(UTF8FONT_BODY);
+    if (reader_alarm_footer_overlay(*g_sys_epd, battery, alarm, clock,
+                                   app_is_reader_mode() && app_is_shift())) {
+        shown_revision=g_alarm_notice_revision;
+        visible=true;
+        overlay_serial=g_sys_epd->fullUpdateSerial();
+    }
+}
+
+void sysmode_alarm_dismiss() {
+    g_alarm_notice_until=0;
+    sysmode_alarm_update_footer();
+}
+
 static int sys_get_mode() { return g_sys_epd ? g_sys_epd->getMode() : BB_MODE_1BPP; }
 
 // 硬件引脚
@@ -69,14 +214,45 @@ static int sys_get_mode() { return g_sys_epd ? g_sys_epd->getMode() : BB_MODE_1B
 #define SD_D0   2
 #define SD_FREQ 40000
 
-// LOGO 三个圆环参数
-#define LOGO_ANGLE_BASE   (10)
-#define LOGO_ANGLE_OFFSET 120
-#define LOGO_RING_RADIUS  600
-
 static SysMode g_sys_mode = SYSMODE_INIT;
 
+static void init_flash_ascii() {
+    if (!ui_assets_init()) {
+        Serial.println("UI assets: missing or invalid");
+        return;
+    }
+    for (uint8_t font = UTF8FONT_ASCII_40; font <= UTF8FONT_ASCII_72; ++font) {
+        const auto id = static_cast<Utf8FontId>(font);
+        const int em = utf8font_flash_ascii_size(id);
+        char name[16];
+        snprintf(name, sizeof(name), "ascii%d.fdx", em);
+        const UiAsset index = ui_asset_find(name);
+        snprintf(name, sizeof(name), "ascii%d.fnt", em);
+        const UiAsset pixels = ui_asset_find(name);
+        // An older asset image has no 72px entry and can still use 60px.
+        if ((em != 72 || index.data || pixels.data) &&
+            !utf8font_register_flash_ascii(id, index.data, index.size, pixels.data, pixels.size))
+            Serial.printf("UI assets: invalid ASCII %dpx\n", em);
+    }
+}
+
+static void draw_centered_ascii(FASTEPD& display, Utf8FontId font, const char* text, int y) {
+    const uint8_t previous = utf8font_current_font();
+    if (utf8font_select_font(font)) {
+        const int x = max(0, (display.width() - utf8font_measure_text(text)) / 2);
+        utf8font_drawSingleLine_buf(text, x, y, display.width(), utf8font_font_height(font),
+            display.currentBuffer(), display.width(), display.height());
+        utf8font_select_font(previous);
+        return;
+    }
+    display.setFont(FONT_12x16);
+    display.setTextColor(BBEP_BLACK);
+    const int x = max(0, (display.width() - (int)strlen(text) * 12) / 2);
+    display.drawString(text, x, y);
+}
+
 static bool sys_try_init_sd() {
+#if READER_USE_SD_CD
     const bool card_present = t2_sd_card_present();
     Serial.printf("SD-CD: P1.7=%s\n", card_present ? "inserted" : "empty");
     if (!card_present) {
@@ -84,6 +260,7 @@ static bool sys_try_init_sd() {
         Serial.println("SD: no card");
         return false;
     }
+#endif
 
     // A failed begin may leave the SD_MMC driver initialized internally.
     // End it before a later button-triggered retry.
@@ -155,6 +332,8 @@ void sysmode_handle_btn() {
                 if (!ready) break;
             }
 
+            g_alarm_boot = false;
+            g_alarm_notice_until=0;
             app_reader_init(*g_sys_epd);
             sysmode_set(SYSMODE_APP_READER);
             break;
@@ -177,18 +356,26 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
     delay(100);
     Wire.begin(SDA_PIN, SCL_PIN);
     rtc.begin();
+    Serial.printf("RTC: boot time %s\n", sysmode_rtc_needs_sync() ? "invalid (voltage, date or I2C)" : "valid");
+    const bool alarm_flag = (sysmode_rtc_interrupt_flags() & PCF8563_AF) != 0;
+    // Hardware wake cause decides the route, independently of the old page
+    // or a key level sampled after boot. A latched alarm wins this boot path.
+    g_alarm_boot = !sysmode_rtc_needs_sync() && esp_reset_reason() == ESP_RST_DEEPSLEEP && alarm_flag;
+    sysmode_alarm_poll();
+    if (!g_alarm_boot) g_alarm_notice_until=0; // Opening the device clears old notices.
     Serial.printf("Boot: %lums reset_reason=%d wake_cause=%d ext1=0x%llX\n",
                   millis(), (int)esp_reset_reason(),
                   (int)esp_sleep_get_wakeup_cause(),
                   (unsigned long long)esp_sleep_get_ext1_wakeup_status());
     t2_btn_init();
     loading_ui_begin();
+    init_flash_ascii();
     sys_try_init_sd();
     
     // ED115OC1 timing trial promoted from the LUT debugger. Other displays,
     // including ED103TC2, retain the selected board's default bus speed.
     const uint32_t panel_bus_speed =
-        (READER_DISPLAY_PANEL == BBEP_DISPLAY_ED1150C1) ? 20000000U : 0U;
+        (READER_DISPLAY_PANEL == BBEP_DISPLAY_ED115OC1) ? 20000000U : 0U;
     int epd_rc = epaper.initPanel(READER_PANEL_BOARD, panel_bus_speed);
     if (epd_rc != BBEP_SUCCESS) {
         Serial.printf("EPD initPanel failed rc=%d\n", epd_rc);
@@ -209,51 +396,48 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
     epaper.setRotation(90);
     utf8font_set_display_rotation(90, epaper.height(), epaper.width());
 
-    const UiLayout ui = ui_layout(epaper.width(), epaper.height());
-    const int logo_middle_x = ui.px(LOGO_MIDDLE_X);
-    const int logo_middle_y = ui.px(LOGO_MIDDLE_Y);
-    const int logo_ring_radius = ui.px(LOGO_RING_RADIUS);
-    const int logo_dot_radius = max(1, ui.px(50));
-    const int logo_dot_inner_radius = max(1, ui.px(48));
-
     utf8font_set_mode_callback(sys_get_mode);
-    epaper.setMode(BB_MODE_1BPP);
+    if (sysmode_alarm_boot()) {
+        Serial.printf("Boot display: %s\n", g_alarm_checkpoint_boot ? "RTC checkpoint, retaining screen" : "RTC alarm");
+        loading_ui_end();
+        return;
+    }
+    // Preserve FreeType's antialiased edge coverage in the Logo page.
+    epaper.setMode(BB_MODE_4BPP);
     // Keep power through the framebuffer drawing stage. The following full
     // update is the final boot operation and owns the power-down request.
     epd_rc = epaper.clearWhite(true);
     if (epd_rc != BBEP_SUCCESS)
         Serial.printf("EPD clearWhite failed rc=%d\n", epd_rc);
-    epaper.fillCircle(logo_middle_x+cos(radians(LOGO_ANGLE_BASE))*logo_ring_radius, logo_middle_y+sin(radians(LOGO_ANGLE_BASE))*logo_ring_radius, logo_dot_radius, BBEP_BLACK);
-    epaper.fillCircle(logo_middle_x+cos(radians(LOGO_ANGLE_BASE))*logo_ring_radius, logo_middle_y+sin(radians(LOGO_ANGLE_BASE))*logo_ring_radius, logo_dot_inner_radius, BBEP_WHITE);
-
-    epaper.fillCircle(logo_middle_x+cos(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET))*logo_ring_radius, logo_middle_y+sin(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET))*logo_ring_radius, logo_dot_radius, BBEP_BLACK);
-    epaper.fillCircle(logo_middle_x+cos(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET))*logo_ring_radius, logo_middle_y+sin(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET))*logo_ring_radius, logo_dot_inner_radius, BBEP_WHITE);
-
-    epaper.fillCircle(logo_middle_x+cos(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET*2))*logo_ring_radius, logo_middle_y+sin(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET*2))*logo_ring_radius, logo_dot_radius, BBEP_BLACK);
-    epaper.fillCircle(logo_middle_x+cos(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET*2))*logo_ring_radius, logo_middle_y+sin(radians(LOGO_ANGLE_BASE+LOGO_ANGLE_OFFSET*2))*logo_ring_radius, logo_dot_inner_radius, BBEP_WHITE);
-
-    epaper.fillRect(logo_middle_x-ui.px(25), logo_middle_y-ui.px(2), ui.px(50), max(1, ui.px(4)), BBEP_BLACK);
-    epaper.fillRect(logo_middle_x-ui.px(2), logo_middle_y-ui.px(25), max(1, ui.px(4)), ui.px(50), BBEP_BLACK);
-
-    // epaper.drawCircle(LOGO_MIDDLE_X, LOGO_MIDDLE_Y-450, 200, BBEP_BLACK);
-    // epaper.drawCircle(LOGO_MIDDLE_X, LOGO_MIDDLE_Y-750, 150, BBEP_BLACK);
-    // epaper.drawCircle(LOGO_MIDDLE_X, LOGO_MIDDLE_Y-1000, 150, BBEP_BLACK);
-    // epaper.drawCircle(LOGO_MIDDLE_X, LOGO_MIDDLE_Y-1400, 200, BBEP_BLACK);
-    // epaper.fillRect(LOGO_MIDDLE_X-20, LOGO_MIDDLE_Y-1-450, 40, 2, BBEP_BLACK);
-    // epaper.fillRect(LOGO_MIDDLE_X-1, LOGO_MIDDLE_Y-20-450, 2, 40, BBEP_BLACK);
-
-    utf8font_drawSentance_buf("晨昏线", logo_middle_x+ui.px(300), logo_middle_y+ui.px(350), 10000, 200,
-                              epaper.currentBuffer(), epaper.width(), epaper.height());
+    const uint32_t title_started = millis();
+    const bool custom_cover = g_sd_ready && boot_cover_draw(epaper);
+    if (!custom_cover) epaper.fillScreen(15);
+    const bool large_title = custom_cover || system_draw_boot_title(epaper);
+    Serial.printf("Boot title: vector=%d render_ms=%lu\n", large_title,
+                  (unsigned long)(millis() - title_started));
+    if (!large_title) {
+        Serial.printf("Boot vector font: %s\n", vectorfont_error_string(vectorfont_last_error()));
+        epaper.fillScreen(15);
+        const int mark_bottom = system_draw_boot_mark(epaper, epaper.height() / 8);
+        const int title_y = max(mark_bottom + 100, epaper.height() * 2 / 3);
+        utf8font_drawSingleLine_buf("晨昏线",
+            max(5, (epaper.width() - utf8font_measure_text("晨昏线")) / 2), title_y,
+            epaper.width() - 5, 100, epaper.currentBuffer(), epaper.width(), epaper.height());
+        draw_centered_ascii(epaper, UTF8FONT_ASCII_60, "Terminator", title_y + 150);
+    }
+    vectorfont_close();
 
     if (!g_sd_ready) {
-        epaper.setFont(Roboto_Black_40);
-        epaper.setTextColor(BBEP_BLACK);
-        epaper.drawString("NO SD CARD", CENTER_X, epaper.height() - 120);
+        draw_centered_ascii(epaper, UTF8FONT_ASCII_40, "NO SD CARD", epaper.height() - 120);
+    } else if (!large_title) {
+        draw_centered_ascii(epaper, UTF8FONT_ASCII_40, "VECTOR FONT UNAVAILABLE", epaper.height() - 120);
     }
 
     epd_rc = epaper.fullUpdate(false, false);
     if (epd_rc != BBEP_SUCCESS)
         Serial.printf("EPD boot fullUpdate failed rc=%d\n", epd_rc);
+    if (esp_reset_reason() == ESP_RST_DEEPSLEEP)
+        Serial.printf("Boot display: cover refresh rc=%d\n", epd_rc);
     loading_ui_end();
 }
 
@@ -263,73 +447,185 @@ uint8_t sysmode_rtc_interrupt_flags() {
         ? status & (PCF8563_AF | PCF8563_TF) : 0;
 }
 
+bool sysmode_shutdown_sd_for_deep_sleep() {
+    // Terminal main-loop path: rendering and synchronous I/O have returned.
+    utf8font_deinit();
+    sd_dir_close();
+    sd_deinit();
+    g_sd_ready = false;
+    g_sd_mount_attempted = false;
+    // Release the bus even on boards with an always-powered card.
+    pinMode(SD_CLK, INPUT);
+    pinMode(SD_CMD, INPUT);
+    pinMode(SD_D0, INPUT);
+#if READER_HAS_SD_POWER_SWITCH
+    bbepPCA9535DigitalWrite(SD_POWER_PCA_PIN, 1);
+    const auto read_pca = [](uint8_t reg, uint8_t& value) {
+        constexpr uint8_t address = 0x20;
+        Wire.beginTransmission(address);
+        Wire.write(reg);
+        if (Wire.endTransmission(false) != 0 ||
+            Wire.requestFrom(address, uint8_t{1}) != 1) return false;
+        value = Wire.read();
+        return true;
+    };
+    constexpr uint8_t bit = 1U << (SD_POWER_PCA_PIN % 8);
+    uint8_t direction = 0xff;
+    uint8_t levels = 0;
+    return read_pca(6 + SD_POWER_PCA_PIN / 8, direction) &&
+           (direction & bit) == 0 &&
+           read_pca(SD_POWER_PCA_PIN / 8, levels) && (levels & bit) != 0;
+#else
+    return true;
+#endif
+}
+
 void sysmode_rtc_timer_cancel() {
     // Stop the countdown first, then clear TF/TIE while preserving a future
     // calendar alarm's AF/AIE state. Flag bits are cleared by writing zero.
     rtc_write_register(PCF8563_TIMER_CTRL_REG, 0x03); // TE=0, 1/60 Hz
     uint8_t status = 0;
     if (!rtc_read_register(PCF8563_STATUS2_REG, &status)) return;
-    const uint8_t next = status & (PCF8563_AF | PCF8563_AIE);
+    // Writing AF=1 leaves it unchanged, including an alarm arriving after
+    // the read. Writing a sampled AF=0 could accidentally clear that alarm.
+    const uint8_t next = PCF8563_AF | (status & PCF8563_AIE);
     rtc_write_register(PCF8563_STATUS2_REG, next);
 }
 
-bool sysmode_rtc_timer_arm_minutes(uint8_t minutes) {
-    if (minutes == 0) return false;
+bool sysmode_rtc_timer_stopped() {
+    uint8_t status = 0xff, control = 0xff;
+    return rtc_read_register(PCF8563_STATUS2_REG, &status) &&
+           rtc_read_register(PCF8563_TIMER_CTRL_REG, &control) &&
+           !(control & 0x80) && !(status & (PCF8563_TF | PCF8563_TIE));
+}
 
-    // Test mode currently owns INT, so discard stale flags before arming. The
-    // timer uses a held-low interrupt (TI/TP=0) suitable for cascaded wakeup.
+bool sysmode_rtc_timer_arm_seconds(uint16_t seconds) {
+    if (seconds == 0 || seconds > 255U * 60U) return false;
+    const bool use_minutes = seconds > 255;
+    const uint8_t ticks = use_minutes ? seconds / 60 : seconds;
+    const uint8_t control = use_minutes ? 0x83 : 0x82;
+    uint8_t status = 0;
+    if (!rtc_read_register(PCF8563_STATUS2_REG, &status)) return false;
+
+    // Keep calendar alarm enable/flag intact. TI/TP=0 holds INT low until TF
+    // is cleared, so the PCA9535 cascade cannot miss a short interrupt pulse.
     if (!rtc_write_register(PCF8563_TIMER_CTRL_REG, 0x03) ||
-        !rtc_write_register(PCF8563_STATUS2_REG, PCF8563_TIE) ||
-        !rtc_write_register(PCF8563_TIMER_VALUE_REG, minutes) ||
-        !rtc_write_register(PCF8563_TIMER_CTRL_REG, 0x83)) { // TE=1, 1/60 Hz
+        !rtc_write_register(PCF8563_STATUS2_REG,
+                            PCF8563_AF | (status & PCF8563_AIE) | PCF8563_TIE) ||
+        !rtc_write_register(PCF8563_TIMER_VALUE_REG, ticks) ||
+        !rtc_write_register(PCF8563_TIMER_CTRL_REG, control)) {
         sysmode_rtc_timer_cancel();
         return false;
     }
-    uint8_t status = 0xff;
-    uint8_t control = 0xff;
+    uint8_t actual_control = 0xff;
     uint8_t value = 0xff;
     const bool readback_ok =
         rtc_read_register(PCF8563_STATUS2_REG, &status) &&
-        rtc_read_register(PCF8563_TIMER_CTRL_REG, &control) &&
+        rtc_read_register(PCF8563_TIMER_CTRL_REG, &actual_control) &&
         rtc_read_register(PCF8563_TIMER_VALUE_REG, &value);
-    Serial.printf("RTC timer: arm=%u readback=%s status2=0x%02X "
-                  "control=0x%02X value=%u\n",
-                  minutes, readback_ok ? "ok" : "failed", status, control,
-                  value);
-    return readback_ok && (status & PCF8563_TIE) &&
-           control == 0x83 && value == minutes;
+    // The first tick is asynchronous and may precede the readback.
+    const bool ok = readback_ok && (status & PCF8563_TIE) &&
+                    !(status & 0x10) && actual_control == control &&
+                    (value == ticks || value == ticks - 1);
+    if (!ok) {
+        Serial.println("RTC timer: register verification failed");
+        sysmode_rtc_timer_cancel();
+    }
+    return ok;
 }
 
+namespace {
+bool g_sleep_screen_interrupted = false;
+void sleep_screen_update(void* user) {
+    t2_btn_capture_update(user);
+    if ((t2_btnReadAll() & 0x0f) != 0x0f) g_sleep_screen_interrupted = true;
+}
+}
+
+bool sysmode_keep_boot_cover(){
+ Preferences p;bool keep=true;if(p.begin("reader",true)){keep=p.getBool("sleep_cover",true);p.end();}return keep;
+}
+bool sysmode_set_keep_boot_cover(bool keep){
+ Preferences p;if(!p.begin("reader",false))return false;const bool ok=p.putBool("sleep_cover",keep)==1;p.end();return ok;
+}
 bool sysmode_show_deep_sleep_screen() {
     if (!g_sys_epd) return false;
+    if(g_alarm_checkpoint_boot||(!g_alarm_boot&&sysmode_get()==SYSMODE_INIT&&sysmode_keep_boot_cover())){
+        // Preserve the e-paper image, but still complete electrical power-down.
+        g_sleep_screen_interrupted=false;t2_btn_capture_begin();
+        const int rc=g_sys_epd->einkPower(0);const uint32_t start=millis();
+        while(g_sys_epd->servicePower()&&(uint32_t)(millis()-start)<1000){sleep_screen_update(nullptr);delay(5);}
+        sleep_screen_update(nullptr);t2_btn_capture_end();
+        return rc==BBEP_SUCCESS&&!g_sys_epd->servicePower()&&
+               !g_sys_epd->powerDownFailed()&&!g_sleep_screen_interrupted;
+    }
 
     FASTEPD& disp = *g_sys_epd;
-    disp.setMode(BB_MODE_1BPP);
-    disp.fillScreen(BBEP_WHITE);
-    utf8font_select_font(UTF8FONT_BODY);
-
-    char time_text[16];
-    sysmode_format_rtc_time(time_text, sizeof(time_text));
-    const char* message = "已进入深度睡眠";
-    const int line_h = 100;
-    const int time_x = max(5, (disp.width() - utf8font_measure_text(time_text)) / 2);
-    const int message_x = max(5, (disp.width() - utf8font_measure_text(message)) / 2);
-    const int first_y = max(5, disp.height() / 2 - line_h);
-    uint8_t* buffer = disp.currentBuffer();
-    utf8font_drawSingleLine_buf(time_text, time_x, first_y, disp.width() - 5,
-                                line_h, buffer, disp.width(), disp.height());
-    utf8font_drawSingleLine_buf(message, message_x, first_y + line_h,
-                                disp.width() - 5, line_h, buffer,
-                                disp.width(), disp.height());
-
+    g_sleep_screen_interrupted = false;
+    t2_btn_capture_begin();
+    disp.setUpdateCallback(sleep_screen_update);
+    // Big outline text needs grayscale; the ordinary shutdown page is mono.
+    disp.setMode(g_alarm_boot ? BB_MODE_4BPP : BB_MODE_1BPP);
+    disp.fillScreen(g_alarm_boot ? 15 : BBEP_WHITE);
+    if (g_alarm_boot && boot_cover_draw(disp,true)) {
+        // Custom image/time layers are painted locally before the single refresh.
+    } else if (g_alarm_boot) {
+        // The configured off-state alarm centers its HH:MM in
+        // outline text. The Chinese label also exercises the second font.
+        char wake[16];
+        if (g_alarm_minutes < 1440)
+            snprintf(wake, sizeof(wake), "%02u:%02u", g_alarm_minutes / 60, g_alarm_minutes % 60);
+        else sysmode_format_rtc_time(wake, sizeof(wake));
+        const uint32_t clock_started = millis();
+        const bool large_clock = system_draw_alarm_clock(disp, wake);
+        Serial.printf("Sleep clock: vector=%d render_ms=%lu\n", large_clock,
+                      (unsigned long)(millis() - clock_started));
+        if (!large_clock) {
+            Serial.printf("Sleep vector font: %s\n", vectorfont_error_string(vectorfont_last_error()));
+            disp.fillScreen(15);
+            if (utf8font_font_loaded(UTF8FONT_ASCII_60) ||
+                !utf8font_select_font(UTF8FONT_BODY)) {
+                draw_centered_ascii(disp, UTF8FONT_ASCII_60, wake, disp.height() / 2 - 30);
+            } else {
+                const int x = max(5, (disp.width() - utf8font_measure_text(wake)) / 2);
+                utf8font_drawSingleLine_buf(wake, x, disp.height() / 2 - 50,
+                    disp.width() - 5, 100, disp.currentBuffer(), disp.width(), disp.height());
+            }
+        }
+    } else {
+        char time_text[16];
+        sysmode_format_rtc_time(time_text, sizeof(time_text));
+        if (!utf8font_select_font(UTF8FONT_BODY)) {
+            draw_centered_ascii(disp, UTF8FONT_ASCII_60, time_text, disp.height() / 2 - 60);
+            draw_centered_ascii(disp, UTF8FONT_ASCII_40, "POWER OFF - PRESS ANY KEY", disp.height() / 2 + 20);
+        } else {
+            const char* message = "已关机 · 按任意键开机";
+            const int line_h = 100;
+            const int time_x = max(5, (disp.width() - utf8font_measure_text(time_text)) / 2);
+            const int message_x = max(5, (disp.width() - utf8font_measure_text(message)) / 2);
+            const int first_y = max(5, disp.height() / 2 - line_h);
+            uint8_t* buffer = disp.currentBuffer();
+            utf8font_drawSingleLine_buf(time_text, time_x, first_y, disp.width() - 5,
+                                        line_h, buffer, disp.width(), disp.height());
+            utf8font_drawSingleLine_buf(message, message_x, first_y + line_h,
+                                        disp.width() - 5, line_h, buffer,
+                                        disp.width(), disp.height());
+        }
+    }
+    vectorfont_close();
     const int rc = disp.fullUpdate(CLEAR_FAST, false);
-    Serial.printf("sleep-test: deep-sleep screen fullUpdate rc=%d\n", rc);
+    Serial.printf("sleep: shutdown screen fullUpdate rc=%d\n", rc);
     disp.backupPlane();
     const uint32_t started = millis();
     while (disp.servicePower() && (uint32_t)(millis() - started) < 1000) {
+        sleep_screen_update(nullptr);
         delay(5);
     }
-    return rc == BBEP_SUCCESS;
+    sleep_screen_update(nullptr);
+    t2_btn_capture_end();
+    disp.setUpdateCallback(t2_btn_capture_update);
+    return rc == BBEP_SUCCESS && !disp.servicePower() &&
+           !disp.powerDownFailed() && !g_sleep_screen_interrupted;
 }
 
 // ═══════════════════════════════════════════
@@ -394,28 +690,48 @@ void sysmode_format_footer_battery(char* out, size_t out_size, int mv) {
 #endif
 }
 
-void sysmode_format_rtc_time(char* out, size_t out_size) {
-    if (!out || out_size == 0) return;
-    if (!g_sys_rtc) {
-        snprintf(out, out_size, "--:--");
-        return;
+// Read the entire calendar in one I2C transaction. The library ignores I2C
+// failures, so it cannot distinguish stale buffer contents from a real clock.
+static bool rtc_read_valid_datetime(RTC_Date& now) {
+    if (!g_sys_rtc) return false;
+    uint8_t data[7];
+    Wire.beginTransmission(PCF8563_I2C_ADDR);
+    Wire.write((uint8_t)0x02);
+    if (Wire.endTransmission(false) != 0 || Wire.requestFrom(PCF8563_I2C_ADDR, (uint8_t)7) != 7) return false;
+    for (unsigned i = 0; i < 7; ++i) data[i] = Wire.read();
+    if (data[0] & 0x80) return false; // VL: oscillator supply was too low.
+    const uint8_t masks[] = {0x7f, 0x7f, 0x3f, 0x3f, 0x07, 0x1f, 0xff};
+    unsigned v[7];
+    for (unsigned i = 0; i < 7; ++i) {
+        const uint8_t b = data[i] & masks[i];
+        if ((b & 15) > 9 || (b >> 4) > 9) return false;
+        v[i] = (b >> 4) * 10 + (b & 15);
     }
-    const RTC_Date now = g_sys_rtc->getDateTime();
-    snprintf(out, out_size, "%02u:%02u",
-             (unsigned)now.hour, (unsigned)now.minute);
+    const int year = (data[5] & 0x80 ? 1900 : 2000) + v[6];
+    if (year < 2020 || v[5] < 1 || v[5] > 12 || v[3] < 1 ||
+        v[2] > 23 || v[1] > 59 || v[0] > 59) return false;
+    static const uint8_t days[] = {31,28,31,30,31,30,31,31,30,31,30,31};
+    const bool leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    if (v[3] > days[v[5]-1] + (v[5] == 2 && leap)) return false;
+    now = RTC_Date(year, v[5], v[3], v[2], v[1], v[0]);
+    return true;
+}
+
+void sysmode_format_rtc_time(char* out, size_t out_size) {
+    if (!out || !out_size) return;
+    RTC_Date now;
+    if (!rtc_read_valid_datetime(now)) { snprintf(out, out_size, "--:--"); return; }
+    snprintf(out, out_size, "%02u:%02u", (unsigned)now.hour, (unsigned)now.minute);
 }
 
 bool sysmode_rtc_needs_sync() {
-    if (!g_sys_rtc) return false;
-    return g_sys_rtc->getDateTime().year < 2000;
+    RTC_Date now;
+    return !rtc_read_valid_datetime(now);
 }
 
 uint64_t sysmode_rtc_timestamp() {
-    if (!g_sys_rtc) return 0;
-    const RTC_Date now = g_sys_rtc->getDateTime();
-    if (now.year < 2000 || now.year > 2199 || now.month < 1 ||
-        now.month > 12 || now.day < 1 || now.day > 31 || now.hour > 23 ||
-        now.minute > 59 || now.second > 59) return 0;
+    RTC_Date now;
+    if (!rtc_read_valid_datetime(now)) return 0;
     // Howard Hinnant's civil-date conversion, shifted to Unix-day zero. Only
     // differences are used by the bookshelf, so local timezone is irrelevant.
     int year = now.year;
@@ -435,7 +751,7 @@ uint64_t sysmode_rtc_timestamp() {
 
 bool sysmode_set_rtc_datetime(int year, int month, int day,
                               int hour, int minute, int second) {
-    if (!g_sys_rtc || year < 2000 || year > 2199 || month < 1 || month > 12 ||
+    if (!g_sys_rtc || year < 2020 || year > 2099 || month < 1 || month > 12 ||
         day < 1 || day > 31 || hour < 0 || hour > 23 || minute < 0 ||
         minute > 59 || second < 0 || second > 59) return false;
     const uint64_t old_timestamp = sysmode_rtc_timestamp();
@@ -444,6 +760,16 @@ bool sysmode_set_rtc_datetime(int year, int month, int day,
     // External RTC is Beijing civil time; system/TLS use UTC and FAT converts
     // through the configured local timezone.
     const uint64_t timestamp = sysmode_rtc_timestamp();
+    tm expected = {};
+    expected.tm_year = year - 1900; expected.tm_mon = month - 1;
+    expected.tm_mday = day; expected.tm_hour = hour;
+    expected.tm_min = minute; expected.tm_sec = second; expected.tm_isdst = 0;
+    const time_t expected_utc = mktime(&expected);
+    const uint64_t expected_local = expected_utc > 0 ? static_cast<uint64_t>(expected_utc) + 8 * 3600ULL : 0;
+    if (!expected_local || timestamp < expected_local || timestamp > expected_local + 2) {
+        Serial.println("RTC: write verification failed"); return false;
+    }
+    g_alarm_armed = false; // Recompute after phone/network clock correction.
     reader_document_clock_changed(old_timestamp, timestamp);
     setenv("TZ", "CST-8", 1);
     tzset();
@@ -472,15 +798,9 @@ bool sysmode_begin_footer_warning(FASTEPD& disp, int footer_y, int mv) {
 }
 
 void sysmode_draw_footer_text(FASTEPD& disp, bool warning, const char* text,
-                              int x, int y, int max_width, int line_height) {
-    uint8_t* buf = disp.currentBuffer();
-    if (warning) {
-        utf8font_drawSentance_inverted_buf(text, x, y, max_width, line_height,
-                                           buf, disp.width(), disp.height());
-    } else {
-        utf8font_drawSentance_buf(text, x, y, max_width, line_height,
-                                  buf, disp.width(), disp.height());
-    }
+                              int x, int y, int right_x, int line_height) {
+    utf8font_draw_footer_line(text, x, y, right_x, line_height,
+        disp.currentBuffer(), disp.width(), disp.height(), warning);
 }
 
 // ═══════════════════════════════════════════
@@ -541,6 +861,7 @@ void sysmode_draw_statusbar(FASTEPD& disp) {
 // ═══════════════════════════════════════════
 
 void sysmode_refresh_shift_indicator(FASTEPD& disp) {
+    sysmode_alarm_dismiss();
     const bool shifted = app_is_shift();
     // Non-reader full pages may already include SHIFT in their footer.
     // Reading pages always paint it separately, preserving the future frame.
@@ -549,6 +870,7 @@ void sysmode_refresh_shift_indicator(FASTEPD& disp) {
 }
 
 void sysmode_show_reader_action_indicator(FASTEPD& disp, const char* text) {
+    sysmode_alarm_dismiss();
     reader_footer_overlay(disp, text);
 }
 
@@ -575,3 +897,5 @@ void sysmode_icon_set_visible(int id, bool visible) {
 void sysmode_icon_clear_all() {
     g_icon_count = 0;
 }
+
+void sysmode_alarm_reconfigure(){g_alarm_armed=false;g_alarm_notice_until=0;}

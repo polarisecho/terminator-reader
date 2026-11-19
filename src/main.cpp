@@ -14,14 +14,17 @@ PCF8563_Class rtc;
 void setup() {
     t2_sys_init(epaper, rtc);
     power_manager_init();
+    if (sysmode_alarm_boot()) power_request_deep_sleep();
 }
 
 void loop() {
     while (1) {
+        sysmode_alarm_poll();
         sysmode_handle_btn();
         app_process_captured_buttons();
         reader_document_poll();
         app_settings_poll();
+        sysmode_alarm_update_footer();
         epaper.servicePower();
         if (power_display_off_due()) epaper.einkPower(0);
         const bool epd_power_busy = epaper.servicePower();

@@ -29,10 +29,10 @@ void app_settings_open();
 // Open one top-level section directly from the launcher. Its Return item and
 // BACK key both return straight to the launcher instead of the settings root.
 void app_settings_open_section(AppSettingsSection section);
-// Minimal launcher placeholder: connect with saved credentials and show
-// station status/IP without starting the configuration hotspot.
+// Open the Network hub; radio starts only when a network action is selected.
 void app_network_transfer_open();
 void app_settings_close();
+void app_settings_refresh();
 void app_settings_select_prev(bool page_only = false);
 void app_settings_select_next(bool page_only = false);
 void app_settings_move_selection(int delta);
@@ -70,6 +70,3 @@ bool app_settings_daily_stats_enabled();
 bool app_settings_daily_stats_enabled();
 
 bool app_settings_sync_enabled();
-// Main-task Wi-Fi lease shared by cloud requests and settings/transfer pages.
-void app_settings_cloud_wifi_acquire();
-void app_settings_cloud_wifi_release();

@@ -7,3 +7,10 @@ class FASTEPD;
 // painted SHIFT itself; previous_if_unknown identifies that initial label.
 void reader_footer_overlay(FASTEPD& display, const char* text,
                             const char* previous_if_unknown = nullptr);
+
+bool reader_alarm_footer_overlay(FASTEPD& display, const char* battery,
+                                 const char* alarm, const char* clock, bool shift);
+
+// Restore the footer captured before the notice, or discard after a new page.
+bool reader_alarm_footer_restore(FASTEPD& display);
+void reader_alarm_footer_discard();

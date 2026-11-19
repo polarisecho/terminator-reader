@@ -27,6 +27,7 @@ static bool g_floyd_steinberg = false;
 // Small images use the same aspect-fit policy as large images by default.
 static bool g_force_fullscreen = true;
 static int g_max_upscale = 0;
+static bool g_cover_exact = false;
 static bool g_target_rect_enabled = false;
 static int g_target_x = 0, g_target_y = 0;
 static int g_target_w = 0, g_target_h = 0;
@@ -178,7 +179,7 @@ static const int16_t kED115OC1OutputLevelFP[16] = {
   2048, 2176, 2304, 2720, 3040, 3584, 3776, 3840
 };
 static constexpr bool kUseED115OC1ScanCalibration =
-    READER_DISPLAY_PANEL == BBEP_DISPLAY_ED1150C1;
+    READER_DISPLAY_PANEL == BBEP_DISPLAY_ED115OC1;
 static uint8_t kFSQuantizer[15 * 256 + 1];
 static bool     kGrayLUT_done = false;
 static void init_gray_lut() {
@@ -243,6 +244,7 @@ static const uint8_t* gray_lut_for_path(const char* path) {
 
 static bool img_path_uses_fs_dither(const char* path) {
     if (!g_floyd_steinberg || !path) return false;
+    if(g_cover_exact)return true;
     const char* ext = strrchr(path, '.');
     return ext && (strcasecmp(ext, ".png") == 0 ||
                    strcasecmp(ext, ".jpg") == 0 ||
@@ -274,7 +276,8 @@ static bool compute_geometry(int iw, int ih, int scr_w, int scr_h,
   g.scr_w = scr_w;
   g.scr_h = scr_h;
   g.rotation = rotation;
-  g.img_rot = (g_img_rotation - rotation + 360) % 360;
+  // Cover JSON coordinates already use the logical screen orientation.
+  g.img_rot = g_cover_exact ? 0 : (g_img_rotation - rotation + 360) % 360;
   g.iw = iw;
   g.ih = ih;
   if (g.img_rot == 90 || g.img_rot == 270) {
@@ -291,6 +294,7 @@ static bool compute_geometry(int iw, int ih, int scr_w, int scr_h,
     box_y = g_target_y;
     box_w = g_target_w;
     box_h = g_target_h;
+    if(g_cover_exact){g.dst_x=box_x;g.dst_y=box_y;g.dst_w=box_w;g.dst_h=box_h;*out=g;return true;}
     if (box_x < 0) { box_w += box_x; box_x = 0; }
     if (box_y < 0) { box_h += box_y; box_y = 0; }
     if (box_x + box_w > scr_w) box_w = scr_w - box_x;
@@ -414,6 +418,7 @@ static bool resize_init(ResizeDrawContext* ctx, const RenderGeometry& g,
   r.emit = resize_emit; r.user = ctx;
   const int native_w = (g.rotation == 90 || g.rotation == 270) ? g.scr_h : g.scr_w;
   ctx->writer.pitch = (native_w + 1) / 2;
+  if(g_cover_exact){ctx->writer.clip_width=native_w;ctx->writer.clip_height=(g.rotation==90||g.rotation==270)?g.scr_w:g.scr_h;}
   native_point(g, 0, 0, r.dw, r.dh, ctx->writer.x0, ctx->writer.y0);
   int nx, ny;
   native_point(g, 1, 0, r.dw, r.dh, nx, ny);
@@ -1685,4 +1690,15 @@ void img_draw_error_placeholder(FASTEPD& disp, const char* img_path,
     name = name ? name + 1 : (img_path && img_path[0] ? img_path : "IMAGE");
     utf8font_drawSentance_buf(name, 80, height / 2, width - 160, line_h,
                               disp.currentBuffer(), width, height);
+}
+
+// Cover composition owns its geometry and restores every image-viewer option.
+bool img_draw_cover(FASTEPD& disp,const char* path,bool png,int x,int y,int width,int height,bool fs,bool linear){
+ const int rotation=g_img_rotation,tx=g_target_x,ty=g_target_y,tw=g_target_w,th=g_target_h;
+ const bool target=g_target_rect_enabled,exact=g_cover_exact,dither=g_floyd_steinberg,gray=g_force_linear_gray;
+ g_cover_exact=true;g_img_rotation=0;g_floyd_steinberg=fs;g_force_linear_gray=linear;
+ img_set_target_rect(x,y,width,height);
+ const bool ok=png?img_draw_png_4bpp_from_sd(disp,path):img_draw_jpeg_4bpp_from_sd(disp,path);
+ g_cover_exact=exact;g_img_rotation=rotation;g_floyd_steinberg=dither;g_force_linear_gray=gray;
+ g_target_rect_enabled=target;g_target_x=tx;g_target_y=ty;g_target_w=tw;g_target_h=th;return ok;
 }

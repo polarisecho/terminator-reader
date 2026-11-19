@@ -4,6 +4,8 @@
 #include <string.h>
 #include <sys/stat.h>
 #include "esp_heap_caps.h"
+#include "vectorfont.h"
+#include "reader_storage.h"
 
 static uint8_t g_sd_clk = 0;
 static uint8_t g_sd_cmd = 0;
@@ -11,6 +13,7 @@ static uint8_t g_sd_d0 = 0;
 static uint32_t g_sd_freq_khz = 0;
 
 bool sd_init(uint8_t clk, uint8_t cmd, uint8_t d0, uint32_t freq_khz) {
+    reader_storage_invalidate_shelf_index();
     g_sd_clk = clk;
     g_sd_cmd = cmd;
     g_sd_d0 = d0;
@@ -30,6 +33,7 @@ bool sd_init(uint8_t clk, uint8_t cmd, uint8_t d0, uint32_t freq_khz) {
 }
 
 bool sd_reinit() {
+    vectorfont_close();
     SD_MMC.end();
     delay(5);
     if (g_sd_freq_khz == 0) {
@@ -40,6 +44,7 @@ bool sd_reinit() {
 }
 
 void sd_deinit() {
+    vectorfont_close();
     SD_MMC.end();
 }
 

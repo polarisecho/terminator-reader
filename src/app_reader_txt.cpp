@@ -1,7 +1,10 @@
+#include "reader_storage.h"
 #include "app_reader_txt.h"
 #include "app_settings.h"
 #include "app_reader.h"
 #include "utf8font.h"
+#include "ui_text.h"
+#include "vectorfont.h"
 #include "FastEPD.h"
 #include "sysmode.h"
 #include "power.h"
@@ -18,10 +21,10 @@
 #include <Arduino.h>
 
 // ═══════════════════════════════════
-//  索引文件结构（v3：页偏移 u32 + 注释/图注内偏移 u16）
+//  索引文件结构（v7：页偏移 u32 + 注释/图注内偏移 u16 + 前页正文终点 u32）
 // ═══════════════════════════════════
 
-#define IDX_FILE_VER    5
+#define IDX_FILE_VER    8
 #define IDX_HEADER_SLOTS 16      // 0-15 为头部保留
 #define IDX_MAGIC        0x31584449  // "IDX1"
 #define PAGE_FLAG_INDENT 0x80000000  // 页偏移高位=1 表示该页首行缩进
@@ -52,6 +55,7 @@ static int g_cur_page = 0;
 static int g_page_number_offset = 0;
 
 static uint32_t* g_page_offsets = nullptr;  // PSRAM
+static uint32_t* g_page_forward_ends = nullptr; // Body already drawn before a continued note.
 static uint16_t* g_page_note_offsets = nullptr;  // 续页在注释正文内的字节偏移
 static uint32_t  g_total_pages  = 0;
 static char      g_txt_path[512] = {0};
@@ -83,42 +87,10 @@ static void reset_bookmarks() {
     }
 }
 
-static void fit_footer_ellipsis(const char* source, char* out,
-                                size_t out_size, int max_width) {
-    if (!out || out_size == 0) return;
-    out[0] = 0;
-    if (!source || max_width <= 0) return;
-    if (utf8font_measure_text(source) <= max_width) {
-        strncpy(out, source, out_size - 1);
-        out[out_size - 1] = 0;
-        return;
-    }
-    static const char dots[] = "...";
-    const int dots_width = utf8font_measure_text(dots);
-    const char* p = source;
-    size_t used = 0;
-    int width = 0;
-    while (*p) {
-        const uint8_t len = utf8_char_length((uint8_t)*p);
-        if (len == 0) { ++p; continue; }
-        const uint16_t cp = decode_utf8_to_codepoint(p, len);
-        int advance = get_glyph_adv_width(cp);
-        if (cp == 0x20) advance = g_line_h / 2;
-        if (advance < 0) advance = 0;
-        if (width + advance + dots_width > max_width ||
-            used + len + sizeof(dots) > out_size) break;
-        memcpy(out + used, p, len);
-        used += len;
-        width += advance;
-        p += len;
-    }
-    out[used] = 0;
-    if (used + sizeof(dots) <= out_size)
-        memcpy(out + used, dots, sizeof(dots));
-}
-
-// 预渲染中断标志
+// ISR request and confirmed renderer cancellation are separate: a shared
+// expander interrupt can arrive after the last cancellation hook.
 static volatile bool g_pre_abort = false;
+static bool g_pre_render_cancelled = false;
 static bool g_in_pre_render = false;  // 区分预渲染和正常渲染
 static uint32_t g_pre_power_service_ms = 0;
 #define PCA9535_INT 1
@@ -154,6 +126,7 @@ static bool pre_render_should_abort() {
     }
     t2_btn_capture_record_current();
     utf8font_select_font(UTF8FONT_BODY);
+    g_pre_render_cancelled = true;
     return true;
 }
 
@@ -180,7 +153,7 @@ static void make_idx_path(char* out, size_t sz) {
         if (sz) out[0] = 0;
         return;
     }
-    snprintf(out, sz, "/sdcard/temp/reader/%s/pages.idx", g_storage_id);
+    snprintf(out, sz, "%s/%s/pages.idx", reader_storage_cache_root(), g_storage_id);
 }
 
 static void mkdir_p(const char* path) {
@@ -268,9 +241,12 @@ static bool load_index() {
     g_page_offsets = (uint32_t*)ps_malloc(g_total_pages * sizeof(uint32_t));
     g_page_note_offsets = (uint16_t*)ps_malloc(
         g_total_pages * sizeof(uint16_t));
-    if (!g_page_offsets || !g_page_note_offsets) {
+    g_page_forward_ends = (uint32_t*)ps_malloc(g_total_pages * sizeof(uint32_t));
+    if (!g_page_offsets || !g_page_note_offsets || !g_page_forward_ends) {
         free(g_page_offsets);
         free(g_page_note_offsets);
+        free(g_page_forward_ends);
+        g_page_forward_ends = nullptr;
         g_page_offsets = nullptr;
         g_page_note_offsets = nullptr;
         fclose(f);
@@ -279,9 +255,12 @@ static bool load_index() {
 
     if (fread(g_page_offsets, sizeof(uint32_t), g_total_pages, f) != g_total_pages ||
         fread(g_page_note_offsets, sizeof(uint16_t), g_total_pages, f) !=
-            g_total_pages) {
+            g_total_pages ||
+        fread(g_page_forward_ends, sizeof(uint32_t), g_total_pages, f) != g_total_pages) {
         free(g_page_offsets);
         free(g_page_note_offsets);
+        free(g_page_forward_ends);
+        g_page_forward_ends = nullptr;
         g_page_offsets = nullptr;
         g_page_note_offsets = nullptr;
         fclose(f);
@@ -323,6 +302,7 @@ static bool save_index() {
     fwrite(hdr, sizeof(hdr), 1, f);
     fwrite(g_page_offsets, sizeof(uint32_t), g_total_pages, f);
     fwrite(g_page_note_offsets, sizeof(uint16_t), g_total_pages, f);
+    fwrite(g_page_forward_ends, sizeof(uint32_t), g_total_pages, f);
     fclose(f);
     Serial.printf("reader: 保存索引 %u 页\n", g_total_pages);
     return true;
@@ -333,7 +313,7 @@ static bool save_index() {
 // ═══════════════════════════════════
 
 // Closing punctuation must remain with the preceding character.
-static bool is_line_start_forbidden(uint16_t cp) {
+static bool is_line_start_forbidden(uint32_t cp) {
     return cp == 0x3001 || cp == 0x3002 || cp == 0x3005 ||
            cp == 0x3009 || cp == 0x300b || cp == 0x300d ||
            cp == 0x300f || cp == 0x3011 || cp == 0x3015 ||
@@ -346,7 +326,7 @@ static bool is_line_start_forbidden(uint16_t cp) {
 }
 
 // Opening punctuation must remain with at least the following character.
-static bool is_line_end_forbidden(uint16_t cp) {
+static bool is_line_end_forbidden(uint32_t cp) {
     return cp == '(' || cp == '[' || cp == '{' || cp == 0x00ab ||
            cp == 0x2018 || cp == 0x201c || cp == 0x3008 ||
            cp == 0x300a || cp == 0x300c || cp == 0x300e ||
@@ -359,7 +339,7 @@ static bool is_line_end_forbidden(uint16_t cp) {
 // words. CJK and Hangul deliberately remain on the existing character-based
 // line-breaking path; Thai/Lao require dictionary segmentation and therefore
 // also retain the safe character fallback.
-static bool is_spaced_word_core(uint16_t cp) {
+static bool is_spaced_word_core(uint32_t cp) {
     return (cp >= '0' && cp <= '9') || (cp >= 'A' && cp <= 'Z') ||
            (cp >= 'a' && cp <= 'z') || cp == '_' ||
            (cp >= 0x00c0 && cp <= 0x02af) ||  // Latin extensions
@@ -377,14 +357,14 @@ static bool is_spaced_word_core(uint16_t cp) {
            (cp >= 0x1e00 && cp <= 0x1eff);
 }
 
-static bool is_word_joiner(uint16_t cp) {
+static bool is_word_joiner(uint32_t cp) {
     return cp == '\'' || cp == 0x2019 || cp == 0x02bc || cp == 0x00a0 ||
            (cp >= 0x0300 && cp <= 0x036f) ||
            (cp >= 0x0591 && cp <= 0x05c7) ||
            (cp >= 0x064b && cp <= 0x065f);
 }
 
-static bool is_word_break_suffix(uint16_t cp) {
+static bool is_word_break_suffix(uint32_t cp) {
     return cp == '-' || cp == '/' || cp == ',' || cp == '.' ||
            cp == ';' || cp == ':' || cp == '!' || cp == '?' ||
            cp == ')' || cp == ']' || cp == '}' || cp == 0x2010 ||
@@ -392,12 +372,12 @@ static bool is_word_break_suffix(uint16_t cp) {
            cp == 0x2019 || cp == 0x00bb || is_line_start_forbidden(cp);
 }
 
-static bool is_explicit_word_break(uint16_t cp) {
+static bool is_explicit_word_break(uint32_t cp) {
     return cp == '-' || cp == '/' || cp == 0x2010 || cp == 0x2013 ||
            cp == 0x2014;
 }
 
-static bool is_word_opening_prefix(uint16_t cp) {
+static bool is_word_opening_prefix(uint32_t cp) {
     return cp == '"' || cp == '\'' || cp == '(' || cp == '[' || cp == '{' ||
            cp == 0x00ab || cp == 0x2018 || cp == 0x201c ||
            cp == 0x3008 || cp == 0x300a || cp == 0x300c ||
@@ -407,7 +387,7 @@ static bool is_word_opening_prefix(uint16_t cp) {
            cp == 0xff5b;
 }
 
-static int glyph_advance(uint16_t cp) {
+static int glyph_advance(uint32_t cp) {
     uint8_t advance = get_glyph_adv_width(cp);
     return advance ? advance : max(1, g_line_h / 2);
 }
@@ -428,7 +408,7 @@ static WordMeasure measure_spaced_word(const char* text, size_t size,
             result.complete = false;
             return result;
         }
-        const uint16_t cp = decode_utf8_to_codepoint(text + i, len);
+        const uint32_t cp = decode_utf8_to_codepoint(text + i, len);
         if (is_spaced_word_core(cp) || (have_core && is_word_joiner(cp))) {
             result.width += glyph_advance(cp);
             have_core = have_core || is_spaced_word_core(cp);
@@ -456,7 +436,7 @@ static bool measure_word_unit(const char* text, size_t size,
     if (!text || size == 0 || !result) return false;
     const uint8_t first_len = utf8_char_length((uint8_t)text[0]);
     if (first_len == 0 || first_len > size) return false;
-    const uint16_t first = decode_utf8_to_codepoint(text, first_len);
+    const uint32_t first = decode_utf8_to_codepoint(text, first_len);
     if (!in_word && is_spaced_word_core(first)) {
         *result = measure_spaced_word(text, size, end_is_complete);
         return true;
@@ -471,7 +451,7 @@ static bool measure_word_unit(const char* text, size_t size,
             *result = {0, false};
             return true;
         }
-        const uint16_t cp = decode_utf8_to_codepoint(text + i, len);
+        const uint32_t cp = decode_utf8_to_codepoint(text + i, len);
         if (!is_word_opening_prefix(cp)) break;
         prefix_width += glyph_advance(cp);
         i += len;
@@ -498,7 +478,7 @@ static bool measure_kinsoku_unit(const char* text, size_t size,
     if (!text || size == 0 || !result) return false;
     const uint8_t first_len = utf8_char_length((uint8_t)text[0]);
     if (first_len == 0 || first_len > size) return false;
-    const uint16_t first = decode_utf8_to_codepoint(text, first_len);
+    const uint32_t first = decode_utf8_to_codepoint(text, first_len);
     if (utf8font_is_line_break(first) || utf8font_is_ignorable(first) ||
         first == ' ' || first == '\t') return false;
 
@@ -517,7 +497,7 @@ static bool measure_kinsoku_unit(const char* text, size_t size,
             *result = {0, false};
             return true;
         }
-        const uint16_t next = decode_utf8_to_codepoint(text + i, len);
+        const uint32_t next = decode_utf8_to_codepoint(text + i, len);
         if (next == first) {
             *result = {width + glyph_advance(next), true};
             return true;
@@ -530,7 +510,7 @@ static bool measure_kinsoku_unit(const char* text, size_t size,
                 *result = {0, false};
                 return true;
             }
-            const uint16_t cp = decode_utf8_to_codepoint(text + i, len);
+            const uint32_t cp = decode_utf8_to_codepoint(text + i, len);
             if (!is_line_end_forbidden(cp)) break;
             width += glyph_advance(cp);
             i += len;
@@ -544,7 +524,7 @@ static bool measure_kinsoku_unit(const char* text, size_t size,
             *result = {0, false};
             return true;
         }
-        const uint16_t cp = decode_utf8_to_codepoint(text + i, len);
+        const uint32_t cp = decode_utf8_to_codepoint(text + i, len);
         if (utf8font_is_line_break(cp) || cp == ' ' || cp == '\t')
             return false;
         width += glyph_advance(cp);
@@ -559,7 +539,7 @@ static bool measure_kinsoku_unit(const char* text, size_t size,
             *result = {0, false};
             return true;
         }
-        const uint16_t cp = decode_utf8_to_codepoint(text + i, len);
+        const uint32_t cp = decode_utf8_to_codepoint(text + i, len);
         if (!is_line_start_forbidden(cp)) return false;
     }
     while (i < size) {
@@ -568,7 +548,7 @@ static bool measure_kinsoku_unit(const char* text, size_t size,
             *result = {0, false};
             return true;
         }
-        const uint16_t cp = decode_utf8_to_codepoint(text + i, len);
+        const uint32_t cp = decode_utf8_to_codepoint(text + i, len);
         if (!is_line_start_forbidden(cp)) break;
         width += glyph_advance(cp);
         i += len;
@@ -612,10 +592,20 @@ static uint8_t decorations_for_offset(uint32_t offset,
                                       uint32_t* next_boundary) {
     uint8_t flags = 0;
     uint32_t next = UINT32_MAX;
+    int font_depth[2] = {-1, -1};
+    const uint8_t bits[] = {READER_DECORATION_BOLD, READER_DECORATION_ITALIC};
     for (int i = 0; i < g_decoration_span_count; ++i) {
         const ReaderTextDecorationSpan& span = g_decoration_spans[i];
-        if (offset >= span.start_offset && offset < span.end_offset)
-            flags |= span.flags;
+        if (offset >= span.start_offset && offset < span.end_offset) {
+            flags |= span.flags & ~(READER_DECORATION_BOLD | READER_DECORATION_ITALIC);
+            for (int k = 0; k < 2; ++k) {
+                const uint8_t bit = bits[k];
+                if ((span.font_mask & bit) && span.depth > font_depth[k]) {
+                    font_depth[k] = span.depth;
+                    flags = (flags & ~bit) | (span.flags & bit);
+                }
+            }
+        }
         if (span.start_offset > offset && span.start_offset < next)
             next = span.start_offset;
         if (span.end_offset > offset && span.end_offset < next)
@@ -820,7 +810,7 @@ static NoteFragment note_fragment_for_lines(const char* text, size_t size,
     while (i < size) {
         const uint8_t len = utf8_char_length((uint8_t)text[i]);
         if (len == 0 || i + len > size) { ++i; continue; }
-        const uint16_t cp = decode_utf8_to_codepoint(text + i, len);
+        const uint32_t cp = decode_utf8_to_codepoint(text + i, len);
         WordMeasure word = {0, true};
         if (measure_layout_unit(text + i, size - i, true, in_word, &word)) {
             if (word.width <= right - left && x > left &&
@@ -872,7 +862,8 @@ static int note_max_lines_for_height(int available_height) {
 }
 
 static bool append_page_entry(uint32_t** offsets, uint16_t** note_offsets,
-                              int* count, int* capacity, uint32_t offset,
+                              uint32_t** forward_ends, int* count, int* capacity,
+                              uint32_t forward_end, uint32_t offset,
                               uint16_t note_offset) {
     if (*count >= *capacity) {
         const int grown_capacity = *capacity * 2;
@@ -880,7 +871,10 @@ static bool append_page_entry(uint32_t** offsets, uint16_t** note_offsets,
             grown_capacity * sizeof(uint32_t));
         uint16_t* grown_note_offsets = (uint16_t*)ps_malloc(
             grown_capacity * sizeof(uint16_t));
-        if (!grown_offsets || !grown_note_offsets) {
+        uint32_t* grown_forward_ends = (uint32_t*)ps_malloc(
+            grown_capacity * sizeof(uint32_t));
+        if (!grown_offsets || !grown_note_offsets || !grown_forward_ends) {
+            free(grown_forward_ends);
             free(grown_offsets);
             free(grown_note_offsets);
             return false;
@@ -888,12 +882,16 @@ static bool append_page_entry(uint32_t** offsets, uint16_t** note_offsets,
         memcpy(grown_offsets, *offsets, *count * sizeof(uint32_t));
         memcpy(grown_note_offsets, *note_offsets,
                *count * sizeof(uint16_t));
+        memcpy(grown_forward_ends, *forward_ends, *count * sizeof(uint32_t));
+        free(*forward_ends);
+        *forward_ends = grown_forward_ends;
         free(*offsets);
         free(*note_offsets);
         *offsets = grown_offsets;
         *note_offsets = grown_note_offsets;
         *capacity = grown_capacity;
     }
+    (*forward_ends)[*count] = forward_end;
     (*offsets)[*count] = offset;
     (*note_offsets)[*count] = note_offset;
     ++*count;
@@ -911,7 +909,7 @@ static void draw_note_text(const char* text, size_t size, int y,
     while (i < size) {
         const uint8_t len = utf8_char_length((uint8_t)text[i]);
         if (len == 0 || i + len > size) { ++i; continue; }
-        const uint16_t cp = decode_utf8_to_codepoint(text + i, len);
+        const uint32_t cp = decode_utf8_to_codepoint(text + i, len);
         WordMeasure word = {0, true};
         if (measure_layout_unit(text + i, size - i, true, in_word, &word)) {
             if (word.width <= right - left && x > left &&
@@ -946,6 +944,85 @@ static void draw_note_text(const char* text, size_t size, int y,
     }
 }
 
+// Measure only the rest of the reference's visual line. Note records do not
+// occupy body width: their text is still consumed in source order on later pages.
+// Preserve the caller's buffered stream position and active font.
+static uint32_t note_line_end(FILE* file, uint32_t start, int x, int y,
+                              const ParagraphLayout& paragraph, int bottom,
+                              int* body_step) {
+    const long saved = ftell(file);
+    const auto saved_font = utf8font_current_font();
+    uint32_t offset = start;
+    bool in_word = false;
+    static char ahead[4096];
+    fseek(file, start, SEEK_SET);
+    size_t n = fread(ahead, 1, sizeof(ahead), file), i = 0;
+    while (i < n) {
+        const uint8_t byte = (uint8_t)ahead[i];
+        if (byte == 0x1d) {
+            if (n - i < 3) {
+                fseek(file, offset, SEEK_SET);
+                n = fread(ahead, 1, sizeof(ahead), file); i = 0;
+                if (n < 3) break;
+            }
+            const size_t size = 3 + (uint8_t)ahead[i + 1] +
+                ((size_t)(uint8_t)ahead[i + 2] << 8);
+            offset += size;
+            if (size <= n - i) i += size;
+            else {
+                fseek(file, offset, SEEK_SET);
+                n = fread(ahead, 1, sizeof(ahead), file); i = 0;
+            }
+            in_word = false;
+        } else {
+            if (byte == LAYOUT_RECORD || byte == IMAGE_RECORD ||
+                byte == CAPTION_RECORD || byte == '\f') break;
+            const uint8_t len = utf8_char_length(byte);
+            if (!len) { ++i; ++offset; continue; }
+            if (n - i < len) {
+                fseek(file, offset, SEEK_SET);
+                n = fread(ahead, 1, sizeof(ahead), file); i = 0;
+                if (n < len) break;
+            }
+            const uint32_t cp = decode_utf8_to_codepoint(ahead + i, len);
+            if (utf8font_is_line_break(cp)) break;
+            select_font_for_offset(offset);
+            if (!utf8font_is_ignorable(cp)) {
+                if (y + line_step() > bottom) break;
+                WordMeasure word = {0, true};
+                bool word_start = measure_layout_unit(ahead + i, n - i,
+                                                      feof(file), in_word, &word);
+                if (word_start && !word.complete && i) {
+                    fseek(file, offset, SEEK_SET);
+                    n = fread(ahead, 1, sizeof(ahead), file); i = 0;
+                    word_start = measure_layout_unit(ahead, n, feof(file), in_word, &word);
+                }
+                const int left = g_x + paragraph.left_indent;
+                if (word_start && word.width <= g_x + g_max_w - left &&
+                    x > left && x + word.width > g_x + g_max_w) break;
+                const int advance = glyph_advance(cp);
+                if (cp == ' ' && x + advance > g_x + g_max_w) {
+                    x = g_x + g_max_w;
+                } else {
+                    if (x + advance > g_x + g_max_w && x > g_x &&
+                        !is_line_start_forbidden(cp)) break;
+                    x += advance;
+                    *body_step = max(*body_step, line_step());
+                }
+                if (is_spaced_word_core(cp)) in_word = true;
+                else if (!(in_word && is_word_joiner(cp))) in_word = false;
+            }
+            i += len; offset += len;
+        }
+        if (i == n && n == sizeof(ahead)) {
+            n = fread(ahead, 1, sizeof(ahead), file); i = 0;
+        }
+    }
+    fseek(file, saved, SEEK_SET);
+    utf8font_select_font(saved_font);
+    return offset;
+}
+
 static bool build_page_index() {
     FILE* f = fopen(g_txt_path, "rb");
     if (!f) return false;
@@ -954,13 +1031,17 @@ static bool build_page_index() {
     int cap = 256, cnt = 0;
     uint32_t* offs = (uint32_t*)ps_malloc(cap * sizeof(uint32_t));
     uint16_t* note_offs = (uint16_t*)ps_malloc(cap * sizeof(uint16_t));
-    if (!offs || !note_offs) {
+    uint32_t* forward_ends = (uint32_t*)ps_malloc(cap * sizeof(uint32_t));
+    uint32_t forward_end = 0;
+    if (!offs || !note_offs || !forward_ends) {
         free(offs);
         free(note_offs);
+        free(forward_ends);
         fclose(f);
         return false;
     }
 
+    forward_ends[cnt] = 0;
     offs[cnt] = PAGE_FLAG_INDENT;  // 第 0 页，首行缩进
     note_offs[cnt++] = 0;
     uint32_t fpos = 0;
@@ -1042,10 +1123,11 @@ static bool build_page_index() {
                         cur_x = line_left;
                         cur_y += step;
                         if (cur_y + step > content_bottom) {
-                            if (!append_page_entry(&offs, &note_offs, &cnt,
-                                                   &cap, fpos, 0)) {
+                            if (!append_page_entry(&offs, &note_offs, &forward_ends, &cnt, &cap,
+                                               forward_end, fpos, 0)) {
                                 free(offs);
                                 free(note_offs);
+                                free(forward_ends);
                                 fclose(f);
                                 return false;
                             }
@@ -1064,10 +1146,12 @@ static bool build_page_index() {
                 }
                 const int reserve = image_h;
                 if (page_has_content && cur_y + reserve > content_bottom) {
-                    if (!append_page_entry(&offs, &note_offs, &cnt, &cap,
+                    if (!append_page_entry(&offs, &note_offs, &forward_ends, &cnt, &cap,
+                                               forward_end,
                                            fpos, 0)) {
                         free(offs);
                         free(note_offs);
+                        free(forward_ends);
                         fclose(f);
                         return false;
                     }
@@ -1108,11 +1192,13 @@ static bool build_page_index() {
                         buf + i + CAPTION_RECORD_HEADER_SIZE + caption_pos,
                         caption_size - caption_pos, max_lines);
                     if (fragment.bytes == 0) {
-                        if (!append_page_entry(&offs, &note_offs, &cnt, &cap,
+                        if (!append_page_entry(&offs, &note_offs, &forward_ends, &cnt, &cap,
+                                               forward_end,
                                                record_offset,
                                                (uint16_t)caption_pos)) {
                             free(offs);
                             free(note_offs);
+                            free(forward_ends);
                             fclose(f);
                             return false;
                         }
@@ -1128,11 +1214,13 @@ static bool build_page_index() {
                     page_has_content = true;
                     caption_pos += fragment.bytes;
                     if (caption_pos < caption_size) {
-                        if (!append_page_entry(&offs, &note_offs, &cnt, &cap,
+                        if (!append_page_entry(&offs, &note_offs, &forward_ends, &cnt, &cap,
+                                               forward_end,
                                                record_offset,
                                                (uint16_t)caption_pos)) {
                             free(offs);
                             free(note_offs);
+                            free(forward_ends);
                             fclose(f);
                             return false;
                         }
@@ -1166,10 +1254,16 @@ static bool build_page_index() {
                 }
                 ++note_records;
                 const uint32_t record_offset = fpos;
+                int body_step = step;
+                const uint32_t line_end = record_offset >= forward_end
+                    ? note_line_end(f, record_offset + record_size, cur_x, cur_y,
+                                    paragraph, content_bottom, &body_step)
+                    : forward_end;
+                if (line_end > record_offset + record_size) page_has_content = true;
                 size_t note_pos = 0;
                 while (note_pos < note_size) {
                     const int available_height = page_has_content
-                        ? content_bottom - (cur_y + step) - NOTE_BOX_GAP
+                        ? content_bottom - (cur_y + (note_pos == 0 ? body_step : step)) - NOTE_BOX_GAP
                         : content_bottom - cur_y - NOTE_BOX_GAP;
                     const int max_lines = note_max_lines_for_height(
                         available_height);
@@ -1181,11 +1275,14 @@ static bool build_page_index() {
                     // reference, even when a long note must continue on the
                     // next page. Defer only when no full note line fits.
                     if (page_has_content && max_lines == 0) {
-                        if (!append_page_entry(&offs, &note_offs, &cnt, &cap,
+                        if (note_pos == 0) forward_end = max(forward_end, line_end);
+                        if (!append_page_entry(&offs, &note_offs, &forward_ends, &cnt, &cap,
+                                               forward_end,
                                                record_offset,
                                                (uint16_t)note_pos)) {
                             free(offs);
                             free(note_offs);
+                            free(forward_ends);
                             fclose(f);
                             return false;
                         }
@@ -1200,6 +1297,7 @@ static bool build_page_index() {
                     if (fragment.bytes == 0) {
                         free(offs);
                         free(note_offs);
+                        free(forward_ends);
                         fclose(f);
                         return false;
                     }
@@ -1215,11 +1313,14 @@ static bool build_page_index() {
                     }
                     note_pos += fragment.bytes;
                     if (note_pos < note_size) {
-                        if (!append_page_entry(&offs, &note_offs, &cnt, &cap,
+                        forward_end = max(forward_end, line_end);
+                        if (!append_page_entry(&offs, &note_offs, &forward_ends, &cnt, &cap,
+                                               forward_end,
                                                record_offset,
                                                (uint16_t)note_pos)) {
                             free(offs);
                             free(note_offs);
+                            free(forward_ends);
                             fclose(f);
                             return false;
                         }
@@ -1244,7 +1345,13 @@ static bool build_page_index() {
                 break;
             }
 
-            uint16_t cp = decode_utf8_to_codepoint(&buf[i], len);
+            if (fpos < forward_end) {
+                i += len;
+                fpos += len;
+                in_word = false;
+                continue;
+            }
+            uint32_t cp = decode_utf8_to_codepoint(&buf[i], len);
             select_font_for_offset(fpos);
             step = line_step();
             WordMeasure word = {0, true};
@@ -1264,10 +1371,12 @@ static bool build_page_index() {
                 fpos += len;
                 const uint32_t next = fpos | PAGE_FLAG_INDENT;
                 if ((offs[cnt - 1] & ~PAGE_FLAG_INDENT) != fpos &&
-                    !append_page_entry(&offs, &note_offs, &cnt, &cap,
+                    !append_page_entry(&offs, &note_offs, &forward_ends, &cnt, &cap,
+                                               forward_end,
                                        next, 0)) {
                     free(offs);
                     free(note_offs);
+                    free(forward_ends);
                     fclose(f);
                     return false;
                 }
@@ -1289,10 +1398,12 @@ static bool build_page_index() {
                 in_word = false;
                 if (cur_y + step > content_bottom) {
                     new_page_indent:
-                    if (!append_page_entry(&offs, &note_offs, &cnt, &cap,
+                    if (!append_page_entry(&offs, &note_offs, &forward_ends, &cnt, &cap,
+                                               forward_end,
                                            fpos | PAGE_FLAG_INDENT, 0)) {
                         free(offs);
                         free(note_offs);
+                        free(forward_ends);
                         fclose(f);
                         return false;
                     }
@@ -1325,10 +1436,12 @@ static bool build_page_index() {
                 cur_x = line_left;
                 cur_y += step;
                 if (cur_y + step > content_bottom) {
-                    if (!append_page_entry(&offs, &note_offs, &cnt, &cap,
+                    if (!append_page_entry(&offs, &note_offs, &forward_ends, &cnt, &cap,
+                                               forward_end,
                                            fpos, 0)) {
                         free(offs);
                         free(note_offs);
+                        free(forward_ends);
                         fclose(f);
                         return false;
                     }
@@ -1356,10 +1469,12 @@ static bool build_page_index() {
                     cur_y += step;
                     if (cur_y + step > content_bottom) {
                         // fpos 指向当前字开头，正是下页第一字（换行断页，不缩进）
-                        if (!append_page_entry(&offs, &note_offs, &cnt, &cap,
+                        if (!append_page_entry(&offs, &note_offs, &forward_ends, &cnt, &cap,
+                                               forward_end,
                                                fpos, 0)) {
                             free(offs);
                             free(note_offs);
+                            free(forward_ends);
                             fclose(f);
                             return false;
                         }
@@ -1382,6 +1497,7 @@ static bool build_page_index() {
 
     g_page_offsets = offs;
     g_page_note_offsets = note_offs;
+    g_page_forward_ends = forward_ends;
     g_total_pages = cnt;
     if (note_records > 0) {
         Serial.printf("reader: notes indexed=%u continuation-pages=%u\n",
@@ -1456,6 +1572,8 @@ bool reader_txt_open(const char* txt_path) {
             Serial.printf("reader: 无法打开 %s\n", g_txt_path);
             free(g_page_offsets);
             free(g_page_note_offsets);
+            free(g_page_forward_ends);
+            g_page_forward_ends = nullptr;
             g_page_offsets = nullptr;
             g_page_note_offsets = nullptr;
             return false;
@@ -1498,6 +1616,8 @@ bool reader_txt_open(const char* txt_path) {
         Serial.printf("reader: 无法打开 %s\n", g_txt_path);
         free(g_page_offsets);
         free(g_page_note_offsets);
+        free(g_page_forward_ends);
+        g_page_forward_ends = nullptr;
         g_page_offsets = nullptr;
         g_page_note_offsets = nullptr;
         return false;
@@ -1510,12 +1630,15 @@ bool reader_txt_open(const char* txt_path) {
 }
 
 void reader_txt_close() {
+    vectorfont_close();
     reader_document_invalidate_current_frame();
     reader_txt_invalidate_pre_render();
     if (g_txt_file) { fclose(g_txt_file); g_txt_file = nullptr; }
     if (g_page_offsets) { free(g_page_offsets); g_page_offsets = nullptr; }
     if (g_page_note_offsets) {
         free(g_page_note_offsets);
+        free(g_page_forward_ends);
+        g_page_forward_ends = nullptr;
         g_page_note_offsets = nullptr;
     }
     g_total_pages = 0;
@@ -1573,7 +1696,7 @@ void reader_txt_skip_pre_render_once() {
 // ═══════════════════════════════════
 
 static int g_pre_rendered_page = -1;  // pCurrent 里是第几页
-static void draw_footer_time(bool advance_rotation, bool footer_warning);
+static void format_footer_time(char* out, size_t size, bool advance_rotation);
 
 static void format_footer_center(char* out, size_t out_size) {
     const int current = max(0, reader_document_current_page());
@@ -1639,6 +1762,7 @@ static void pre_render_next_page() {
     }
     g_pre_abort = false;
     g_in_pre_render = true;
+    g_pre_render_cancelled = false;
     g_pre_power_service_ms = 0;
     t2_btn_capture_begin();
     unsigned long t0 = millis();
@@ -1665,7 +1789,7 @@ static void pre_render_next_page() {
     // Coalesce a quick sequence (for example DOWN, DOWN) after the first
     // interrupt aborts pre-rendering, so the next main render can jump
     // directly to the final requested page.
-    if (g_pre_abort && t2_btn_capture_pending()) {
+    if (g_pre_render_cancelled && t2_btn_capture_pending()) {
         const uint32_t burst_start = millis();
         while ((uint32_t)(millis() - burst_start) < 280) {
             t2_btn_capture_poll();
@@ -1674,7 +1798,9 @@ static void pre_render_next_page() {
     }
     t2_btn_capture_end();
 
-    if (g_pre_abort) {
+    // An IRQ alone does not make a completed frame invalid. In particular,
+    // footer/power-down work runs after the renderer's last abort check.
+    if (g_pre_render_cancelled) {
         g_pre_rendered_page = -1;
         Serial.printf("pre: aborted %lums\n", millis() - t0);
     } else {
@@ -1697,6 +1823,8 @@ static void turn_page(int new_page) {
     t2_btn_capture_begin();
 
     const bool pre_render_hit = (g_pre_rendered_page == new_page);
+    Serial.printf("reader: page %d cache=%s\n", new_page,
+                  pre_render_hit ? "hit" : "miss");
     g_pre_rendered_page = -1; // this work frame is being consumed or overwritten
     const bool external = is_external_page(new_page);
     int clear_mode = CLEAR_FAST;
@@ -1731,6 +1859,10 @@ static void turn_page(int new_page) {
     if (!skip_pre_render && !app_is_shift() &&
         !t2_btn_capture_pending())
         pre_render_next_page();
+    else
+        Serial.printf("pre: skipped after page %d once=%d shift=%d pending=%d\n",
+                      new_page, skip_pre_render ? 1 : 0,
+                      app_is_shift() ? 1 : 0, t2_btn_capture_pending() ? 1 : 0);
 }
 
 void reader_txt_next_page() {
@@ -1777,6 +1909,10 @@ int reader_txt_page_for_offset(uint32_t offset) {
         while (page > 0 &&
                (g_page_offsets[page - 1] & ~PAGE_FLAG_INDENT) == offset)
             --page;
+    } else if (g_page_forward_ends) {
+        // A link into the forwarded reference line belongs to its body page.
+        // Exact note offsets above remain available for progress restoration.
+        while (page > 0 && offset < g_page_forward_ends[page]) --page;
     }
     return page;
 }
@@ -1920,6 +2056,9 @@ void reader_txt_render() {
     uint32_t off = raw & ~PAGE_FLAG_INDENT;
     const uint16_t page_note_offset = g_page_note_offsets
         ? g_page_note_offsets[g_cur_page] : 0;
+    const uint32_t forward_end = g_page_forward_ends
+        ? g_page_forward_ends[g_cur_page] : 0;
+    uint32_t finish_line_end = 0;
     ParagraphLayout paragraph = layout_before_offset(off);
     fseek(g_txt_file, off, SEEK_SET);
 
@@ -1966,6 +2105,12 @@ void reader_txt_render() {
 
         size_t i = 0;
         while (i < n && !page_full && cur_y + step <= content_bottom) {
+            const uint32_t source_offset = (uint32_t)ftell(g_txt_file) -
+                (uint32_t)n + (uint32_t)i;
+            if (finish_line_end && source_offset >= finish_line_end) {
+                page_full = true;
+                break;
+            }
             if ((++capture_divider & 63U) == 0) t2_btn_capture_poll();
             if (pre_render_should_abort()) {
                 free_bottom_notes();
@@ -2143,10 +2288,34 @@ void reader_txt_render() {
                 }
                 const uint32_t record_offset = (uint32_t)ftell(g_txt_file) -
                     (uint32_t)n + (uint32_t)i;
+                if (finish_line_end) {
+                    i += record_size;
+                    in_word = false;
+                    continue;
+                }
+                int body_step = step;
+                if (record_offset >= forward_end) {
+                    const uint32_t end = note_line_end(
+                        g_txt_file, record_offset + record_size, cur_x, cur_y,
+                        paragraph, content_bottom, &body_step);
+                    if (end > record_offset + record_size) page_has_content = true;
+                }
+                auto finish_reference_line = [&]() {
+                    const uint32_t end = g_page_forward_ends &&
+                        g_cur_page + 1 < (int)g_total_pages
+                        ? g_page_forward_ends[g_cur_page + 1] : 0;
+                    if (end > record_offset + record_size && end > forward_end) {
+                        finish_line_end = end;
+                        i += record_size;
+                        in_word = false;
+                    } else {
+                        page_full = true;
+                    }
+                };
                 const size_t note_start = record_offset == off
                     ? min((size_t)page_note_offset, note_size) : 0;
                 const int available_height = page_has_content
-                    ? content_bottom - (cur_y + step) - NOTE_BOX_GAP
+                    ? content_bottom - (cur_y + body_step) - NOTE_BOX_GAP
                     : content_bottom - cur_y - NOTE_BOX_GAP;
                 const int max_lines = note_max_lines_for_height(
                     available_height);
@@ -2154,7 +2323,7 @@ void reader_txt_render() {
                     rbuf + i + 3 + note_start, note_size - note_start,
                     max_lines);
                 if (page_has_content && max_lines == 0) {
-                    page_full = true;
+                    finish_reference_line();
                     continue;
                 }
                 if (fragment.bytes == 0) {
@@ -2200,7 +2369,7 @@ void reader_txt_render() {
                                       (unsigned)(note_size - note_start));
                 }
                 if (note_start + fragment.bytes < note_size) {
-                    page_full = true;
+                    finish_reference_line();
                     continue;
                 }
                 i += record_size;
@@ -2217,7 +2386,12 @@ void reader_txt_render() {
 
             const uint32_t character_offset =
                 (uint32_t)ftell(g_txt_file) - (uint32_t)n + (uint32_t)i;
-            uint16_t cp = decode_utf8_to_codepoint(&rbuf[i], len);
+            if (character_offset < forward_end) {
+                i += len;
+                in_word = false;
+                continue;
+            }
+            uint32_t cp = decode_utf8_to_codepoint(&rbuf[i], len);
             select_font_for_offset(character_offset);
             step = line_step();
             WordMeasure word = {0, true};
@@ -2295,17 +2469,20 @@ void reader_txt_render() {
                     character_offset, &decoration_next_boundary);
             }
             const int font_height = current_font_height();
+            const uint8_t glyph_style =
+                ((decoration_flags & READER_DECORATION_BOLD) ? UTF8FONT_STYLE_BOLD : 0) |
+                ((decoration_flags & READER_DECORATION_ITALIC) ? UTF8FONT_STYLE_ITALIC : 0);
             if (decoration_flags & READER_DECORATION_HIGHLIGHT) {
                 const int background_w = min((int)adv, scr_w - cur_x);
                 const int background_h = min(font_height, scr_h - cur_y);
                 if (background_w > 0 && background_h > 0)
                     g_disp->fillRect(cur_x, cur_y, background_w,
-                                     background_h, 5);
-                utf8font_draw_glyph_buf_blended(
-                    cp, cur_x, cur_y, buf, scr_w, scr_h);
+                                     background_h, 10);
+                utf8font_draw_glyph_styled_buf(
+                    cp, cur_x, cur_y, buf, scr_w, scr_h, glyph_style, true);
             } else {
-                utf8font_draw_glyph_buf(cp, cur_x, cur_y,
-                                        buf, scr_w, scr_h);
+                utf8font_draw_glyph_styled_buf(cp, cur_x, cur_y,
+                                        buf, scr_w, scr_h, glyph_style);
             }
             if (decoration_flags & READER_DECORATION_UNDERLINE) {
                 const int line_y = min(cur_y + step - 3,
@@ -2357,73 +2534,46 @@ void reader_txt_render() {
     int mv = sysmode_read_battery_mv();
     char vs[16];
     sysmode_format_footer_battery(vs, sizeof(vs), mv);
-    const int battery_w = utf8font_measure_text(vs);
-    int footer_left = 5 + battery_w + g_line_h / 5;
-    int footer_right = scr_w - 500;
-    if (app_is_shift()) {
-        const int shift_w = utf8font_measure_text("SHIFT");
-        const int shift_x = scr_w * 3 / 4 - shift_w / 2;
-        // Keep one-third of a glyph between a possibly long chapter title and
-        // the separately refreshed SHIFT overlay.
-        footer_right = min(footer_right, shift_x - g_line_h / 3);
-    }
-    if (footer_right <= footer_left) {
-        footer_left = 0;
-        footer_right = scr_w;
-    }
+    const int battery_right = 5 + utf8font_measure_footer_text(vs);
+    const int footer_left = battery_right + g_line_h / 5;
+    char ts[16];
+    format_footer_time(ts, sizeof(ts), !g_in_pre_render && !g_screenshot_render);
+    const int time_x = scr_w - utf8font_measure_footer_text(ts) - 5;
+    // SHIFT and saving can appear after the page is drawn.
+    const int status_w = max(utf8font_measure_footer_text("SHIFT"),
+                             utf8font_measure_footer_text("saving"));
+    const int status_x = scr_w * 3 / 4 - status_w / 2;
+    const int footer_right = min(time_x - g_line_h / 5, status_x - g_line_h / 3);
     char footer_center[320];
-    fit_footer_ellipsis(footer_source, footer_center, sizeof(footer_center),
-                        footer_right - footer_left);
-    const int footer_w = utf8font_measure_text(footer_center);
-    int pn_x = footer_left + max(0, (footer_right - footer_left - footer_w) / 2);
-    if (pn_x < 0) pn_x = 0;
-    int foot_y = scr_h - g_line_h - 2;
+    ui_fit_text(footer_source, footer_center, sizeof(footer_center),
+                footer_right - footer_left, true);
+    const int footer_w = utf8font_measure_footer_text(footer_center);
+    const int pn_x = max(footer_left, min((scr_w - footer_w) / 2, footer_right - footer_w));
+    int foot_y = scr_h - utf8font_footer_height(g_line_h) - 2;
     if (foot_y < g_y) foot_y = g_y;
 
     // ── 左下角电压 ──
     const bool footer_warning =
         sysmode_begin_footer_warning(*g_disp, foot_y, mv);
-    // Single-line clipping prevents a long chapter title from wrapping into
-    // the body or crossing into the SHIFT indicator.
-    if (footer_warning) {
-        utf8font_drawSingleLine_inverted_buf(
-            footer_center, pn_x, foot_y, footer_right, g_line_h,
-            g_disp->currentBuffer(), scr_w, scr_h);
-    } else {
-        utf8font_drawSingleLine_buf(footer_center, pn_x, foot_y, footer_right,
-                                    g_line_h, g_disp->currentBuffer(),
-                                    scr_w, scr_h);
-    }
-    sysmode_draw_footer_text(*g_disp, footer_warning, vs, 5, foot_y, 500,
-                             g_line_h);
-
-    draw_footer_time(!g_in_pre_render && !g_screenshot_render, footer_warning);
+    sysmode_draw_footer_text(*g_disp, footer_warning, footer_center, pn_x, foot_y, footer_right, g_line_h);
+    sysmode_draw_footer_text(*g_disp, footer_warning, vs, 5, foot_y, battery_right, g_line_h);
+    sysmode_draw_footer_text(*g_disp, footer_warning, ts, time_x, foot_y, scr_w - 5, g_line_h);
 
     if (!g_in_pre_render && !g_screenshot_render) g_footer_chapter_once[0] = 0;
 
 }
 
-static void draw_footer_time(bool advance_rotation, bool footer_warning) {
-    if (!g_disp) return;
-    const int scr_w = g_disp->width();
-    const int scr_h = g_disp->height();
-    int foot_y = scr_h - g_line_h - 2;
-    if (foot_y < g_y) foot_y = g_y;
-
-    char ts[16];
+static void format_footer_time(char* out, size_t size, bool advance_rotation) {
     const ReaderFooterRightMode mode = app_settings_footer_right_mode();
     const bool show_rtc = mode == READER_FOOTER_RIGHT_CLOCK ||
         (mode == READER_FOOTER_RIGHT_ALTERNATE && g_footer_show_rtc);
     if (show_rtc) {
-        sysmode_format_rtc_time(ts, sizeof(ts));
+        sysmode_format_rtc_time(out, size);
     } else {
         const uint32_t sec = reader_document_reading_time_sec();
-        snprintf(ts, sizeof(ts), "%uh%um", (unsigned)(sec / 3600),
+        snprintf(out, size, "%uh%um", (unsigned)(sec / 3600),
                  (unsigned)((sec % 3600) / 60));
     }
     if (advance_rotation && mode == READER_FOOTER_RIGHT_ALTERNATE)
         g_footer_show_rtc = !g_footer_show_rtc;
-    const int tw = utf8font_measure_text(ts);
-    sysmode_draw_footer_text(*g_disp, footer_warning, ts, scr_w - tw - 5,
-                             foot_y, scr_w - 5, g_line_h);
 }

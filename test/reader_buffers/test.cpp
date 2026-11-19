@@ -38,6 +38,7 @@ public:
     int prepareFastUpdate(){return 0;}
     int fullUpdate(int,bool){++updates;shown=work;return update_result;}
     void backupPlane(){}
+    void servicePower(){}
 };
 #define free test_free
 #include "page_buffer.inc"
@@ -90,16 +91,42 @@ static bool g_shift=false,g_footer_show_rtc=false,g_skip_pre_render_once=false,p
 static bool g_txt_file=true,g_page_offsets=true;
 static uint32_t g_last_turn_ms;
 static int renders,pre_renders,saves;
+static bool g_pre_abort=false,g_in_pre_render=false,save_result=true;
+static bool g_pre_render_cancelled=false;
+static uint32_t g_pre_power_service_ms=0,now=100;
+static uint8_t keys=0x0f;
+static uint8_t g_btn_prev=0x0f,synced_buttons=0x0f;
+static bool screenshot_finished=false;
+enum InterruptPhase { NO_INTERRUPT, DURING_BODY, AFTER_BODY };
+static InterruptPhase interrupt_phase=NO_INTERRUPT;
+static int external_page=-1;
 static std::vector<uint8_t> exported;
 constexpr int TXT_SET_RETURN=2;
-static uint32_t millis(){return 100;}
+constexpr int UTF8FONT_BODY=0;
+static uint32_t millis(){return now;}
+static void delay(unsigned ms){now+=ms;}
+static void power_request_light_sleep(){}
+static void utf8font_select_font(int){}
 static void loading_ui_begin(){} static void loading_ui_end(){} static void loading_ui_take_shown(){}
 static void t2_btn_capture_begin(){} static void t2_btn_capture_end(){}
+static void t2_btn_capture_poll(){} static void t2_btn_capture_record_current(){}
+static uint8_t t2_btnReadAll(){return keys;}
+static void sysmode_sync_button_state(uint8_t state){synced_buttons=state;}
 static bool t2_btn_capture_pending(){return pending;}
 static bool app_is_shift(){return g_shift;}
-static bool is_external_page(int){return false;}
-static void render_page_content(int p){++renders;std::fill(display.work.begin(),display.work.end(),uint8_t(p+10));}
-static void pre_render_next_page(){++pre_renders;g_pre_rendered_page=g_cur_page+1;std::fill(display.work.begin(),display.work.end(),uint8_t(g_pre_rendered_page+10));}
+static bool is_external_page(int p){return p==external_page;}
+static bool pre_render_should_abort();
+static void render_page_content(int p){
+    if(g_in_pre_render){
+        ++pre_renders;
+        if(interrupt_phase==DURING_BODY)g_pre_abort=true;
+        if(pre_render_should_abort())return;
+    }else ++renders;
+    std::fill(display.work.begin(),display.work.end(),uint8_t(p+10));
+    // Model an interrupt arriving during footer drawing, after the renderer's
+    // last cancellation hook. The page is complete at this point.
+    if(g_in_pre_render && interrupt_phase==AFTER_BODY)g_pre_abort=true;
+}
 static void reader_txt_invalidate_pre_render(){g_pre_rendered_page=-1;}
 static bool reader_document_is_open(){return true;}
 static void reader_document_capture_current_frame(){buffer.capture(display,g_cur_page);}
@@ -108,6 +135,12 @@ static bool reader_document_restore_current_frame(){return buffer.restore(displa
 static int reader_document_current_page(){return g_cur_page;}
 static const char* reader_document_title(){return "book";}
 static void reader_document_render_screenshot(){render_page_content(g_cur_page);}
+static void reader_txt_pre_render();
+static void reader_document_pre_render(){
+    assert(screenshot_finished && g_btn_prev==keys && synced_buttons==keys);
+    screenshot_finished=false;
+    reader_txt_pre_render();
+}
 static void reader_document_save_progress(){}
 static void reset_view_state(){}
 static void refresh_full(){display.setMode(BB_MODE_1BPP);display.fillScreen(0);}
@@ -125,7 +158,8 @@ static bool reader_document_move_chapters(int delta){
     g_skip_pre_render_once=true;g_pre_rendered_page=-1;turn_page(target);return true;
 }
 static bool page_screenshot_save(FASTEPD&,const uint8_t* frame,const char*,int,char*,unsigned){
-    ++saves; exported.assign(frame,frame+display.work.size()); return true;
+    ++saves; exported.assign(frame,frame+display.work.size());
+    screenshot_finished=true;return save_result;
 }
 #include "reader_actions.inc"
 static void check() {
@@ -148,9 +182,10 @@ static void check() {
     // A pre-render hit is captured before the arena is reused again.
     g_cur_page=5;pending=false;pre_render_next_page();const int before=renders;
     turn_page(6);assert(renders==before && buffer.get(display,6)[0]==16 && display.work[0]==17);
-    // OOM retains the existing screenshot path, with no future-page rerender.
+    // OOM renders the screenshot first, then rebuilds the overwritten future.
     buffer.release();fail_alloc=true;g_shift=true;const int pre=pre_renders;
-    save_reader_screenshot();assert(renders==before+1 && pre_renders==pre && exported[0]==16);
+    save_reader_screenshot();assert(renders==before+1 && pre_renders==pre+1 && exported[0]==16);
+    assert(g_pre_rendered_page==7 && display.work[0]==17);
     fail_alloc=false;buffer.release();assert(allocations.empty());
 }
 static void navigation_checks() {
@@ -178,8 +213,95 @@ static void navigation_checks() {
     pending=true;g_pre_rendered_page=-1;reader_txt_pre_render();assert(pre_renders==pre+1);
     buffer.release();assert(allocations.empty());
 }
+static void screenshot_sequence_checks() {
+    // Exercise the production pre-render routine, not a stub that always
+    // creates a future frame. Each NEXT is a separate, ordinary page turn.
+    for(int cache_case=0;cache_case<3;++cache_case)for(bool success:{true,false}){
+        pending=false;g_shift=false;g_skip_pre_render_once=false;
+        g_pre_rendered_page=-1;save_result=success;
+        turn_page(4);
+        assert(g_pre_rendered_page==5 && buffer.get(display,4)[0]==14);
+        if(cache_case==1)reader_txt_invalidate_pre_render();
+        if(cache_case==2){buffer.release();fail_alloc=true;}
+        const int pre=pre_renders;
+        g_shift=true;save_reader_screenshot();
+        assert(!g_shift && !g_skip_pre_render_once && exported[0]==14);
+        const int after_save=pre+(cache_case==0?0:1);
+        assert(pre_renders==after_save);
+        assert(g_pre_rendered_page==5 && display.work[0]==15);
+        int draws=renders;
+        reader_txt_next_page();
+        assert(g_cur_page==5 && display.shown[0]==15);
+        assert(renders==draws);
+        assert(pre_renders==after_save+1 && g_pre_rendered_page==6 && display.work[0]==16);
+        draws=renders;
+        reader_txt_next_page();
+        assert(g_cur_page==6 && display.shown[0]==16 && renders==draws);
+        assert(pre_renders==after_save+2 && g_pre_rendered_page==7 && display.work[0]==17);
+        fail_alloc=false;buffer.release();
+    }
+    save_result=true;
+    puts("PASS: screenshot -> NEXT -> NEXT with preserved/invalidated/OOM cache, save success/failure");
+}
+static void screenshot_interrupted_pre_render_checks() {
+    for(bool success:{true,false}){
+        pending=false;g_shift=false;g_skip_pre_render_once=false;
+        g_pre_rendered_page=-1;save_result=success;
+        // Enter a page, then interrupt its unfinished pre-render with MID.
+        interrupt_phase=DURING_BODY;keys=0x0d;
+        turn_page(4);
+        assert(g_cur_page==4 && g_pre_rendered_page==-1 && g_pre_render_cancelled);
+        assert(buffer.get(display,4)[0]==14);
+        interrupt_phase=NO_INTERRUPT;keys=0x0f;g_shift=true;
+        g_btn_prev=synced_buttons=0x0d;
+        const int pre=pre_renders,draws=renders;
+        save_reader_screenshot();
+        assert(exported[0]==14 && g_cur_page==4 && buffer.get(display,4)[0]==14);
+        assert(!g_shift && !g_pre_render_cancelled && renders==draws);
+        assert(pre_renders==pre+1 && g_pre_rendered_page==5 && display.work[0]==15);
+        reader_txt_next_page();
+        assert(g_cur_page==5 && renders==draws && display.shown[0]==15);
+        assert(g_pre_rendered_page==6 && pre_renders==pre+2);
+        buffer.release();
+    }
+    save_result=true;
+    puts("PASS: screenshot after interrupted pre-render rebuilds future before NEXT, including failed save");
+}
+static void pre_render_interrupt_checks() {
+    pending=false;g_shift=false;g_skip_pre_render_once=false;
+    keys=0x0f;g_pre_rendered_page=-1;
+    turn_page(4);g_shift=true;save_reader_screenshot();
+    // No button press or queued input: a shared expander interrupt arrives
+    // late while pre-rendering page 6 after the screenshot's first NEXT.
+    interrupt_phase=AFTER_BODY;
+    reader_txt_next_page();
+    assert(g_cur_page==5 && display.shown[0]==15);
+    assert(g_pre_rendered_page==6 && display.work[0]==16);
+    interrupt_phase=NO_INTERRUPT;
+    const int draws=renders;
+    reader_txt_next_page();
+    assert(g_cur_page==6 && renders==draws && g_pre_rendered_page==7);
+    // A real button still cancels partial rendering. Releasing it and retrying
+    // must reset the cancellation state and produce a usable frame.
+    interrupt_phase=DURING_BODY;keys=0x0e;
+    pre_render_next_page();assert(g_pre_rendered_page==-1);
+    interrupt_phase=NO_INTERRUPT;keys=0x0f;
+    reader_txt_pre_render();assert(g_pre_rendered_page==7);
+    // A non-button interrupt encountered inside the body is ignored too.
+    interrupt_phase=DURING_BODY;
+    pre_render_next_page();assert(g_pre_rendered_page==7);
+    interrupt_phase=NO_INTERRUPT;
+    // Last/external pages intentionally have no future text frame.
+    external_page=7;pre_render_next_page();assert(g_pre_rendered_page==-1);
+    external_page=-1;g_cur_page=g_total_pages-1;
+    pre_render_next_page();assert(g_pre_rendered_page==-1);
+    buffer.release();assert(allocations.empty());
+    puts("PASS: completed pre-render survives late IRQ; real cancellation and retry, last/external page exclusions");
+}
 }
 namespace footer {
+static int utf8font_footer_ascii_height() { return 0; }
+static int utf8font_footer_height(int line_height) { return line_height; }
 struct FontPixels {int size;const char* text;int advance;std::vector<std::pair<int,int>> points;};
 #include "font_pixels.inc"
 static int font_size;
@@ -187,19 +309,23 @@ static bool shifted=true;
 struct FontIndexHeader{int glyph_height;} header;
 static const FontIndexHeader* utf8font_header(){header.glyph_height=font_size;return &header;}
 static const FontPixels& glyphs(const char* text){for(const auto& f:fixtures)if(f.size==font_size && strcmp(f.text,text)==0)return f;std::abort();}
-static int utf8font_measure_text(const char* text){return text[0] ? glyphs(text).advance : 0;}
+static int utf8font_measure_footer_text(const char* text){return text[0] ? glyphs(text).advance : 0;}
 static bool app_is_shift(){return shifted;}
 static bool reader_mode=true;
+static void sysmode_alarm_dismiss(){}
 static bool app_is_reader_mode(){return reader_mode;}
-struct GlyphInfo {int glyph_offset_width,glyph_width;};
-static int get_glyph_adv_width(uint16_t cp){char text[]={char(cp),0};return glyphs(text).advance;}
-static const GlyphInfo* utf8font_find_glyph(uint16_t cp){
-    static GlyphInfo result;char text[]={char(cp),0};int right=0;
-    for(auto p:glyphs(text).points)right=max(right,p.first+1);
-    result={0,right};return &result;
+static uint8_t utf8_char_length(uint8_t c){return c<128?1:(c<224?2:3);}
+static uint16_t decode_utf8_to_codepoint(const char* p,uint8_t n){
+    if(n==1)return uint8_t(*p);
+    if(n==2)return ((uint8_t(p[0])&31)<<6)|(uint8_t(p[1])&63);
+    return ((uint8_t(p[0])&15)<<12)|((uint8_t(p[1])&63)<<6)|(uint8_t(p[2])&63);
 }
-static uint8_t utf8font_draw_glyph(uint16_t cp,int x,int y,void(*pixel)(int,int,uint8_t)){
-    char text[]={char(cp),0};for(auto p:glyphs(text).points)pixel(x+p.first,y+p.second,0);
+static uint8_t utf8font_draw_footer_glyph(uint16_t cp,int x,int y,int,void(*pixel)(int,int,uint8_t)){
+    char text[4]={};
+    if(cp<128)text[0]=char(cp);
+    else if(cp<2048){text[0]=char(192|(cp>>6));text[1]=char(128|(cp&63));}
+    else {text[0]=char(224|(cp>>12));text[1]=char(128|((cp>>6)&63));text[2]=char(128|(cp&63));}
+for(auto p:glyphs(text).points)pixel(x+p.first,y+p.second,0);
     return glyphs(text).advance;
 }
 struct FASTEPD {
@@ -207,6 +333,20 @@ struct FASTEPD {
     uint32_t serial=1;
     std::vector<uint8_t> current,previous,visible,driven;
     FASTEPD(int width,int height):w(width),h(height),current(w*h,1),previous(w*h,1),visible(w*h,1),driven(w*h,0){}
+    std::vector<uint8_t> native_visible;
+    const uint8_t* visibleBuffer(){
+        const int nw=(rot==90||rot==270)?h:w;
+        const int nh=(rot==90||rot==270)?w:h;
+        native_visible.assign((nw/8)*nh+1,255);
+        for(int y=0;y<h;++y)for(int x=0;x<w;++x){
+            int nx=x,ny=y;
+            if(rot==90){nx=y;ny=w-1-x;}
+            else if(rot==180){nx=w-1-x;ny=h-1-y;}
+            else if(rot==270){nx=h-1-y;ny=x;}
+            if(!visible[y*w+x])native_visible[ny*(nw/8)+nx/8]&=~(0x80>>(nx&7));
+        }
+        return native_visible.data();
+    }
     uint32_t fullUpdateSerial(){return serial;}
     int width(){return w;}int height(){return h;}int getRotation(){return rot;}int getMode(){return mode;}
     void setMode(int m){mode=m;}uint8_t* currentBuffer(){return current.data();}
@@ -294,5 +434,28 @@ static void check(){
     assert(largest_allocation<16384);
     printf("reader footer: maximum temporary bitmap %zu bytes\n",largest_allocation);
 }
+static void alarm_check(){
+    font_size=80;
+    for(int rot:{0,90,180,270}){
+        FASTEPD d(1404,1872);d.rot=rot;
+        const auto work=d.current, history=d.previous;
+        assert(reader_alarm_footer_overlay(d,"4.1V","闹钟：07:05","07:06",true));
+        std::vector<uint8_t> expected(d.w*d.h,1);
+        std::fill(expected.begin()+(d.h-102)*d.w,expected.end(),0);
+        const char* labels[]={"4.1V","闹钟：07:05","07:06","SHIFT"};
+        const int positions[]={5,(d.w-glyphs(labels[1]).advance)/2,d.w-glyphs(labels[2]).advance-5,d.w*3/4-glyphs("SHIFT").advance/2};
+        for(int i=0;i<4;++i)for(auto point:glyphs(labels[i]).points){
+            int x=positions[i]+point.first,y=d.h-102+point.second;
+            if(x>=0&&x<d.w&&y<d.h)expected[y*d.w+x]=1;
+        }
+        assert(d.visible==expected&&d.current==work&&d.previous==history);
+        fail_alloc=true;assert(!reader_alarm_footer_overlay(d,"4.1V","闹钟：07:05","07:06",false));fail_alloc=false;
+        assert(reader_alarm_footer_restore(d));
+        assert(std::all_of(d.visible.begin(),d.visible.end(),[](uint8_t p){return p==1;}));
+        assert(d.current==work&&d.previous==history);
+        assert(allocations.empty());
+    }
+    puts("alarm footer: Chinese white-on-black, all rotations, body/frame preservation and OOM passed");
 }
-int main(){memory_checks();actions::check();actions::navigation_checks();footer::check();puts("PASS: retained pages, MID restore, screenshot cache hit, SHIFT chapter/10-page jumps, OOM/failure, all rotations, real-font footer cleanup");}
+}
+int main(){memory_checks();actions::check();actions::navigation_checks();actions::screenshot_sequence_checks();actions::screenshot_interrupted_pre_render_checks();actions::pre_render_interrupt_checks();footer::check();footer::alarm_check();puts("PASS: retained pages, MID restore, screenshot cache hit, SHIFT chapter/10-page jumps, OOM/failure, all rotations, real-font footer cleanup");}

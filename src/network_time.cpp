@@ -13,6 +13,7 @@ int64_t received_micros = 0;
 bool received = false;
 bool was_connected = false;
 bool pending = false;
+bool succeeded = false;
 uint32_t started = 0;
 
 void time_received(timeval* value) {
@@ -30,10 +31,12 @@ void network_time_poll() {
     if (!connected) {
         if (was_connected) sntp_stop();
         was_connected = pending = false;
+        succeeded = false;
         return;
     }
     if (!was_connected) {
         was_connected = pending = true;
+        succeeded = false;
         started = millis();
         portENTER_CRITICAL(&lock);
         received = false;
@@ -57,6 +60,7 @@ void network_time_poll() {
             sysmode_set_rtc_datetime(local.tm_year + 1900, local.tm_mon + 1,
                                     local.tm_mday, local.tm_hour, local.tm_min, local.tm_sec)) {
             pending = false;
+            succeeded = true;
             sntp_stop();
             Serial.println("RTC: network time synchronized");
         }
@@ -68,3 +72,5 @@ void network_time_poll() {
     }
 }
 bool network_time_pending() { return pending; }
+
+bool network_time_succeeded() { return succeeded; }

@@ -8,6 +8,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 namespace {
 
@@ -59,9 +60,8 @@ struct DailyFile {
 };
 #pragma pack(pop)
 
-uint32_t checksum32(const void* data, size_t size) {
+uint32_t checksum32(const void* data, size_t size, uint32_t hash = 2166136261U) {
     const uint8_t* p = static_cast<const uint8_t*>(data);
-    uint32_t hash = 2166136261U;
     while (size--) {
         hash ^= *p++;
         hash *= 16777619U;
@@ -104,34 +104,87 @@ bool ensure_parent(const char* path) {
     return mkdir_p(parent);
 }
 
+constexpr uint32_t SLOT_MAGIC = 0x31534c52U;
+struct StorageSlot {
+    uint32_t magic, generation, size, checksum;
+};
+
+void slot_path(char (&out)[576], const char* path, int slot) {
+    snprintf(out, sizeof(out), "%s.slot%d", path, slot);
+}
+
+uint32_t read_slot(const char* path, size_t size, void* data = nullptr) {
+    FILE* file = fopen(path, "rb");
+    if (!file) return 0;
+    StorageSlot header = {};
+    bool ok = fread(&header, sizeof(header), 1, file) == 1 &&
+              header.magic == SLOT_MAGIC && header.generation && header.size == size;
+    uint32_t checksum = checksum32(&header, offsetof(StorageSlot, checksum));
+    uint8_t scratch[128];
+    for (size_t offset = 0; ok && offset < size;) {
+        const size_t count = size - offset < sizeof(scratch) ? size - offset : sizeof(scratch);
+        void* dest = data ? static_cast<uint8_t*>(data) + offset : scratch;
+        ok = fread(dest, 1, count, file) == count;
+        if (ok) checksum = checksum32(dest, count, checksum);
+        offset += count;
+    }
+    ok = ok && checksum == header.checksum && fgetc(file) == EOF && !ferror(file);
+    fclose(file);
+    return ok ? header.generation : 0;
+}
+
+int newest_slot(const char* path, size_t size, uint32_t& generation) {
+    char slot[576];
+    slot_path(slot, path, 0);
+    const uint32_t a = read_slot(slot, size);
+    slot_path(slot, path, 1);
+    const uint32_t b = read_slot(slot, size);
+    if (!a && !b) { generation = 0; return -1; }
+    const bool newer_b = b && (!a || static_cast<int32_t>(b - a) > 0);
+    generation = newer_b ? b : a;
+    return newer_b ? 1 : 0;
+}
+
+bool slots_exist(const char* path) {
+    char slot[576];
+    struct stat st = {};
+    slot_path(slot, path, 0);
+    if (stat(slot, &st) == 0) return true;
+    slot_path(slot, path, 1);
+    return stat(slot, &st) == 0;
+}
+
 bool atomic_write(const char* path, const void* data, size_t size) {
     if (!ensure_parent(path)) return false;
-    char fresh[544], backup[544];
-    snprintf(fresh, sizeof(fresh), "%s.new", path);
-    snprintf(backup, sizeof(backup), "%s.bak", path);
-
-    FILE* file = fopen(fresh, "wb");
+    uint32_t generation;
+    const int active = newest_slot(path, size, generation);
+    char target[576];
+    slot_path(target, path, active == 0 ? 1 : 0);
+    StorageSlot header = {SLOT_MAGIC, generation == UINT32_MAX ? 1 : generation + 1,
+                          static_cast<uint32_t>(size), 0};
+    const uint32_t checksum = checksum32(&header, offsetof(StorageSlot, checksum));
+    header.checksum = checksum32(data, size, checksum);
+    FILE* file = fopen(target, "wb");
     if (!file) return false;
-    const bool wrote = fwrite(data, 1, size, file) == size;
+    const bool written = fwrite(&header, sizeof(header), 1, file) == 1 &&
+                         fwrite(data, 1, size, file) == size &&
+                         fflush(file) == 0 && fsync(fileno(file)) == 0;
     const bool closed = fclose(file) == 0;
-    if (!wrote || !closed) {
-        remove(fresh);
-        return false;
-    }
-
-    remove(backup);
-    const bool had_old = rename(path, backup) == 0;
-    if (rename(fresh, path) != 0) {
-        if (had_old) rename(backup, path);
-        remove(fresh);
-        return false;
-    }
-    // Retain the previous valid slot. load() uses it when the primary slot is
-    // damaged by a later interrupted SD write.
-    return true;
+    if (written && closed && read_slot(target, size) == header.generation) return true;
+    remove(target);
+    return false;
 }
 
 bool read_exact(const char* path, void* data, size_t size) {
+    uint32_t generation;
+    const int active = newest_slot(path, size, generation);
+    if (active >= 0) {
+        char slot[576];
+        slot_path(slot, path, active);
+        if (read_slot(slot, size, data)) return true;
+        slot_path(slot, path, 1 - active);
+        if (read_slot(slot, size, data)) return true;
+    }
     FILE* file = fopen(path, "rb");
     if (!file) return false;
     const bool ok = fread(data, 1, size, file) == size;
@@ -270,12 +323,33 @@ void reader_storage_set_secondary(bool secondary) {
 
 bool reader_storage_is_secondary() { return g_secondary; }
 
-bool reader_storage_clear_all_caches() {
-    const bool main_ok = clear_cache_children("/sdcard/temp/reader");
-    const bool render_ok = clear_cache_children("/sdcard/temp/temp/reader");
-    Serial.printf("reader-storage: clear caches main=%d render=%d\n",
-                  main_ok ? 1 : 0, render_ok ? 1 : 0);
+const char* reader_storage_cache_root() {
+    return g_secondary ? "/sdcard/temp/reader-s2" : "/sdcard/temp/reader";
+}
+const char* reader_storage_render_cache_root() {
+    return g_secondary ? "/sdcard/temp/temp/reader-s2" : "/sdcard/temp/temp/reader";
+}
+bool reader_storage_clear_caches(bool secondary) {
+    const bool main_ok = clear_cache_children(secondary ? "/sdcard/temp/reader-s2" : "/sdcard/temp/reader");
+    const bool render_ok = clear_cache_children(secondary ? "/sdcard/temp/temp/reader-s2" : "/sdcard/temp/temp/reader");
     return main_ok && render_ok;
+}
+bool reader_storage_clear_all_caches() {
+    const bool primary = reader_storage_clear_caches(false);
+    return reader_storage_clear_caches(true) && primary;
+}
+bool reader_storage_clear_reading_data(bool secondary) {
+    // Explicit allowlist: preserve card identity, credentials, config and caches.
+    const char* names[] = {"books", "stats.bin", "stats.bin.bak", "stats.bin.new",
+                           "stats.bin.slot0", "stats.bin.slot1",
+        "reading-days", "reading-sync", "book-sync", "cloud-bookmarks"};
+    bool ok = true;
+    for (const char* name : names) {
+        char path[256];
+        snprintf(path, sizeof(path), "%s/%s", secondary ? "/sdcard/t2/data/s2" : "/sdcard/t2/data", name);
+        if (!remove_cache_tree(path, secondary ? "/sdcard/t2/data/s2" : "/sdcard/t2/data")) ok = false;
+    }
+    return ok;
 }
 
 bool reader_storage_book_id(const char* source_path, uint64_t* out_id,
@@ -335,7 +409,7 @@ bool reader_storage_book_id(const char* source_path, uint64_t* out_id,
 
 bool reader_storage_cache_dir(const char* book_id, char* out, size_t out_size) {
     if (!book_id || strlen(book_id) != 16 || !out || out_size == 0) return false;
-    const int n = snprintf(out, out_size, "/sdcard/temp/reader/%s", book_id);
+    const int n = snprintf(out, out_size, "%s/%s", reader_storage_cache_root(), book_id);
     return n > 0 && static_cast<size_t>(n) < out_size;
 }
 
@@ -496,7 +570,7 @@ static int sync_record_order(const void* lhs, const void* rhs) {
 
 static size_t daily_load(ReaderDailyRecord* records, size_t capacity,
                          uint64_t minimum_seconds, uint32_t pending_user, const char* device_id,
-                         bool full = false, const ReaderDailyRecord* after = nullptr) {
+                         bool full = false, const ReaderDailyRecord* after = nullptr,bool shelf_only=false) {
     if (!records || capacity == 0) return 0;
     const char* root = "/sdcard/t2/data/reading-days";
     DIR* dir = opendir(root);
@@ -532,15 +606,26 @@ static size_t daily_load(ReaderDailyRecord* records, size_t capacity,
         for (dirent* entry = readdir(day_dir); entry && (full || count < capacity);
              entry = readdir(day_dir)) {
             const size_t len = strlen(entry->d_name);
-            const bool backup_only = len == 24 && strcmp(entry->d_name + 16, ".bin.bak") == 0;
-            if (!backup_only && (len != 20 || strcmp(entry->d_name + 16, ".bin") != 0))
-                continue;
+            if (len < 20 || strncmp(entry->d_name + 16, ".bin", 4)) continue;
+            const char* suffix = entry->d_name + 20;
+            if (*suffix && strcmp(suffix, ".bak") && strcmp(suffix, ".slot0") &&
+                strcmp(suffix, ".slot1")) continue;
             char filename[21];
             memcpy(filename, entry->d_name, 20); filename[20] = 0;
             char path[544];
             snprintf(path, sizeof(path), "%s/%s", day_path, filename);
             struct stat st = {};
-            if (backup_only && stat(path, &st) == 0) continue;
+            // Process each logical record once, even when legacy and slot files coexist.
+            if (*suffix && stat(path, &st) == 0) continue;
+            char entry_path[576];
+            if (!strcmp(suffix, ".slot1") || !strcmp(suffix, ".bak")) {
+                slot_path(entry_path, path, 0);
+                if (stat(entry_path, &st) == 0) continue;
+            }
+            if (!strcmp(suffix, ".bak")) {
+                slot_path(entry_path, path, 1);
+                if (stat(entry_path, &st) == 0) continue;
+            }
             ReaderDailyRecord record = {};
             bool loaded = load_daily_file(path, &record);
             if (!loaded) {
@@ -548,7 +633,7 @@ static size_t daily_load(ReaderDailyRecord* records, size_t capacity,
                 snprintf(backup, sizeof(backup), "%s.bak", path);
                 loaded = load_daily_file(backup, &record);
             }
-            if (loaded && record.day_number == days[d] &&
+            if (loaded && (!shelf_only||reader_storage_on_primary_shelf(record.book_id)) && record.day_number == days[d] &&
                 record.reading_seconds >= minimum_seconds &&
                 (!pending_user || !already_synced(pending_user, device_id, record))) {
                 if (!full) records[count++] = record;
@@ -576,12 +661,12 @@ size_t reader_storage_daily_load(ReaderDailyRecord* records, size_t capacity,
 }
 size_t reader_storage_daily_pending(uint32_t user_id, const char* device_id,
                                     ReaderDailyRecord* records,
-                                    size_t capacity) {
-    return user_id ? daily_load(records, capacity, 0, user_id, device_id) : 0;
+                                    size_t capacity,bool shelf_only) {
+    return user_id ? daily_load(records, capacity, 0, user_id, device_id,false,nullptr,shelf_only) : 0;
 }
 size_t reader_storage_daily_full(ReaderDailyRecord* records, size_t capacity,
-                                 const ReaderDailyRecord* after) {
-    return daily_load(records, capacity, 0, 0, nullptr, true, after);
+                                 const ReaderDailyRecord* after,bool shelf_only) {
+    return daily_load(records, capacity, 0, 0, nullptr, true, after,shelf_only);
 }
 bool reader_storage_daily_ack(uint32_t user_id, const char* device_id,
                               const ReaderDailyRecord& record) {
@@ -593,4 +678,233 @@ bool reader_storage_daily_ack(uint32_t user_id, const char* device_id,
     ack.seconds = record.reading_seconds;
     ack.checksum = checksum32(&ack, offsetof(SyncAck, checksum));
     return atomic_write(path, &ack, sizeof(ack));
+}
+
+bool reader_storage_source_id(char out[33],const char* seed) {
+    const char* paths[]={"/sdcard/t2/data/source.id","/sdcard/t2/data/source.id.bak"};
+    bool exists=slots_exist(paths[0]) || slots_exist(paths[1]);
+    for(const char* path:paths){
+        struct stat st={};if(stat(path,&st)==0)exists=true;
+        char value[33]={};
+        if(read_exact(path,value,33)&&value[32]==0){
+            bool valid=true;for(int i=0;i<32;++i)if(!isxdigit((unsigned char)value[i]))valid=false;
+            if(valid){memcpy(out,value,33);return true;}
+        }
+    }
+    if(exists||!seed||strlen(seed)!=32)return false;
+    for(int i=0;i<32;++i)if(!isxdigit((unsigned char)seed[i]))return false;
+    if(!atomic_write(paths[0],seed,33)||!atomic_write(paths[0],seed,33))return false;
+    memcpy(out,seed,33);return true;
+}
+namespace {
+struct SnapshotFile {uint32_t magic;ReaderBookSnapshot snapshot;uint32_t checksum;};
+bool load_snapshot(const char* path,ReaderBookSnapshot* out){
+    SnapshotFile file={};
+    if(!read_exact(path,&file,sizeof(file))||file.magic!=0x31504e53||
+       file.checksum!=checksum32(&file,offsetof(SnapshotFile,checksum)))return false;
+    *out=file.snapshot;out->book_id[16]=0;out->title[255]=0;return valid_book_id(out->book_id);
+}
+}
+bool reader_storage_snapshot_save(const ReaderBookSnapshot& snapshot){
+    if(g_secondary||!valid_book_id(snapshot.book_id))return false;
+    char path[256];snprintf(path,sizeof(path),"/sdcard/t2/data/books/%s/cloud.bin",snapshot.book_id);
+    ReaderBookSnapshot old={};
+    if(!load_snapshot(path,&old)){char backup[272];snprintf(backup,sizeof(backup),"%s.bak",path);load_snapshot(backup,&old);}
+    if(old.revision==UINT32_MAX)return false;
+    SnapshotFile file={};file.magic=0x31504e53;file.snapshot=snapshot;file.snapshot.revision=old.revision+1;
+    file.checksum=checksum32(&file,offsetof(SnapshotFile,checksum));return atomic_write(path,&file,sizeof(file));
+}
+size_t reader_storage_snapshots(ReaderBookSnapshot* out,size_t capacity,const char* after,uint32_t pending_user,bool shelf_only){
+    DIR* dir=opendir("/sdcard/t2/data/books");if(!dir)return 0;
+    size_t count=0;dirent* entry;
+    while((entry=readdir(dir))){
+        if(!valid_book_id(entry->d_name)||(shelf_only&&!reader_storage_on_primary_shelf(entry->d_name))||(after&&strcmp(entry->d_name,after)<=0))continue;
+        char path[256];snprintf(path,sizeof(path),"/sdcard/t2/data/books/%s/cloud.bin",entry->d_name);
+        ReaderBookSnapshot value={};
+        if(!load_snapshot(path,&value)){
+            strcat(path,".bak");
+            if(!load_snapshot(path,&value)){
+                snprintf(path,sizeof(path),"/sdcard/t2/data/books/%s/state.bin",entry->d_name);
+                if(!load_state_file(path,&value.state)){strcat(path,".bak");if(!load_state_file(path,&value.state))continue;}
+                strcpy(value.book_id,entry->d_name);value.page_index=-1;
+                for(int i=0;i<READER_BOOKMARK_COUNT;++i)value.bookmark_pages[i]=-1;
+                const bool secondary=g_secondary;g_secondary=false;
+                bool saved=reader_storage_snapshot_save(value);g_secondary=secondary;
+                if(!saved)continue;value.revision=1;
+            }
+        }
+        if(!value.title[0]&&shelf_only)reader_storage_primary_title(value.book_id,value.title,sizeof(value.title));
+        ReaderBookReceipt receipt={};
+        if(pending_user&&reader_storage_book_receipt(pending_user,value.book_id,&receipt)&&receipt.revision>=value.revision)continue;
+        size_t pos=0;while(pos<count&&strcmp(out[pos].book_id,value.book_id)<0)++pos;
+        if(pos>=capacity)continue;
+        if(count<capacity)++count;
+        for(size_t i=count-1;i>pos;--i)out[i]=out[i-1];out[pos]=value;
+    }
+    closedir(dir);return count;
+}
+bool reader_storage_reset_card(){
+    reader_storage_invalidate_shelf_index();
+    // Exact mount root only; FAT paths contain no symlinks. Keep these root entries case-insensitively.
+    DIR* dir=opendir("/sdcard");if(!dir)return false;
+    bool ok=true;dirent* entry;
+    while((entry=readdir(dir))){
+        const char* name=entry->d_name;
+        if(!strcmp(name,".")||!strcmp(name,"..")||!strcasecmp(name,"font")||!strcasecmp(name,"test"))continue;
+        if(strchr(name,'/')||strchr(name,'\\')){ok=false;continue;}
+        char path[640];int n=snprintf(path,sizeof(path),"/sdcard/%s",name);
+        if(n<=0||(size_t)n>=sizeof(path)||!remove_cache_tree(path,"/sdcard"))ok=false;
+
+    }
+    closedir(dir);return ok;
+}
+
+bool reader_storage_apply_bookmarks(const char* book_id,const uint32_t* offsets,const uint32_t* flags){
+    if(!valid_book_id(book_id))return false;
+    // Never create a primary entry for an S2-only book; primary state must already exist.
+    char path[256];snprintf(path,sizeof(path),"/sdcard/t2/data/books/%s/state.bin",book_id);
+    ReaderPersistentState state={};
+    if(!load_state_file(path,&state)){strcat(path,".bak");if(!load_state_file(path,&state))return true;}
+    if(!memcmp(state.bookmark_offsets,offsets,sizeof(state.bookmark_offsets))&&!memcmp(state.bookmark_flags,flags,sizeof(state.bookmark_flags)))return true;
+    memcpy(state.bookmark_offsets,offsets,sizeof(state.bookmark_offsets));memcpy(state.bookmark_flags,flags,sizeof(state.bookmark_flags));
+    const bool secondary=g_secondary;g_secondary=false;bool ok=reader_storage_state_save(book_id,state);g_secondary=secondary;
+    return ok;
+}
+
+size_t reader_storage_legacy_devices(uint32_t user,char (*ids)[13],size_t capacity){
+    DIR* dir=opendir("/sdcard/t2/data/reading-sync");if(!dir)return 0;
+    size_t count=0;dirent* entry;
+    while(count<capacity&&(entry=readdir(dir))){
+        if(strlen(entry->d_name)!=12)continue;bool valid=true;
+        for(const char* p=entry->d_name;*p;++p)if(!isxdigit((unsigned char)*p))valid=false;
+        if(!valid)continue;
+        char path[128];snprintf(path,sizeof(path),"/sdcard/t2/data/reading-sync/%s/%lu",entry->d_name,(unsigned long)user);
+        struct stat st={};if(stat(path,&st)||!S_ISDIR(st.st_mode))continue;
+        strcpy(ids[count++],entry->d_name);
+    }closedir(dir);return count;
+}
+
+bool reader_storage_bookmark_cache(uint32_t user,const char* book_id,uint32_t* offsets,uint32_t* flags,bool save){
+    if(!user||!valid_book_id(book_id))return false;
+    struct Cache {uint32_t offsets[5],flags[5],checksum;};Cache cache={};
+    char path[256];snprintf(path,sizeof(path),"/sdcard/t2/data/cloud-bookmarks/%lu/%s.bin",(unsigned long)user,book_id);
+    if(save){memcpy(cache.offsets,offsets,sizeof(cache.offsets));memcpy(cache.flags,flags,sizeof(cache.flags));cache.checksum=checksum32(&cache,offsetof(Cache,checksum));return atomic_write(path,&cache,sizeof(cache));}
+    if(!read_exact(path,&cache,sizeof(cache))||cache.checksum!=checksum32(&cache,offsetof(Cache,checksum)))return false;
+    memcpy(offsets,cache.offsets,sizeof(cache.offsets));memcpy(flags,cache.flags,sizeof(cache.flags));return true;
+}
+
+bool reader_storage_book_receipt(uint32_t user,const char* id,ReaderBookReceipt* receipt){
+ if(!user||!valid_book_id(id)||!receipt)return false;char path[256];
+ snprintf(path,sizeof(path),"/sdcard/t2/data/book-sync/%lu/%s.bin",(unsigned long)user,id);
+ return read_exact(path,receipt,sizeof(*receipt))&&receipt->checksum==checksum32(receipt,offsetof(ReaderBookReceipt,checksum));
+}
+bool reader_storage_book_ack(uint32_t user,const ReaderBookSnapshot& book,uint64_t synced_at){
+ const char* id=book.book_id;const uint32_t revision=book.revision;
+ if(!user||!valid_book_id(id))return false;ReaderBookReceipt receipt={};receipt.revision=revision;receipt.synced_at=synced_at;receipt.page_index=book.page_index;receipt.total_pages=book.total_pages;receipt.reading_seconds=book.state.reading_seconds;
+ receipt.checksum=checksum32(&receipt,offsetof(ReaderBookReceipt,checksum));char path[256];
+ snprintf(path,sizeof(path),"/sdcard/t2/data/book-sync/%lu/%s.bin",(unsigned long)user,id);return atomic_write(path,&receipt,sizeof(receipt));
+}
+uint64_t reader_storage_book_updated(const char* id){
+ if(!valid_book_id(id))return 0;char path[256];uint64_t stamp=0;
+ snprintf(path,sizeof(path),"/sdcard/t2/data/books/%s/cloud.time",id);read_exact(path,&stamp,sizeof(stamp));return stamp;
+}
+bool reader_storage_book_touch(const char* id,uint64_t timestamp){
+ if(g_secondary||!valid_book_id(id)||!timestamp)return false;char path[256];snprintf(path,sizeof(path),"/sdcard/t2/data/books/%s/cloud.time",id);return atomic_write(path,&timestamp,sizeof(timestamp));
+}
+
+namespace {
+struct ShelfBook { uint64_t id; char name[256]; };
+ShelfBook* shelf_books = nullptr;
+size_t shelf_count = 0, shelf_capacity = 0;
+bool shelf_valid = false, shelf_all_three = false, shelf_dirty = true;
+}
+
+void reader_storage_begin_shelf_index() {
+    shelf_count = 0;
+    shelf_valid = shelf_all_three = false;
+}
+
+bool reader_storage_add_shelf_book(uint64_t id, const char* name) {
+    if (shelf_count == shelf_capacity) {
+        const size_t capacity = shelf_capacity ? shelf_capacity * 2 : 64;
+        auto* grown = static_cast<ShelfBook*>(ps_malloc(capacity * sizeof(ShelfBook)));
+        if (!grown) return false;
+        if (shelf_count) memcpy(grown, shelf_books, shelf_count * sizeof(ShelfBook));
+        free(shelf_books);
+        shelf_books = grown;
+        shelf_capacity = capacity;
+    }
+    auto& book = shelf_books[shelf_count++];
+    book.id = id;
+    snprintf(book.name, sizeof(book.name), "%s", name);
+    return true;
+}
+
+void reader_storage_finish_shelf_index() { shelf_valid = true; shelf_dirty = false; }
+void reader_storage_invalidate_shelf_index() { shelf_dirty = true; }
+
+bool reader_storage_refresh_primary_shelf(bool all_three, bool reuse){
+ if (reuse && shelf_valid && !shelf_dirty && shelf_all_three==all_three) return true;
+ reader_storage_begin_shelf_index();
+ const char* folders[]={"/sdcard/Books/Inbox","/sdcard/Books/Shelf","/sdcard/Books/Finished"};
+ struct stat root={};if(stat("/sdcard",&root)!=0)return false;
+ for(const char* folder:folders){
+  if(!all_three&&strcmp(folder,"/sdcard/Books/Shelf"))continue;
+  DIR* dir=opendir(folder);if(!dir){struct stat st={};if(stat(folder,&st)==0)return false;continue;}
+  bool ok=true;dirent* e;
+  while(ok&&(e=readdir(dir))){
+   const char* ext=strrchr(e->d_name,'.');if(e->d_name[0]=='.'||!ext||(strcasecmp(ext,".epub")&&strcasecmp(ext,".txt")))continue;
+   char path[640];int n=snprintf(path,sizeof(path),"%s/%s",folder,e->d_name);struct stat st={};
+   if(n<=0||(size_t)n>=sizeof(path)||stat(path,&st)){ok=false;break;}if(!S_ISREG(st.st_mode))continue;
+   uint64_t id;char hex[17];if(!reader_storage_book_id(path,&id,hex)){ok=false;break;}
+   if(!reader_storage_add_shelf_book(id,e->d_name)){ok=false;break;}
+   loading_ui_poll();
+  }closedir(dir);if(!ok)return false;
+ }
+ shelf_all_three=all_three;
+ reader_storage_finish_shelf_index();return true;
+}
+bool reader_storage_on_primary_shelf(const char* book_id){
+ if(!shelf_valid||!valid_book_id(book_id))return false;uint64_t id=strtoull(book_id,nullptr,16);
+ for(size_t i=0;i<shelf_count;++i)if(shelf_books[i].id==id)return true;return false;
+}
+
+bool reader_storage_cloud_version(uint32_t user,const char* id,uint32_t* version,bool save){
+ if(!user||!valid_book_id(id)||!version)return false;
+ struct Version {uint32_t value,checksum;};Version v={};char path[256];
+ snprintf(path,sizeof(path),"/sdcard/t2/data/book-sync/%lu/%s.version",(unsigned long)user,id);
+ if(save){v.value=*version;v.checksum=checksum32(&v,offsetof(Version,checksum));return atomic_write(path,&v,sizeof(v));}
+ if(!read_exact(path,&v,sizeof(v))||v.checksum!=checksum32(&v,offsetof(Version,checksum)))return false;*version=v.value;return true;
+}
+bool reader_storage_restore_snapshot(uint32_t user,const ReaderBookSnapshot& remote,uint64_t now,bool overwrite){
+ if(!reader_storage_on_primary_shelf(remote.book_id))return false;
+ const bool secondary=g_secondary;g_secondary=false;ReaderPersistentState local={};
+ bool ok=true;if(!reader_storage_state_load(remote.book_id,&local))local.book_id=strtoull(remote.book_id,nullptr,16);
+ if(ok){ReaderBookSnapshot value=remote;value.state.book_id=local.book_id;
+  // Downloaded time is a reference total; never add it to local daily records.
+  value.state.reading_seconds=(!overwrite&&local.reading_seconds>remote.state.reading_seconds?local.reading_seconds:remote.state.reading_seconds);
+  ok=reader_storage_state_save(value.book_id,value.state)&&reader_storage_snapshot_save(value);
+  if(ok){char path[256];snprintf(path,sizeof(path),"/sdcard/t2/data/books/%s/cloud.bin",value.book_id);
+   ok=load_snapshot(path,&value)&&reader_storage_book_ack(user,value,now)&&reader_storage_book_touch(value.book_id,now);
+  }
+ }
+ g_secondary=secondary;return ok;
+}
+
+bool reader_storage_primary_title(const char* hex,char* out,size_t size){
+ if(!shelf_valid||!valid_book_id(hex)||!out||!size)return false;
+ uint64_t id=strtoull(hex,nullptr,16);for(size_t i=0;i<shelf_count;++i)if(shelf_books[i].id==id){snprintf(out,size,"%s",shelf_books[i].name);return true;}
+ return false;
+}
+
+size_t reader_storage_download_targets(ReaderBookSnapshot* out,size_t capacity,const char* after){
+ if(!shelf_valid)return 0;size_t count=0;
+ for(size_t i=0;i<shelf_count;++i){char id[17];snprintf(id,sizeof(id),"%016llx",(unsigned long long)shelf_books[i].id);
+  if((after&&strcmp(id,after)<=0)||!reader_storage_on_primary_shelf(id))continue;
+  size_t pos=0;while(pos<count&&strcmp(out[pos].book_id,id)<0)++pos;if(pos<count&&!strcmp(out[pos].book_id,id))continue;if(pos>=capacity)continue;
+  ReaderBookSnapshot value={};char path[256];snprintf(path,sizeof(path),"/sdcard/t2/data/books/%s/cloud.bin",id);
+   if(!load_snapshot(path,&value)){strcat(path,".bak");if(!load_snapshot(path,&value)){value.state.book_id=shelf_books[i].id;value.page_index=-1;for(int m=0;m<READER_BOOKMARK_COUNT;++m){value.bookmark_pages[m]=-1;value.state.bookmark_offsets[m]=UINT32_MAX;}}}
+   strcpy(value.book_id,id);if(!value.title[0])snprintf(value.title,sizeof(value.title),"%s",shelf_books[i].name);
+  if(count<capacity)++count;for(size_t j=count-1;j>pos;--j)out[j]=out[j-1];out[pos]=value;
+ }return count;
 }

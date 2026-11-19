@@ -1,5 +1,7 @@
 #pragma once
 
+#include <stdint.h>
+
 // Set to 0 in platformio.ini while developing over USB. This is a compile-
 // time switch because the current board has no dedicated VBUS sense input.
 #ifndef READER_ENABLE_LIGHT_SLEEP
@@ -28,3 +30,11 @@ bool power_manager_poll();
 // hard upper bound.
 void power_set_auto_sleep_enabled(bool enabled);
 bool power_auto_sleep_enabled();
+
+// Inactivity before the shutdown page/deep sleep. Zero disables this stage;
+// the automatic-power-saving switch also suspends it while debugging.
+void power_set_sleep_timeout_minutes(uint8_t minutes);
+uint8_t power_sleep_timeout_minutes();
+
+// Explicit power-off, independent of automatic sleep preferences.
+void power_request_deep_sleep();

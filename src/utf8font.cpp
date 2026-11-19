@@ -1,21 +1,29 @@
 #include <string>
 #include <iostream>
 #include "utf8font.h"
+#include "vectorfont.h"
 #include "arduino.h"
 #include "sd.h"
 #include <stdio.h>
 #include <stdlib.h>
+#include <limits.h>
 #include "esp_heap_caps.h"
 #include "FastEPD.h"
 
 struct FontSlot {
-    uint8_t* index;
+    const uint8_t* index;
     size_t index_size;
     FILE* data;
     char path[128];
+    const GlyphInfo* ascii_glyphs;
+    const uint8_t* flash_pixels;
+    size_t flash_size;
+    uint32_t flash_offset;
 };
 
-static FontSlot g_fonts[2] = {};
+static FontSlot g_fonts[UTF8FONT_ASCII_72 + 1] = {};
+static constexpr uint32_t kFirstAscii = 0x21, kLastAscii = 0x7e;
+static constexpr uint32_t kAsciiGlyphs = kLastAscii - kFirstAscii + 1;
 static uint8_t g_active_font = UTF8FONT_BODY;
 #define g_font_index      (g_fonts[g_active_font].index)
 #define g_font_index_size (g_fonts[g_active_font].index_size)
@@ -27,6 +35,32 @@ static bool g_blend_existing_background = false;
 static int g_rotation = 0;
 static int g_native_width = 0;
 static int g_native_height = 0;
+
+
+// Scoped by the styled draw API; cached source pixels remain unchanged.
+static uint8_t g_synthetic_style = 0;
+static bool g_ink_only = false;
+
+static void match_flash_ascii(FontSlot& slot);
+static int synthetic_bold_width(int height) {
+    return (g_synthetic_style & UTF8FONT_STYLE_BOLD) ? max(1, (height + 15) / 30) : 0;
+}
+static int synthetic_row_shift(int row, int height) {
+    if (!(g_synthetic_style & UTF8FONT_STYLE_ITALIC)) return 0;
+    // tan(12 degrees) ~= 0.2126, centered on the em including bearings.
+    const int shift = (height - 1 - 2 * row) * 1063;
+    return shift >= 0 ? (shift + 5000) / 10000 : -((-shift + 5000) / 10000);
+}
+static uint8_t synthetic_pixel(const uint8_t* row, int col, int width, int bold) {
+    uint8_t result = 15;
+    for (int k = 0; k <= bold; ++k) {
+        const int sx = col - k;
+        if (sx < 0 || sx >= width) continue;
+        const uint8_t v = row[sx >> 1];
+        result = min(result, (uint8_t)((sx & 1) ? (v & 15) : (v >> 4)));
+    }
+    return result;
+}
 
 // ── 字形缓存（按字节预算的 LRU 双向链表） ──
 #define GLYPH_CACHE_MAX_BYTES (512 * 1024)  // 512KB 上限
@@ -74,7 +108,7 @@ static void cache_evict(size_t max_bytes) {
     }
 }
 
-static uint8_t* glyph_cache_get(uint16_t cp, uint16_t* out_size) {
+static uint8_t* glyph_cache_get(uint32_t cp, uint16_t* out_size) {
     for (GlyphCacheEntry* e = g_cache_head; e; e = e->next) {
         if (e->font_id == g_active_font && e->cp == cp && e->data) {
             cache_move_to_head(e);
@@ -86,7 +120,7 @@ static uint8_t* glyph_cache_get(uint16_t cp, uint16_t* out_size) {
 }
 
 // Ownership transfers only on success; the caller can still draw on OOM.
-static bool glyph_cache_put(uint16_t cp, uint8_t* data, uint16_t size) {
+static bool glyph_cache_put(uint32_t cp, uint8_t* data, uint16_t size) {
     // 如果已存在同码点，先删旧
     for (GlyphCacheEntry* e = g_cache_head; e; e = e->next) {
         if (e->font_id == g_active_font && e->cp == cp && e->data) {
@@ -163,14 +197,14 @@ bool utf8font_load_font(uint8_t font_id, const char* idx_path,
     if (font_id >= 2 || !idx_path || !fnt_path) return false;
     FontSlot& slot = g_fonts[font_id];
     if (slot.data) fclose(slot.data);
-    free(slot.index);
+    free((void*)slot.index);
     memset(&slot, 0, sizeof(slot));
     if (!load_font_index_internal(font_id, idx_path)) return false;
     strncpy(slot.path, fnt_path, sizeof(slot.path) - 1);
     slot.data = fopen(slot.path, "rb");
     if (!slot.data) {
         Serial.printf("无法打开字形数据文件: %s\n", fnt_path);
-        free(slot.index);
+        free((void*)slot.index);
         memset(&slot, 0, sizeof(slot));
         return false;
     }
@@ -179,11 +213,12 @@ bool utf8font_load_font(uint8_t font_id, const char* idx_path,
     const FontIndexHeader* hdr = utf8font_header();
     const bool valid = hdr &&
         (hdr->version == 0x0200 || hdr->version == 0x0300);
+    if (valid) match_flash_ascii(slot);
     g_active_font = previous;
     if (!valid) {
         Serial.printf("字库索引版本不匹配 font=%u\n", (unsigned)font_id);
         fclose(slot.data);
-        free(slot.index);
+        free((void*)slot.index);
         memset(&slot, 0, sizeof(slot));
         return false;
     }
@@ -191,8 +226,7 @@ bool utf8font_load_font(uint8_t font_id, const char* idx_path,
 }
 
 bool utf8font_select_font(uint8_t font_id) {
-    if (font_id >= 2 || !g_fonts[font_id].index || !g_fonts[font_id].data)
-        return false;
+    if (!utf8font_font_loaded(font_id)) return false;
     g_active_font = font_id;
     return true;
 }
@@ -200,7 +234,8 @@ bool utf8font_select_font(uint8_t font_id) {
 uint8_t utf8font_current_font() { return g_active_font; }
 
 bool utf8font_font_loaded(uint8_t font_id) {
-    return font_id < 2 && g_fonts[font_id].index && g_fonts[font_id].data;
+    return font_id <= UTF8FONT_ASCII_72 && g_fonts[font_id].index &&
+        (g_fonts[font_id].data || g_fonts[font_id].flash_pixels);
 }
 
 int utf8font_font_height(uint8_t font_id) {
@@ -210,17 +245,16 @@ int utf8font_font_height(uint8_t font_id) {
     return hdr ? hdr->glyph_height : 0;
 }
 
-static void glyph_cache_clear();  // 前向声明
-
 // 释放字库资源
 void utf8font_deinit() {
-    for (FontSlot& slot : g_fonts) {
+    for (unsigned id = UTF8FONT_BODY; id <= UTF8FONT_HEADING; ++id) {
+        FontSlot& slot = g_fonts[id];
         if (slot.data) fclose(slot.data);
-        free(slot.index);
+        free((void*)slot.index);
         memset(&slot, 0, sizeof(slot));
     }
     g_active_font = UTF8FONT_BODY;
-    glyph_cache_clear();
+    utf8font_trim_glyph_cache();
 }
 
 
@@ -239,13 +273,14 @@ uint8_t utf8_char_length(uint8_t first_byte) {
  * @param len   该字符占用的字节数（可由 UTF-8 首字节计算得出）
  * @return      解码出的 Unicode 码点；如果序列无效，返回 0xFFFD（替换字符）
  */
-uint16_t decode_utf8_to_codepoint(const char* s, uint8_t len) {
+uint32_t decode_utf8_to_codepoint(const char* s, uint8_t len) {
+    if (!s || len < 1 || len > 4) return 0xfffd;
     const uint8_t* p = (const uint8_t*)s;
     uint32_t cp = 0;
 
     if (len == 1) {
         // ASCII
-        return p[0];
+        return p[0] < 0x80 ? p[0] : 0xfffd;
     }
 
     // 检查首字节的合法前缀
@@ -268,11 +303,10 @@ uint16_t decode_utf8_to_codepoint(const char* s, uint8_t len) {
         cp = (cp << 6) | (p[i] & 0x3F);
     }
 
-    // 检查码点是否超出 UTF-8 允许的范围（非必要，但可增加健壮性）
-    if (cp > 0x10FFFF) return 0xFFFD;
-
-    // 根据你的需求返回 uint16_t（码点超出 0xFFFF 时会被截断，请注意）
-    return (uint16_t)cp;
+    const uint32_t minimum[] = {0, 0, 0x80, 0x800, 0x10000};
+    if (cp < minimum[len] || cp > 0x10ffff ||
+        (cp >= 0xd800 && cp <= 0xdfff)) return 0xfffd;
+    return cp;
 }
 
 // 获取索引头
@@ -292,7 +326,12 @@ const FontIndexHeader* utf8font_header() {
 }
 
 // 在索引中查找指定码点的 GlyphInfo
-const GlyphInfo* utf8font_find_glyph(uint16_t cp) {
+const GlyphInfo* utf8font_find_glyph(uint32_t cp) {
+    if (cp > UINT16_MAX) return nullptr;
+    const FontSlot& slot = g_fonts[g_active_font];
+    if (slot.ascii_glyphs && cp >= kFirstAscii && cp <= kLastAscii)
+        return slot.ascii_glyphs + (cp - kFirstAscii);
+    if (!slot.data && slot.ascii_glyphs) return nullptr;
     const FontIndexHeader* hdr = utf8font_header();
     if (!hdr) return nullptr;
 
@@ -330,11 +369,99 @@ static uint32_t glyph_data_size(const GlyphInfo* gi) {
     return next_offset >= gi->data_offset ? next_offset - gi->data_offset : 0;
 }
 
-bool utf8font_is_line_break(uint16_t cp) {
+int utf8font_flash_ascii_size(Utf8FontId font_id) {
+    static constexpr int sizes[] = {40, 60, 80, 72};
+    return font_id >= UTF8FONT_ASCII_40 && font_id <= UTF8FONT_ASCII_72
+        ? sizes[font_id - UTF8FONT_ASCII_40] : 0;
+}
+
+bool utf8font_register_flash_ascii(Utf8FontId font_id, const uint8_t* index,
+    size_t index_size, const uint8_t* pixels, size_t pixel_size) {
+    const int em = utf8font_flash_ascii_size(font_id);
+    if (!em ||
+        !index || reinterpret_cast<uintptr_t>(index) % alignof(FontIndexHeader) ||
+        !pixels || index_size != sizeof(FontIndexHeader) +
+            kAsciiGlyphs * sizeof(GlyphInfo) + sizeof(uint32_t)) return false;
+    FontSlot& slot = g_fonts[font_id];
+    if (slot.index) return false;
+    const FontIndexHeader* header = reinterpret_cast<const FontIndexHeader*>(index);
+    if (header->version != 0x0300 || header->glyph_count != kAsciiGlyphs ||
+        header->glyph_height != em || header->bpp != 4 ||
+        !header->space_advance || header->space_advance > em) return false;
+    uint32_t end;
+    memcpy(&end, index + index_size - sizeof(end), sizeof(end));
+    if (end != pixel_size) return false;
+    const GlyphInfo* glyphs = reinterpret_cast<const GlyphInfo*>(index + sizeof(*header));
+    if (glyphs[0].data_offset != 0) return false;
+    for (uint32_t i = 0; i < kAsciiGlyphs; ++i) {
+        const GlyphInfo& glyph = glyphs[i];
+        const uint32_t next = i + 1 < kAsciiGlyphs ? glyphs[i + 1].data_offset : end;
+        const uint32_t pitch = (glyph.glyph_width + 1) / 2;
+        if (glyph.codepoint != kFirstAscii + i || !pitch || !glyph.advance_width ||
+            next <= glyph.data_offset || next > end) return false;
+        const uint32_t length = next - glyph.data_offset;
+        if (length > pitch * em || length % pitch != 0) return false;
+    }
+    slot.index = index;
+    slot.index_size = index_size;
+    slot.ascii_glyphs = glyphs;
+    slot.flash_pixels = pixels;
+    slot.flash_size = pixel_size;
+    return true;
+}
+
+static void match_flash_ascii(FontSlot& slot) {
+    const FontIndexHeader* header = utf8font_header();
+    const int em = header->glyph_height;
+    if (header->bpp != 4 || !em) return;
+    uint8_t id = UTF8FONT_ASCII_40;
+    while (id <= UTF8FONT_ASCII_72 && utf8font_font_height(id) != em) ++id;
+    if (id > UTF8FONT_ASCII_72) return;
+    const FontSlot& flash = g_fonts[id];
+    const GlyphInfo* first = utf8font_find_glyph(kFirstAscii);
+    const GlyphInfo* last = utf8font_find_glyph(kLastAscii);
+    if (!first || !last || last - first != kAsciiGlyphs - 1) return;
+    const uint32_t offset = first->data_offset;
+    for (uint32_t i = 0; i < kAsciiGlyphs; ++i) {
+        GlyphInfo candidate = first[i];
+        if (candidate.data_offset < offset) return;
+        candidate.data_offset -= offset;
+        if (memcmp(&candidate, flash.ascii_glyphs + i, sizeof(candidate)) != 0) return;
+    }
+    if ((size_t)(last->data_offset - offset) + glyph_data_size(last) != flash.flash_size ||
+        offset > LONG_MAX || fseek(slot.data, (long)offset, SEEK_SET) != 0) return;
+    // Verify the bytes once to keep custom SD fonts authoritative, even when
+    // their advances and bearings are identical to the shipped font.
+    uint8_t buffer[512];
+    for (size_t read = 0; read < flash.flash_size;) {
+        const size_t count = min(sizeof(buffer), flash.flash_size - read);
+        if (fread(buffer, 1, count, slot.data) != count ||
+            memcmp(buffer, flash.flash_pixels + read, count) != 0) {
+            clearerr(slot.data);
+            return;
+        }
+        read += count;
+    }
+    slot.ascii_glyphs = first;
+    slot.flash_pixels = flash.flash_pixels;
+    slot.flash_size = flash.flash_size;
+    slot.flash_offset = offset;
+}
+
+static const uint8_t* flash_glyph_pixels(const GlyphInfo& glyph, uint32_t size) {
+    const FontSlot& slot = g_fonts[g_active_font];
+    if (!slot.flash_pixels || glyph.codepoint < kFirstAscii ||
+        glyph.codepoint > kLastAscii || glyph.data_offset < slot.flash_offset) return nullptr;
+    const uint32_t offset = glyph.data_offset - slot.flash_offset;
+    if (offset > slot.flash_size || size > slot.flash_size - offset) return nullptr;
+    return slot.flash_pixels + offset;
+}
+
+bool utf8font_is_line_break(uint32_t cp) {
     return cp == '\n' || cp == 0x0085 || cp == 0x2028 || cp == 0x2029;
 }
 
-bool utf8font_is_ignorable(uint16_t cp) {
+bool utf8font_is_ignorable(uint32_t cp) {
     return cp == '\r' || cp == '\v' || cp == 0x00AD ||
            cp == 0x061C || cp == 0x180E ||
            (cp >= 0x200B && cp <= 0x200F) ||
@@ -347,7 +474,7 @@ bool utf8font_is_ignorable(uint16_t cp) {
 // spacing metrics are unnecessary for this bitmap renderer; use full, half,
 // and narrow-em buckets so uncommon spaces degrade cleanly instead of showing
 // a missing-glyph box.
-static int unicode_blank_advance(uint16_t cp, int em) {
+static int unicode_blank_advance(uint32_t cp, int em) {
     em = max(1, em);
     if (utf8font_is_line_break(cp) || utf8font_is_ignorable(cp) ||
         cp == '\f') return 0;
@@ -370,7 +497,10 @@ static int unicode_blank_advance(uint16_t cp, int em) {
 }
 
 // 获取字形的 advance_width，用于排版
-uint8_t get_glyph_adv_width(uint16_t cp) {
+uint8_t get_glyph_adv_width(uint32_t cp) {
+    const GlyphInfo* ascii = g_fonts[g_active_font].ascii_glyphs;
+    if (ascii && cp >= kFirstAscii && cp <= kLastAscii)
+        return ascii[cp - kFirstAscii].advance_width;
     const FontIndexHeader* hdr = utf8font_header();
     if (!hdr) return 0;
     const int blank = unicode_blank_advance(cp, hdr->glyph_height);
@@ -385,15 +515,21 @@ uint8_t get_glyph_adv_width(uint16_t cp) {
 }
 
 // 从 .fnt 读取某个字形的 4bpp 位图数据（带缓存）
-bool utf8font_read_glyph(uint16_t cp, uint8_t* out_buf, size_t buf_len, GlyphInfo* out_info) {
+bool utf8font_read_glyph(uint32_t cp, uint8_t* out_buf, size_t buf_len, GlyphInfo* out_info) {
     const GlyphInfo* gi = utf8font_find_glyph(cp);
     const uint32_t data_size = glyph_data_size(gi);
-    if (!gi || data_size == 0 || data_size > UINT16_MAX || !g_font_data) return false;
+    if (!gi || data_size == 0 || data_size > UINT16_MAX) return false;
     if (!out_buf || buf_len < data_size) return false;
 
     if (out_info) {
         *out_info = *gi;
     }
+
+    if (const uint8_t* mapped = flash_glyph_pixels(*gi, data_size)) {
+        memcpy(out_buf, mapped, data_size);
+        return true;
+    }
+    if (!g_font_data) return false;
 
     // 查缓存
     uint16_t sz;
@@ -424,9 +560,11 @@ bool utf8font_read_glyph(uint16_t cp, uint8_t* out_buf, size_t buf_len, GlyphInf
 class GlyphBitmap {
 public:
     const uint8_t* data;
-    GlyphBitmap(uint16_t cp, const GlyphInfo* gi, uint32_t size)
+    GlyphBitmap(uint32_t cp, const GlyphInfo* gi, uint32_t size)
         : data(nullptr), owned(nullptr) {
-        if (!gi || !size || size > UINT16_MAX || !g_font_data) return;
+        if (!gi || !size || size > UINT16_MAX) return;
+        data = flash_glyph_pixels(*gi, size);
+        if (data || !g_font_data) return;
         uint16_t cached_size = 0;
         const uint8_t* cached = glyph_cache_get(cp, &cached_size);
         if (cached && cached_size == size) { data = cached; return; }
@@ -474,7 +612,7 @@ int utf8font_measure_text(const char* str) {
             ++p;
             continue;
         }
-        const uint16_t cp = decode_utf8_to_codepoint(p, len);
+        const uint32_t cp = decode_utf8_to_codepoint(p, len);
         if (utf8font_is_line_break(cp)) {
             if (line_width > width) width = line_width;
             line_width = 0;
@@ -489,6 +627,7 @@ int utf8font_measure_text(const char* str) {
 
 void utf8font_trim_glyph_cache() {
     glyph_cache_clear();
+    vectorfont_close();
 }
 
 // 设置像素回调，用于简化绘制入口
@@ -526,7 +665,7 @@ static uint8_t draw_missing_glyph_buf(int x, int y, uint8_t* buf,
                                       bool inverted);
 
 // 通过回调绘制单个字形（4bpp 灰度值 0..15）
-uint8_t utf8font_draw_glyph(uint16_t cp, int x, int y, void (*set_pixel)(int px, int py, uint8_t color)) {
+uint8_t utf8font_draw_glyph(uint32_t cp, int x, int y, void (*set_pixel)(int px, int py, uint8_t color)) {
     if (!set_pixel) return 0;
     const FontIndexHeader* hdr = utf8font_header();
     if (!hdr) return 0;
@@ -546,11 +685,16 @@ uint8_t utf8font_draw_glyph(uint16_t cp, int x, int y, void (*set_pixel)(int px,
         return advance;
     }
 
-    uint8_t* buf = (uint8_t*)ps_malloc(data_size);
-    if (!buf) return 0;
-    if (!utf8font_read_glyph(cp, buf, data_size, nullptr)) {
-        free(buf);
-        return 0;
+    const uint8_t* buf = flash_glyph_pixels(*gi, data_size);
+    uint8_t* owned = nullptr;
+    if (!buf) {
+        owned = (uint8_t*)ps_malloc(data_size);
+        if (!owned) return 0;
+        if (!utf8font_read_glyph(cp, owned, data_size, nullptr)) {
+            free(owned);
+            return 0;
+        }
+        buf = owned;
     }
 
     int w = gi->glyph_width;
@@ -567,12 +711,12 @@ uint8_t utf8font_draw_glyph(uint16_t cp, int x, int y, void (*set_pixel)(int px,
         }
     }
 
-    free(buf);
+    free(owned);
     return gi->advance_width;
 }
 
 // 使用已注册的回调绘制单字
-uint8_t utf8font_draw_glyph_at(uint16_t cp, int x, int y) {
+uint8_t utf8font_draw_glyph_at(uint32_t cp, int x, int y) {
     return utf8font_draw_glyph(cp, x, y, g_set_pixel);
 }
 
@@ -612,7 +756,7 @@ static inline void logical_to_native(int lx, int ly, int logical_w, int logical_
 }
 
 // 将字形直接写入 4bpp 帧缓冲（2 像素/字节，高 nibble 为左像素）
-uint8_t utf8font_draw_glyph_4bpp(uint16_t cp, int x, int y,
+uint8_t utf8font_draw_glyph_4bpp(uint32_t cp, int x, int y,
                                  uint8_t* buf, int buf_w, int buf_h) {
     if (!buf || buf_w <= 0 || buf_h <= 0) return 0;
     const FontIndexHeader* hdr = utf8font_header();
@@ -629,28 +773,39 @@ uint8_t utf8font_draw_glyph_4bpp(uint16_t cp, int x, int y,
 
     const GlyphInfo* gi = utf8font_find_glyph(cp);
     const uint32_t data_size = glyph_data_size(gi);
-    if (!gi || data_size == 0)
-        return draw_missing_glyph_buf(x, y, buf, buf_w, buf_h, 3, false);
+    GlyphInfo fallback_info{};
+    const uint8_t* fallback = nullptr;
+    if (!gi || data_size == 0) {
+        const int em = hdr->glyph_height;
+        fallback = vectorfont_reader_glyph(cp, em);
+        if (!fallback)
+            return draw_missing_glyph_buf(x, y, buf, buf_w, buf_h, 3, false);
+        fallback_info.glyph_width = fallback_info.advance_width = (uint8_t)em;
+    }
 
     GlyphBitmap glyph(cp, gi, data_size);
-    const uint8_t* glyph_buf = glyph.data;
+    const uint8_t* glyph_buf = fallback ? fallback : glyph.data;
     if (!glyph_buf) return 0;
+    if (fallback) gi = &fallback_info;
+    const bool ink_only = g_ink_only || fallback;
 
     int w = gi->glyph_width;
     int src_pitch = (w + 1) / 2;
-    int h = glyph_render_rows(gi, glyph_buf, data_size, src_pitch);
+    int h = fallback ? hdr->glyph_height : glyph_render_rows(gi, glyph_buf, data_size, src_pitch);
     int native_w = (g_native_width > 0) ? g_native_width : buf_w;
     int dst_pitch = (native_w + 1) / 2;
 
+    const int bold = synthetic_bold_width(hdr->glyph_height);
     for (int row = 0; row < h; row++) {
         int py = y + row + gi->glyph_offset_height;
         if (py < 0 || py >= buf_h) continue;
         const uint8_t* s = glyph_buf + row * src_pitch;
-        for (int col = 0; col < w; col++) {
-            int px = x + col + gi->glyph_offset_width;
+        for (int col = 0; col < w + bold; col++) {
+            int px = x + col + gi->glyph_offset_width +
+                synthetic_row_shift(row + gi->glyph_offset_height, hdr->glyph_height);
             if (px < 0 || px >= buf_w) continue;
-            uint8_t v = s[col >> 1];
-            uint8_t pix = (col & 1) ? (v & 0x0F) : (v >> 4);
+            uint8_t pix = synthetic_pixel(s, col, w, bold);
+            if (ink_only && pix == 15) continue;
 
             int nx, ny;
             logical_to_native(px, py, buf_w, buf_h, &nx, &ny);
@@ -671,12 +826,14 @@ uint8_t utf8font_draw_glyph_4bpp(uint16_t cp, int x, int y,
                     const uint8_t background = d & 0x0F;
                     pix = (uint8_t)(((uint16_t)pix * background + 7) / 15);
                 }
+                if (ink_only) pix = min(pix, (uint8_t)(d & 15));
                 d = (d & 0xF0) | (pix & 0x0F);
             } else {
                 if (g_blend_existing_background) {
                     const uint8_t background = d >> 4;
                     pix = (uint8_t)(((uint16_t)pix * background + 7) / 15);
                 }
+                if (ink_only) pix = min(pix, (uint8_t)(d >> 4));
                 d = (d & 0x0F) | (pix << 4);
             }
             buf[di] = d;
@@ -688,7 +845,7 @@ uint8_t utf8font_draw_glyph_4bpp(uint16_t cp, int x, int y,
 
 // 将字形写入 1bpp 帧缓冲（8像素/字节，MSB优先）
 // 源字形数据为4bpp（0=黑，15=白）：0..5 截断为黑，6..15 截断为白。
-uint8_t utf8font_draw_glyph_1bpp(uint16_t cp, int x, int y,
+uint8_t utf8font_draw_glyph_1bpp(uint32_t cp, int x, int y,
                                  uint8_t* buf, int buf_w, int buf_h) {
     if (!buf || buf_w <= 0 || buf_h <= 0) return 0;
     const FontIndexHeader* hdr = utf8font_header();
@@ -705,28 +862,39 @@ uint8_t utf8font_draw_glyph_1bpp(uint16_t cp, int x, int y,
 
     const GlyphInfo* gi = utf8font_find_glyph(cp);
     const uint32_t data_size = glyph_data_size(gi);
-    if (!gi || data_size == 0)
-        return draw_missing_glyph_buf(x, y, buf, buf_w, buf_h, 1, false);
+    GlyphInfo fallback_info{};
+    const uint8_t* fallback = nullptr;
+    if (!gi || data_size == 0) {
+        const int em = hdr->glyph_height;
+        fallback = vectorfont_reader_glyph(cp, em);
+        if (!fallback)
+            return draw_missing_glyph_buf(x, y, buf, buf_w, buf_h, 1, false);
+        fallback_info.glyph_width = fallback_info.advance_width = (uint8_t)em;
+    }
 
     GlyphBitmap glyph(cp, gi, data_size);
-    const uint8_t* glyph_buf = glyph.data;
+    const uint8_t* glyph_buf = fallback ? fallback : glyph.data;
     if (!glyph_buf) return 0;
+    if (fallback) gi = &fallback_info;
+    const bool ink_only = g_ink_only || fallback;
 
     int w = gi->glyph_width;
-    int h = glyph_render_rows(gi, glyph_buf, data_size, (w + 1) / 2);
+    int h = fallback ? hdr->glyph_height : glyph_render_rows(gi, glyph_buf, data_size, (w + 1) / 2);
     int src_pitch = (w + 1) / 2;       // 源数据：4bpp，2像素/字节
     int native_w = (g_native_width > 0) ? g_native_width : buf_w;
     int dst_pitch = (native_w + 7) / 8;   // 目标缓冲：1bpp，8像素/字节
 
+    const int bold = synthetic_bold_width(hdr->glyph_height);
     for (int row = 0; row < h; row++) {
         int py = y + row + gi->glyph_offset_height;
         if (py < 0 || py >= buf_h) continue;
         const uint8_t* s = glyph_buf + row * src_pitch;
-        for (int col = 0; col < w; col++) {
-            int px = x + col + gi->glyph_offset_width;
+        for (int col = 0; col < w + bold; col++) {
+            int px = x + col + gi->glyph_offset_width +
+                synthetic_row_shift(row + gi->glyph_offset_height, hdr->glyph_height);
             if (px < 0 || px >= buf_w) continue;
-            uint8_t v = s[col >> 1];
-            uint8_t pix = (col & 1) ? (v & 0x0F) : (v >> 4);
+            uint8_t pix = synthetic_pixel(s, col, w, bold);
+            if (ink_only && pix == 15) continue;
 
             int nx, ny;
             logical_to_native(px, py, buf_w, buf_h, &nx, &ny);
@@ -742,7 +910,7 @@ uint8_t utf8font_draw_glyph_1bpp(uint16_t cp, int x, int y,
                 default:  mask = 0x80 >> (px & 7); break;  // 0°
             }
             if (pix > 5) {
-                buf[di] |= mask;   // 白色
+                if (!ink_only) buf[di] |= mask;   // 白色
             } else {
                 buf[di] &= ~mask;  // 黑色
             }
@@ -769,7 +937,7 @@ void utf8font_drawSentance_1bpp(const char* str, int x, int y, int max_width, in
             p++;
             continue;
         }
-        uint16_t cp = decode_utf8_to_codepoint(p, len);
+        uint32_t cp = decode_utf8_to_codepoint(p, len);
         if (utf8font_is_line_break(cp)) {
             cur_x = x;
             cur_y += line_height;
@@ -802,7 +970,12 @@ void utf8font_set_mode_callback(utf8font_get_mode_fn fn) {
 }
 
 // 万能入口：根据模式回调自动分发到 1bpp 或 4bpp 绘制
-uint8_t utf8font_draw_glyph_buf(uint16_t cp, int x, int y,
+uint8_t utf8font_draw_missing_buf(int x, int y, uint8_t* buf, int buf_w, int buf_h) {
+    return draw_missing_glyph_buf(x, y, buf, buf_w, buf_h,
+                                  g_get_mode && g_get_mode() == 1 ? 1 : 3, false);
+}
+
+uint8_t utf8font_draw_glyph_buf(uint32_t cp, int x, int y,
                                 uint8_t* buf, int buf_w, int buf_h) {
     if (!g_get_mode) {
         // 未设置模式回调，默认用 4bpp
@@ -816,7 +989,7 @@ uint8_t utf8font_draw_glyph_buf(uint16_t cp, int x, int y,
     return utf8font_draw_glyph_4bpp(cp, x, y, buf, buf_w, buf_h);
 }
 
-uint8_t utf8font_draw_glyph_buf_blended(uint16_t cp, int x, int y,
+uint8_t utf8font_draw_glyph_buf_blended(uint32_t cp, int x, int y,
                                         uint8_t* buf, int buf_w, int buf_h) {
     if (g_get_mode && g_get_mode() == 1)
         return utf8font_draw_glyph_buf(cp, x, y, buf, buf_w, buf_h);
@@ -827,7 +1000,7 @@ uint8_t utf8font_draw_glyph_buf_blended(uint16_t cp, int x, int y,
     return advance;
 }
 
-static uint8_t utf8font_draw_glyph_inverted_buf(uint16_t cp, int x, int y,
+static uint8_t utf8font_draw_glyph_inverted_buf(uint32_t cp, int x, int y,
                                                 uint8_t* buf, int buf_w,
                                                 int buf_h) {
     if (!buf || buf_w <= 0 || buf_h <= 0) return 0;
@@ -916,7 +1089,7 @@ void utf8font_drawSentance_inverted_buf(const char* str, int x, int y,
             ++p;
             continue;
         }
-        const uint16_t cp = decode_utf8_to_codepoint(p, len);
+        const uint32_t cp = decode_utf8_to_codepoint(p, len);
         if (utf8font_is_line_break(cp)) {
             cur_x = x;
             cur_y += line_height;
@@ -1045,6 +1218,97 @@ void utf8font_drawSentance_buf(const char* str, int x, int y, int max_width, int
     }
 }
 
+namespace {
+Utf8FontId footer_ascii_font() {
+    return utf8font_font_loaded(UTF8FONT_ASCII_72) ? UTF8FONT_ASCII_72 : UTF8FONT_ASCII_60;
+}
+
+struct FooterGlyphFont {
+    uint8_t previous = g_active_font;
+    explicit FooterGlyphFont(uint32_t cp) {
+        if (cp >= 0x20 && cp <= kLastAscii)
+            utf8font_select_font(footer_ascii_font());
+    }
+    ~FooterGlyphFont() { g_active_font = previous; }
+};
+
+FooterGlyphMetrics footer_glyph_metrics(uint32_t cp) {
+    const int advance = get_glyph_adv_width(cp);
+    if (!advance) return {0, 0};
+    const GlyphInfo* glyph = utf8font_find_glyph(cp);
+    const int ink = glyph ? glyph->glyph_offset_width + glyph->glyph_width : 0;
+    return {advance, max(advance, ink)};
+}
+
+int footer_glyph_y(int y, int line_height) {
+    const int em = utf8font_font_height(g_active_font);
+    // The SD and Flash glyphs are both generated against the fzyx baseline.
+    return y + max(0, (line_height * 85 + 99) / 100 - (em * 85 + 99) / 100);
+}
+}
+
+int utf8font_footer_ascii_height() {
+    return utf8font_font_height(footer_ascii_font());
+}
+
+int utf8font_footer_height(int line_height) {
+    return max(line_height, utf8font_footer_ascii_height());
+}
+
+FooterGlyphMetrics utf8font_footer_glyph_metrics(uint32_t cp) {
+    const FooterGlyphFont font(cp);
+    return footer_glyph_metrics(cp);
+}
+
+int utf8font_measure_footer_text(const char* text) {
+    if (!text) return 0;
+    int pen = 0, right = 0;
+    const char* end = text + strlen(text);
+    for (const char* p = text; p < end;) {
+        const uint8_t len = utf8_char_length((uint8_t)*p);
+        if (!len) { ++p; continue; }
+        if (len > end - p) break;
+        const uint32_t cp = decode_utf8_to_codepoint(p, len);
+        if (utf8font_is_line_break(cp)) break;
+        const FooterGlyphMetrics glyph = utf8font_footer_glyph_metrics(cp);
+        right = max(right, pen + glyph.right);
+        pen += glyph.advance;
+        p += len;
+    }
+    return right;
+}
+
+void utf8font_draw_footer_line(const char* text, int x, int y, int right_x,
+    int line_height, uint8_t* buf, int buf_w, int buf_h, bool inverted) {
+    if (!text || !buf) return;
+    right_x = min(right_x, buf_w);
+    const int height = utf8font_footer_height(line_height);
+    const char* end = text + strlen(text);
+    for (const char* p = text; p < end && x < right_x;) {
+        const uint8_t len = utf8_char_length((uint8_t)*p);
+        if (!len) { ++p; continue; }
+        if (len > end - p) break;
+        const uint32_t cp = decode_utf8_to_codepoint(p, len);
+        if (utf8font_is_line_break(cp)) break;
+        const FooterGlyphFont font(cp);
+        const FooterGlyphMetrics glyph = footer_glyph_metrics(cp);
+        if (glyph.right > right_x - x) break;
+        if (glyph.advance && cp != '\t') {
+            const int top = footer_glyph_y(y, height);
+            if (inverted) utf8font_draw_glyph_inverted_buf(cp, x, top, buf, buf_w, buf_h);
+            else utf8font_draw_glyph_buf(cp, x, top, buf, buf_w, buf_h);
+        }
+        x += glyph.advance;
+        p += len;
+    }
+}
+
+uint8_t utf8font_draw_footer_glyph(uint32_t cp, int x, int y, int line_height,
+    void (*set_pixel)(int px, int py, uint8_t color)) {
+    const FooterGlyphFont font(cp);
+    return utf8font_draw_glyph(cp, x, footer_glyph_y(y, line_height), set_pixel);
+}
+
 void utf8font_drawSingleLine_buf(const char* str, int x, int y, int right_x,
                                  int line_height, uint8_t* buf,
                                  int buf_w, int buf_h) {
@@ -1054,7 +1318,7 @@ void utf8font_drawSingleLine_buf(const char* str, int x, int y, int right_x,
     while (*p && *p != '\n') {
         const uint8_t len = utf8_char_length((uint8_t)*p);
         if (len == 0) { ++p; continue; }
-        const uint16_t cp = decode_utf8_to_codepoint(p, len);
+        const uint32_t cp = decode_utf8_to_codepoint(p, len);
         if (utf8font_is_line_break(cp)) break;
         int advance = get_glyph_adv_width(cp);
         const FontIndexHeader* hdr = utf8font_header();
@@ -1085,7 +1349,7 @@ void utf8font_drawSingleLine_inverted_buf(const char* str, int x, int y,
     while (*p && *p != '\n') {
         const uint8_t len = utf8_char_length((uint8_t)*p);
         if (len == 0) { ++p; continue; }
-        const uint16_t cp = decode_utf8_to_codepoint(p, len);
+        const uint32_t cp = decode_utf8_to_codepoint(p, len);
         if (utf8font_is_line_break(cp)) break;
         int advance = get_glyph_adv_width(cp);
         const FontIndexHeader* hdr = utf8font_header();
@@ -1125,7 +1389,7 @@ void utf8font_drawSentance_4bpp(const char* str, int x, int y, int max_width, in
             p++; // 跳过无效字节
             continue;
         }
-        uint16_t cp = decode_utf8_to_codepoint(p, len);
+        uint32_t cp = decode_utf8_to_codepoint(p, len);
         if (utf8font_is_line_break(cp)) {
             cur_x = x;
             cur_y += line_height;
@@ -1177,4 +1441,18 @@ bool load_bmp_from_sd(FASTEPD& disp, const char* path, int x, int y, int fg, int
     int rc = disp.loadBMP(buf, x, y, fg, bg);
     free(buf);
     return rc == BBEP_SUCCESS;
+}
+
+uint8_t utf8font_draw_glyph_styled_buf(uint32_t cp, int x, int y,
+    uint8_t* buf, int buf_w, int buf_h, uint8_t style, bool blend_background) {
+    const uint8_t saved_style = g_synthetic_style;
+    const bool saved_ink = g_ink_only, saved_blend = g_blend_existing_background;
+    g_synthetic_style = style;
+    g_ink_only = true;
+    g_blend_existing_background = blend_background;
+    const uint8_t advance = utf8font_draw_glyph_buf(cp, x, y, buf, buf_w, buf_h);
+    g_synthetic_style = saved_style;
+    g_ink_only = saved_ink;
+    g_blend_existing_background = saved_blend;
+    return advance;
 }

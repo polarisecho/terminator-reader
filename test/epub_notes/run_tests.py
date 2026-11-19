@@ -30,7 +30,7 @@ functions = [
     'note_semantic_token', 'tag_is_note_target', 'note_like_id', 'element_name',
     'note_text_after_backlink', 'leading_note_id', 'strip_note_text',
     'make_cross_note_key', 'find_cross_note', 'find_cross_note_id',
-    'compare_cross_notes', 'add_cross_note', 'collect_cross_notes_from_html',
+    'compare_cross_notes', 'cross_note_page', 'add_cross_note', 'note_collection_starts_near_body', 'collect_cross_notes_from_html',
     'clear_cross_notes', 'clear_note_links', 'numbered_note_label',
     'collect_note_links', 'compare_note_links', 'resolve_note_links',
     'collect_notes', 'compare_note_offsets', 'prepare_note_hide_offsets',
@@ -81,6 +81,20 @@ void finish() {
 }
 void reset() { clear_note_links(); clear_cross_notes(); }
 int main(int argc, char** argv) {
+    // Fragment-only backlinks must not fold a mixed-content chapter.
+    char resolved[512];
+    assert(resolve_resource_path("OEBPS/chapter1.xhtml", "#ref-3", resolved, sizeof(resolved)));
+    assert(strcmp(resolved, "OEBPS/chapter1.xhtml") == 0);
+    assert(resolve_resource_path("OEBPS/chapter1.xhtml", "chapter2.xhtml#ref", resolved, sizeof(resolved)));
+    assert(strcmp(resolved, "OEBPS/chapter2.xhtml") == 0);
+    scan("OEBPS/chapter1.xhtml", R"(<h1>Body chapter</h1><p>Keep this text.</p>
+<p>Reference<a id="ref-3" href="#fn-3"><sup>[3]</sup></a></p>
+<p><a id="fn-3" href="#ref-3">[3]</a>Definition.</p>)");
+    finish(); assert(g_cross_note_count == 1);
+    assert(!cross_note_page("OEBPS/chapter1.xhtml"));
+    strcpy(g_current_xhtml_path,"OEBPS/chapter1.xhtml");
+    assert(prepare_note_hide_offsets() && g_note_hide_count == 1); reset();
+
     // Same-document fragments, arbitrary names, and inherited paragraph IDs.
     const char* local = R"(<p>Text<a name="source" href="#anything"><sup>[1]</sup></a>.</p>
 <p id="anything"><a href="#source">[1]</a>Note &amp; explanation.</p>)";
@@ -120,6 +134,13 @@ int main(int argc, char** argv) {
     finish(); assert(g_cross_note_count == 1);
     assert(g_cross_notes[0].hide_offset == UINT32_MAX); reset();
 
+    // A chapter can contain a footnotes collection after substantial body
+    // text; it must not be mistaken for a standalone note page.
+    std::string mixed = "<html><body><p>" + std::string(300, 'x') +
+        "</p><div class='footnotes'><div><p><a id='footnote-1' href='#ref-1'>[1]</a>Note</p></div></div></body></html>";
+    scan("text/mixed.html", mixed.c_str()); finish();
+    assert(!cross_note_page("text/mixed.html")); reset();
+
     // Many links exercise table growth and sorted lookup rather than rescans.
     std::string many;
     for (int i = 0; i < 200; ++i) {
@@ -137,6 +158,8 @@ int main(int argc, char** argv) {
     }
     finish();
     printf("definitions=%d\n", g_cross_note_count);
+    for (int i = 1; i + 1 < argc; i += 2)
+        if (cross_note_page(argv[i])) printf("folded=%s\n", argv[i]);
     int local_duplicates = 0;
     for (int i = 1; i + 1 < argc; i += 2) {
         snprintf(g_current_xhtml_path, sizeof(g_current_xhtml_path), "%s", argv[i]);

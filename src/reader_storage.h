@@ -28,8 +28,7 @@ struct ReaderDailyRecord {
 };
 
 // Selects the persistent data namespace used by subsequent book operations.
-// Temporary render/index caches remain shared because they contain no shelf
-// membership and can be regenerated from the source book.
+// Primary and S2 index/render caches use separate disposable roots.
 void reader_storage_set_secondary(bool secondary);
 bool reader_storage_is_secondary();
 
@@ -65,14 +64,57 @@ size_t reader_storage_daily_load(ReaderDailyRecord* records,
 
 // Remove all disposable reader indexes/render caches, preserving progress.
 bool reader_storage_clear_all_caches();
+bool reader_storage_clear_caches(bool secondary);
+bool reader_storage_clear_reading_data(bool secondary);
+const char* reader_storage_cache_root();
+const char* reader_storage_render_cache_root();
 
 // Main-task only. Pending scans ignore display filters and secondary-shelf data.
 size_t reader_storage_daily_pending(uint32_t user_id, const char* device_id,
                                     ReaderDailyRecord* records,
-                                    size_t capacity);
+                                    size_t capacity,bool shelf_only=false);
 bool reader_storage_daily_ack(uint32_t user_id, const char* device_id,
                               const ReaderDailyRecord& record);
 
 // Bounded full-upload scan; cursor is the last successfully uploaded record.
 size_t reader_storage_daily_full(ReaderDailyRecord* records, size_t capacity,
-                                 const ReaderDailyRecord* after = nullptr);
+                                 const ReaderDailyRecord* after = nullptr,bool shelf_only=false);
+
+// Card identity is portable across devices; never regenerate a damaged identity silently.
+bool reader_storage_source_id(char out[33], const char* seed);
+struct ReaderBookSnapshot {
+    ReaderPersistentState state;
+    uint32_t revision;
+    int32_t page_index, total_pages;
+    int32_t bookmark_pages[READER_BOOKMARK_COUNT];
+    char book_id[17], title[256];
+};
+bool reader_storage_snapshot_save(const ReaderBookSnapshot& snapshot);
+size_t reader_storage_snapshots(ReaderBookSnapshot* out,size_t capacity,const char* after,uint32_t pending_user=0,bool shelf_only=false);
+bool reader_storage_reset_card();
+
+bool reader_storage_apply_bookmarks(const char* book_id,const uint32_t* offsets,const uint32_t* flags);
+
+size_t reader_storage_legacy_devices(uint32_t user,char (*ids)[13],size_t capacity);
+
+bool reader_storage_bookmark_cache(uint32_t user,const char* book_id,uint32_t* offsets,uint32_t* flags,bool save);
+
+struct ReaderBookReceipt {uint32_t revision;uint64_t synced_at;int32_t page_index,total_pages;uint64_t reading_seconds;uint32_t checksum;};
+bool reader_storage_book_ack(uint32_t user,const ReaderBookSnapshot& book,uint64_t synced_at);
+bool reader_storage_book_receipt(uint32_t user,const char* id,ReaderBookReceipt* receipt);
+uint64_t reader_storage_book_updated(const char* id);
+bool reader_storage_book_touch(const char* id,uint64_t timestamp);
+
+bool reader_storage_refresh_primary_shelf(bool all_three=false, bool reuse=false);
+void reader_storage_begin_shelf_index();
+bool reader_storage_add_shelf_book(uint64_t id, const char* name);
+void reader_storage_finish_shelf_index();
+void reader_storage_invalidate_shelf_index();
+bool reader_storage_on_primary_shelf(const char* book_id);
+
+bool reader_storage_cloud_version(uint32_t user,const char* id,uint32_t* version,bool save);
+bool reader_storage_restore_snapshot(uint32_t user,const ReaderBookSnapshot& remote,uint64_t now,bool overwrite=false);
+
+bool reader_storage_primary_title(const char* id,char* out,size_t size);
+
+size_t reader_storage_download_targets(ReaderBookSnapshot* out,size_t capacity,const char* after);

@@ -28,6 +28,7 @@ function setup(fault, size = 1600000) {
       const offset = Number(this.headers['X-Upload-Offset']);
       server.attempts.push(offset);
       if (fault === 'busy') {this.reply(409, {code: 'busy', message: 'busy'}); return;}
+      if (fault === 'cancelled') {this.reply(409, {code: 'cancelled', message: 'cancelled'}); return;}
       if (fault === 'offline' || (fault === 'manual' && server.injected)) {this.onerror(); return;}
       if (fault === 'never-arrived' && !server.injected) {server.injected = true; this.onerror(); return;}
       const id = this.headers['X-Upload-Id'];
@@ -57,7 +58,39 @@ function setup(fault, size = 1600000) {
   return {server, bytes, context, recover: () => {fault = 'none';}, run: () => context.sendOne('/upload/book', file, 0, 1, {style: {}}, {style: {}}, '')};
 }
 
+async function retryOnlyFailedItems() {
+  const listeners = {};
+  const input = {files: [{name: 'done.epub', size: 10}, {name: 'retry.epub', size: 20}], value: 'files'};
+  const form = {
+    elements: [input], action: '/upload/book',
+    querySelector(selector) {return selector === 'input[type=file]' ? input : null;},
+    addEventListener(name, fn) {listeners[name] = fn;},
+  };
+  const retry = {hidden: true, addEventListener(name, fn) {listeners[name] = fn;}};
+  const node = () => ({style: {}, appendChild() {}});
+  const {context} = setup('none');
+  Object.assign(context, {
+    document: {querySelectorAll: () => [form], getElementById: () => retry, createElement: node},
+    segments: node(), legend: node(), result: node(), colors: ['blue'],
+  });
+  const sent = [];
+  context.sendOne = async (_url, file) => {
+    const ok = file.name === 'done.epub' || sent.includes(file.name);
+    sent.push(file.name);
+    return {ok, msg: file.name};
+  };
+  context.bindUploadQueue();
+  await listeners.submit({preventDefault() {}});
+  assert.equal(retry.hidden, false);
+  assert.equal(input.value, '');
+  await listeners.click();
+  assert.deepEqual(sent, ['done.epub', 'retry.epub', 'retry.epub']);
+  assert.equal(retry.hidden, true);
+  assert.match(context.state.textContent, /2 \/ 2/);
+}
+
 (async () => {
+  await retryOnlyFailedItems();
   for (const fault of ['none', 'partial', 'lost-first', 'lost-final', 'never-arrived']) {
     const test = setup(fault);
     const result = await test.run();
@@ -70,6 +103,8 @@ function setup(fault, size = 1600000) {
   }
   const busy = setup('busy'); assert.equal((await busy.run()).ok, false); assert.equal(busy.server.posts, 1);
   assert.equal(busy.server.gets, 0); assert.equal(busy.server.delays.length, 0);
+  const cancelled = setup('cancelled'); assert.equal((await cancelled.run()).cancelled, true);
+  assert.equal(cancelled.server.posts, 1); assert.equal(cancelled.server.delays.length, 0);
   const offline = setup('offline'); assert.equal((await offline.run()).ok, false); assert.equal(offline.server.delays.length, 3);
   const tiny = setup('lost-final', 1);assert.equal((await tiny.run()).ok, true);assert.equal(tiny.server.posts,1);
   const manual = setup('manual');assert.equal((await manual.run()).ok,false);

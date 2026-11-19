@@ -1,0 +1,4 @@
+output/
+assets/*-source.dwg
+assets/*.bak
+assets/*.log

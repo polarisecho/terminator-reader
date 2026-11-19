@@ -150,6 +150,7 @@ uint64_t g_inactive_started_rtc = 0;
 uint32_t g_page_changes_since_save = 0;
 bool g_daily_enabled = false;
 bool g_primary_document = false;
+bool g_position_valid = false;
 uint64_t g_daily_checkpoint_rtc = 0;
 
 constexpr uint64_t MIN_DAILY_TIMESTAMP = 946684800ULL; // 2000-01-01
@@ -248,7 +249,7 @@ void resume_reading_at(uint64_t now) {
 }
 
 bool save_state_internal(const char* reason) {
-    if (!g_backend || !g_book_id[0]) return false;
+    if (!g_backend || !g_book_id[0] || !g_position_valid) return false;
     const uint64_t reading_seconds =
         session_reading_seconds(reading_clock_seconds());
 
@@ -263,17 +264,31 @@ bool save_state_internal(const char* reason) {
                       reason, g_book_id);
         return false;
     }
-
     g_state = next;
+
+    bool saved = true;
+    if(!reader_storage_is_secondary()){
+        ReaderBookSnapshot snapshot={};snapshot.state=next;
+        snapshot.page_index=-1;
+        snprintf(snapshot.book_id,sizeof(snapshot.book_id),"%s",g_book_id);
+        snprintf(snapshot.title,sizeof(snapshot.title),"%s",reader_document_title());
+        for(int i=0;i<READER_BOOKMARK_COUNT;++i)snapshot.bookmark_pages[i]=-1;
+        if(!reader_storage_snapshot_save(snapshot)){
+            Serial.println("reader-state: cloud snapshot save failed");
+            saved = false;
+        }
+        else reader_storage_book_touch(g_book_id,sysmode_rtc_timestamp());
+    }
     const uint64_t session_added = reading_seconds >= g_open_reading_seconds
         ? reading_seconds - g_open_reading_seconds : 0;
     if (!reader_storage_total_time_save(g_total_reading_seconds +
                                         session_added)) {
         Serial.println("reader-state: global time save failed");
+        saved = false;
     }
     commit_daily_until(reading_clock_seconds());
-    g_page_changes_since_save = 0;
-    return true;
+    if (saved) g_page_changes_since_save = 0;
+    return saved;
 }
 
 void note_navigation(int changed_pages) {
@@ -308,7 +323,7 @@ bool reader_document_can_open(ReaderDocumentType type) {
 bool reader_document_open(FASTEPD& disp, const char* path,
                           ReaderDocumentType type,
                           const ReaderViewport& viewport) {
-    reader_document_close();
+    if (!reader_document_close()) return false;
     const ReaderBackend* backend = backend_for(type);
     if (!backend || !path || !path[0]) return false;
 
@@ -352,6 +367,7 @@ bool reader_document_open(FASTEPD& disp, const char* path,
     }
 
     g_backend = backend;
+    g_position_valid = true;
     g_type = type;
     g_frame_display = &disp;
     g_current_frame.reserve(disp);
@@ -365,6 +381,8 @@ bool reader_document_open(FASTEPD& disp, const char* path,
                       g_book_id, (unsigned)saved.position_offset,
                       (unsigned)saved.position_flags,
                       (unsigned long long)saved.reading_seconds);
+    } else if(!reader_storage_is_secondary()) {
+        reader_cloud_cached_bookmarks(g_book_id,g_state.bookmark_offsets,g_state.bookmark_flags);
     }
     g_total_reading_seconds = reader_storage_total_time_load();
     g_open_reading_seconds = g_state.reading_seconds;
@@ -382,12 +400,12 @@ bool reader_document_open(FASTEPD& disp, const char* path,
     return true;
 }
 
-void reader_document_close() {
+bool reader_document_close() {
     const bool sync_primary = g_backend && g_primary_document;
+    if (g_backend && g_position_valid && !save_state_internal("close")) return false;
     g_current_frame.release();
     g_frame_display = nullptr;
     if (g_backend) {
-        save_state_internal("close");
         if (g_book_id[0] &&
             !reader_storage_mark_opened(g_book_id, reading_clock_seconds()))
             Serial.printf("bookshelf: cannot mark closed id=%s\n", g_book_id);
@@ -395,6 +413,7 @@ void reader_document_close() {
     g_reading_active = false;
     if (g_backend) g_backend->close();
     g_backend = nullptr;
+    g_position_valid = false;
     g_type = READER_DOCUMENT_NONE;
     g_document_name[0] = 0;
     g_document_filename[0] = 0;
@@ -410,9 +429,11 @@ void reader_document_close() {
     g_primary_document = false;
     g_daily_checkpoint_rtc = 0;
     if (sync_primary) reader_cloud_book_closed(true);
+    return true;
 }
 
 bool reader_document_is_open() { return g_backend != nullptr; }
+bool reader_document_position_valid() { return g_position_valid; }
 ReaderDocumentType reader_document_type() { return g_type; }
 const char* reader_document_name() { return g_document_name; }
 const char* reader_document_title() { return g_document_title; }
@@ -510,15 +531,16 @@ void reader_document_save_progress() {
 }
 
 bool reader_document_rebuild_index() {
-    if (!g_backend || !g_backend->rebuild_index) return false;
+    if (!g_backend || !g_position_valid || !g_backend->rebuild_index) return false;
+    if (!save_state_internal("before-rebuild")) return false;
     g_current_frame.release(); // let the index builder use this PSRAM as well
-    save_state_internal("before-rebuild");
-    if (!g_backend->rebuild_index()) {
+    g_position_valid = g_backend->rebuild_index();
+    if (!g_position_valid) {
         Serial.println("reader-state: index rebuild failed");
         return false;
     }
-    g_page_changes_since_save = 0;
-    return save_state_internal("after-rebuild");
+    // The persisted source offset remains valid across repagination.
+    return true;
 }
 
 void reader_document_set_reading_active(bool active) {

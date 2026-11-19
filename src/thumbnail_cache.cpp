@@ -1,3 +1,4 @@
+#include "reader_storage.h"
 #include "thumbnail_cache.h"
 
 #include <Arduino.h>
@@ -18,11 +19,11 @@ bool marker_path(const char* book_id, char* out, size_t out_size,
         return false;
     if (create_dirs &&
         (!ensure_dir("/sdcard/temp") ||
-         !ensure_dir("/sdcard/temp/reader")))
+         !ensure_dir(reader_storage_cache_root())))
         return false;
     char dir[64];
     const int dir_n = snprintf(dir, sizeof(dir),
-                               "/sdcard/temp/reader/%s", book_id);
+                               "%s/%s", reader_storage_cache_root(), book_id);
     if (dir_n <= 0 || static_cast<size_t>(dir_n) >= sizeof(dir)) return false;
     if (create_dirs && !ensure_dir(dir)) return false;
     const int n = snprintf(out, out_size, "%s/thumbnail.failed", dir);

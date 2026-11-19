@@ -10,6 +10,7 @@ struct FooterCanvas {
     uint8_t* pixels = nullptr;
     uint8_t* mask = nullptr;
     bool erasing = false;
+    bool inverted = false;
     int logical_w, logical_h, rotation;
     int x, y, w, h;
 
@@ -26,6 +27,7 @@ struct FooterCanvas {
         const uint8_t bit = 0x80 >> (px & 7);
         mask[offset] |= bit;
         if (black) pixels[offset] &= ~bit;
+        else pixels[offset] |= bit;
     }
 };
 
@@ -48,22 +50,10 @@ void footer_pixel(int x, int y, uint8_t color) {
         for (int dy = -1; dy <= 1; ++dy)
             for (int dx = -1; dx <= 1; ++dx) drawing->mark(x + dx, y + dy, false);
     } else {
-        drawing->mark(x, y, true);
+        drawing->mark(x, y, !drawing->inverted);
     }
 }
 
-int label_ink_width(const char* text) {
-    int pen = 0, right = 0;
-    for (const char* p = text; *p; ++p) {
-        const GlyphInfo* glyph = utf8font_find_glyph((uint8_t)*p);
-        const int advance = get_glyph_adv_width((uint8_t)*p);
-        right = max(right, pen + (glyph
-            ? max(advance, (int)glyph->glyph_offset_width + glyph->glyph_width)
-            : advance));
-        pen += advance;
-    }
-    return right;
-}
 }
 
 void reader_footer_overlay(FASTEPD& display, const char* text,
@@ -71,7 +61,8 @@ void reader_footer_overlay(FASTEPD& display, const char* text,
     if (!text) text = "";
     if (strlen(text) >= sizeof(last_text)) return;
     const FontIndexHeader* header = utf8font_header();
-    const int font_h = header ? header->glyph_height : 100;
+    const int ascii_h = utf8font_footer_ascii_height();
+    const int font_h = ascii_h ? ascii_h : (header ? header->glyph_height : 100);
     FooterCanvas canvas;
     canvas.logical_w = display.width();
     canvas.logical_h = display.height();
@@ -85,9 +76,10 @@ void reader_footer_overlay(FASTEPD& display, const char* text,
     int left = center, right = center;
     const char* labels[] = {"SHIFT", "saving", text, previous};
     for (const char* label : labels) {
-        const int start = center - utf8font_measure_text(label) / 2;
+        const int width = utf8font_measure_footer_text(label);
+        const int start = center - width / 2;
         left = min(left, start);
-        right = max(right, start + label_ink_width(label));
+        right = max(right, start + width);
     }
     const int text_y = canvas.logical_h - font_h - 20;
     // One-pixel cleanup margin, plus the full descender area down to the edge.
@@ -114,9 +106,10 @@ void reader_footer_overlay(FASTEPD& display, const char* text,
     for (int pass = 0; pass < 2 && rendered; ++pass) {
         canvas.erasing = pass == 0;
         const char* label = canvas.erasing ? previous : text;
-        int pen = center - utf8font_measure_text(label) / 2;
+        int pen = center - utf8font_measure_footer_text(label) / 2;
         for (const char* p = label; *p; ++p) {
-            const int advance = utf8font_draw_glyph((uint8_t)*p, pen, text_y, footer_pixel);
+            const int advance = utf8font_draw_footer_glyph((uint8_t)*p, pen, text_y,
+                                                          font_h, footer_pixel);
             if (!advance) { rendered = false; break; }
             pen += advance;
         }
@@ -137,4 +130,69 @@ void reader_footer_overlay(FASTEPD& display, const char* text,
         }
     }
     free(canvas.pixels);
+}
+
+namespace {
+uint8_t* alarm_saved = nullptr;
+int alarm_x, alarm_y, alarm_w, alarm_h;
+}
+void reader_alarm_footer_discard() { free(alarm_saved); alarm_saved=nullptr; }
+bool reader_alarm_footer_restore(FASTEPD& display) {
+    if (!alarm_saved) return true;
+    if (display.partialUpdateRegion(alarm_saved,alarm_x,alarm_y,alarm_w,alarm_h,false,nullptr)!=BBEP_SUCCESS) return false;
+    reader_alarm_footer_discard();
+    return true;
+}
+
+bool reader_alarm_footer_overlay(FASTEPD& display, const char* battery,
+                                 const char* alarm, const char* clock, bool shift) {
+    FooterCanvas canvas;
+    canvas.logical_w=display.width(); canvas.logical_h=display.height();
+    canvas.rotation=display.getRotation(); canvas.inverted=true;
+    const int text_y=canvas.logical_h-102;
+    const FontIndexHeader* header = utf8font_header();
+    const int line_height = utf8font_footer_height(header ? header->glyph_height : 100);
+    int x0=0, y0=text_y, x1=canvas.logical_w-1, y1=canvas.logical_h-1;
+    canvas.native(x0,y0); canvas.native(x1,y1);
+    canvas.x=min(x0,x1); canvas.y=min(y0,y1);
+    canvas.w=abs(x1-x0)+1; canvas.h=abs(y1-y0)+1;
+    const size_t size=size_t((canvas.w+7)/8)*canvas.h;
+    canvas.pixels=(uint8_t*)ps_malloc(size*2);
+    if(!canvas.pixels)return false;
+    memset(canvas.pixels,0,size);canvas.mask=canvas.pixels+size;memset(canvas.mask,255,size);
+    if (!alarm_saved) {
+        const uint8_t* visible=display.visibleBuffer();
+        if(!visible){free(canvas.pixels);return false;}
+        alarm_saved=(uint8_t*)ps_malloc(size);
+        if(!alarm_saved){free(canvas.pixels);return false;}
+        memset(alarm_saved,255,size);
+        const int native_width=(canvas.rotation==90||canvas.rotation==270)?canvas.logical_h:canvas.logical_w;
+        for(int y=0;y<canvas.h;++y)for(int x=0;x<canvas.w;++x){
+            const int nx=canvas.x+x,ny=canvas.y+y;
+            if(!(visible[ny*(native_width/8)+nx/8]&(0x80>>(nx&7))))
+                alarm_saved[y*((canvas.w+7)/8)+x/8]&=~(0x80>>(x&7));
+        }
+        alarm_x=canvas.x;alarm_y=canvas.y;alarm_w=canvas.w;alarm_h=canvas.h;
+    }
+    drawing=&canvas;
+    const char* labels[]={battery,alarm,clock,shift?"SHIFT":""};
+    const int positions[]={5,(canvas.logical_w-utf8font_measure_footer_text(alarm))/2,
+        canvas.logical_w-utf8font_measure_footer_text(clock)-5,
+        canvas.logical_w*3/4-utf8font_measure_footer_text("SHIFT")/2};
+    bool ok=true;
+    for(int i=0;i<4;++i){
+        int pen=positions[i];
+        for(const char* p=labels[i];*p;){
+            const uint8_t len=utf8_char_length((uint8_t)*p);
+            if(!len){ok=false;break;}
+            const int advance=utf8font_draw_footer_glyph(decode_utf8_to_codepoint(p,len),
+                                                         pen,text_y,line_height,footer_pixel);
+            if(!advance){ok=false;break;}
+            pen+=advance;p+=len;
+        }
+    }
+    drawing=nullptr;
+    if(ok)ok=display.partialUpdateRegion(canvas.pixels,canvas.x,canvas.y,canvas.w,canvas.h,false,canvas.mask)==BBEP_SUCCESS;
+    free(canvas.pixels);
+    return ok;
 }

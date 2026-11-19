@@ -14,6 +14,7 @@ from PIL import Image, ImageDraw
 ROOT = Path(__file__).resolve().parents[2]
 HERE = Path(__file__).resolve().parent
 OUT = HERE / "output"
+PANELS = {"ED115OC1": (2070, 2760), "ED103TC2": (1404, 1872)}
 
 
 def source(name):
@@ -57,7 +58,8 @@ def generate():
         "configure_layout screen_w screen_h col_gap card_x card_y slot_count tab_strip_right tab_width tab_left tab_center tab_strip_bottom fit_ellipsis draw_cover_name draw_add_file_card draw_tabs draw_back_row format_opened_ago draw_footer draw_focus draw_page_4bpp",
         'void draw_cover(const BookEntry& b,int x,int y){draw_cover_name(b,x,y);g_disp->drawRect(x,y,kCoverW,kCoverH,0);}')
     s = source("app_gallery")
-    code += module("app_gallery", between(s,"struct GalleryEntry", "void configure_layout()"),
+    code += module("app_gallery", between(s,"struct GalleryEntry", "void configure_layout()") +
+        between(s,"constexpr int kMinColumnGap", "int thumb_w()"),
         "configure_layout screen_w screen_h mode thumbnail_mode columns rows per_page thumb_w thumb_h title_h col_gap row_step card_x card_y total_pages fit_ellipsis draw_footer draw_header draw_folder draw_text_page selection_bounds draw_selection")
     s = source("app_launcher")
     code += module("app_launcher", between(s,"static FASTEPD*", "static int launcher_item_height"),
@@ -69,15 +71,15 @@ def generate():
     code += module("app_reader_menu", between(s,"static FASTEPD*", "// 左侧光标"),
         "bar_x bar_w list_text_x bar_y draw_bar format_size fit_text_ellipsis scr_w scr_h scr_buf render_list menu_reader_init menu_reader_total_pages")
     s = source("app_settings")
-    globals_ = between(s,"enum View", "FASTEPD* g_disp") + 'FASTEPD* g_disp=nullptr; bool g_wifi_enabled=true;\n'
+    globals_ = between(s,"enum View", "FASTEPD* g_disp") + 'FASTEPD* g_disp=nullptr;\n'
+    globals_ += between(s,"bool g_transfer_prefer_hotspot", "int g_x")
     globals_ += between(s,"int g_x", "void release_daily_records()")
-    globals_ += between(s,"ReaderFooterRightMode g_footer_right", "bool g_wifi_debug_pending")
+    globals_ += between(s,"ReaderFooterRightMode g_footer_right", "const char* title()")
     code += module("app_settings", globals_,
-        "format_duration format_reading_day title item_count item_text row_stride rows_per_page row_y network_content_left network_content_right bar_w bar_x choice_panel choice_parent panel_x panel_top selection_bar_x selection_y draw_bar draw_binding_qr draw_wrapped_text draw_wrapped_row render",
-        'void draw_qr_text(const char*,int x,int y,int m){g_disp->drawRect(x-4*m,y-4*m,33*m,33*m,0);}')
+        "format_duration format_reading_day title item_count item_text row_stride rows_per_page row_y update_portal_log portal_top portal_bottom portal_divider_y portal_divider_inset bar_w bar_x choice_panel choice_parent panel_x panel_top selection_bar_x selection_y draw_bar partial_logical_x draw_network_qr draw_wrapped_text draw_wrapped_row draw_network_log draw_network_qr_panel draw_portal_steps render refresh_wifi_area")
     s = source("app_file_set")
     code += module("app_file_set", between(s,"enum Item", "void render_confirm_panel();"),
-        "screen_w screen_h bar_x bar_w item_y info_left info_top info_bottom thumbnail_frame_left thumbnail_frame_top thumbnail_frame_width thumbnail_frame_height confirm_top is_epub draw_bar fit_text_ellipsis measure_text_safe draw_footer draw_wrapped_text draw_labeled_value render_menu_items render_menu render_thumbnail render_info_panel render_confirm_panel file_set_init",
+        "screen_w screen_h bar_x bar_w item_y info_left info_top info_bottom thumbnail_frame_left thumbnail_frame_top thumbnail_frame_width thumbnail_frame_height confirm_right confirm_top is_epub draw_bar draw_footer draw_wrapped_text draw_labeled_value render_menu_items render_menu render_thumbnail render_info_panel render_confirm_panel file_set_init",
         'constexpr int kThumbnailFrame=2;')
     s = source("app_image_set")
     globals_ = between(s,"enum View", "void configure_layout()")
@@ -104,44 +106,70 @@ def main():
     qr_obj = OUT / "qrcode.o"
     subprocess.run(["gcc", "-std=c99", "-O1", "-I" + str(qr_dir), "-c", str(qr_dir / "qrcode.c"), "-o", str(qr_obj)], check=True)
     subprocess.run(["g++", "-std=c++17", "-O1", "-Isrc", "-Itool/ui_simulator", "-I" + str(qr_dir), str(cpp), str(qr_obj), "-o", str(exe)], cwd=ROOT, check=True)
-    result = subprocess.run([str(exe), str(Path(args.font_dir).resolve()), str(OUT)], cwd=ROOT)
-    previews = []
-    for pgm in sorted(OUT.glob("*.pgm")):
-        im = Image.open(pgm).convert("RGB")
-        im.save(pgm.with_suffix(".png"))
-        im.thumbnail((280, 374))
-        tile = Image.new("RGB", (300, 410), "#dddddd")
-        tile.paste(im, ((300-im.width)//2, 28))
-        ImageDraw.Draw(tile).text((8, 6), pgm.stem, fill="black")
-        previews.append(tile)
-    for group in range(0, len(previews), 12):
-        tiles = previews[group:group+12]
-        sheet = Image.new("RGB", (1200, 410*((len(tiles)+3)//4)), "white")
-        for i,tile in enumerate(tiles): sheet.paste(tile, ((i%4)*300,(i//4)*410))
-        sheet.save(OUT / f"contact-{group//12+1}.png")
-    settings = ["设置首页", "网络传输", "系统设置", "联网", "阅读器设置", "阅读统计", "阅读详情",
+    font_dir = Path(args.font_dir).resolve()
+    panel_scenes = [render_panel(exe, font_dir, panel, size)
+                    for panel, size in PANELS.items()]
+    assert all(scenes == panel_scenes[0] for scenes in panel_scenes), "Panel scene sets differ"
+    settings = ["设置首页", "本地连接", "系统设置", "联网", "阅读器设置", "阅读统计", "阅读详情",
                 "页脚右侧选项", "页脚中间选项", "字体选择", "图库设置", "图库显示类型",
-                "图库灰阶类型", "图库图片大小", "文件夹设置", "其他设置", "调试"]
+                "图库灰阶类型", "图库图片大小", "文件夹设置", "其他设置", "高级", "账号", "取消绑定",
+                "阅读记录与同步", "同步阅读记录", "灰阶测试", "定时息屏", "传书与同步",
+                "Wi-Fi 与账号", "设备与云端", "闹钟与休眠", "封面同步", "封面图片",
+                "手机端定时配置", "存储清理"]
     titles = {"launcher": "主菜单", "bookshelf": "书架 · 长文字封面", "bounded-name": "长名称边界测试",
               "file-browser-shift": "文件浏览器 · 长路径与 SHIFT", "file-info": "文件信息",
               "file-confirm-6": "清除截图确认", "file-confirm-7": "完全删除确认", "loading": "加载提示 · 长名称",
-              "loading-contrast": "加载提示 · 深浅底图反色"}
+              "loading-contrast": "加载提示 · 深浅底图反色", "loading-sync": "加载提示 · 阅读同步",
+              "sync-advanced": "高级同步", "transfer-starting": "本地连接启动",
+              "transfer-hotspot-ready": "热点网页就绪", "transfer-hotspot-interrupted": "热点传输中断",
+              "network-log-full": "同步日志 · 写满一页", "network-log-next": "同步日志 · 清页后继续",
+              "transfer-log-full": "本地连接 · 写满一页", "transfer-log-next": "本地连接 · 清页后继续",
+              "wifi-connecting": "Wi-Fi 正在连接", "wifi-timeout": "Wi-Fi 连接超时",
+              "sleep-timeout": "息屏时长", "sleep-timeout-paused": "息屏时长 · 已暂停",
+              "reader-sleep": "定时设置", "reader-sleep-paused": "定时设置 · 已暂停"}
     titles.update({f"gallery-{i}": f"图库 · {name}" for i, name in enumerate(["文字", "小图", "大图"])})
     titles.update({f"reader-menu-{i}": name for i, name in enumerate(["阅读菜单", "书签", "书签操作", "目录"])})
     titles.update({f"image-settings-{i}": f"图片设置 · {name}" for i, name in enumerate(["主列表", "角度", "灰阶", "大小", "抖动", "删除"])})
     titles.update({f"settings-{i}": name for i, name in enumerate(settings)})
-    manifest = [{"id": key, "title": title} for key, title in titles.items()]
+    titles.update({f"storage-confirm-{i}": f"存储清理确认 {i}" for i in range(1, 4)})
+    manifest = [{"id": key, "title": titles.get(key, key)} for key in panel_scenes[0]]
     viewer = (HERE / "viewer.html").read_text(encoding="utf-8")
-    (OUT / "index.html").write_text(viewer.replace("__SCENES__", json.dumps(manifest, ensure_ascii=False)), encoding="utf-8")
-    print(f"Rendered {len(previews)} screens to {OUT}")
+    viewer = viewer.replace("__SCENES__", json.dumps(manifest, ensure_ascii=False))
+    viewer = viewer.replace("__PANELS__", json.dumps(PANELS))
+    (OUT / "index.html").write_text(viewer, encoding="utf-8")
+
+
+def render_panel(exe, font_dir, panel, size):
+    out = OUT / panel
+    out.mkdir(exist_ok=True)
+    print(f"{panel} ({size[0]} × {size[1]})", flush=True)
+    subprocess.run([str(exe), str(font_dir), str(out), *map(str, size)], cwd=ROOT, check=True)
     clipped = []
-    for row in (OUT / "text-trace.tsv").read_text(encoding="utf-8").splitlines():
+    for row in (out / "text-trace.tsv").read_text(encoding="utf-8").splitlines():
         cells = row.split("\t")
         if len(cells) == 8 and cells[6] == "1" and int(cells[5]) > int(cells[3]) - int(cells[1]):
             clipped.append(row)
     print(f"Unexpected single-line clipping: {len(clipped)}")
     assert not clipped, "\n".join(clipped)
-    result.check_returncode()
+    frames = (out / "frames.txt").read_text(encoding="utf-8").splitlines()
+    scenes = [frame.split("-", 1)[1] for frame in frames if frame.startswith("60-")]
+    assert scenes and len(set(scenes)) == len(scenes), f"{panel}: invalid scene list"
+    assert set(frames) == {f"{font}-{scene}" for font in (60, 80) for scene in scenes}
+    for group in range(0, len(frames), 12):
+        batch = frames[group:group+12]
+        sheet = Image.new("RGB", (1200, 410*((len(batch)+3)//4)), "#dddddd")
+        draw = ImageDraw.Draw(sheet)
+        for i, frame in enumerate(batch):
+            x, y = (i % 4)*300, (i // 4)*410
+            with Image.open(out / f"{frame}.pgm") as im:
+                assert im.size == size, f"{panel}: {frame} has size {im.size}"
+                im.save(out / f"{frame}.png")
+                im.thumbnail((280, 374))
+                sheet.paste(im, (x+(300-im.width)//2, y+28))
+            draw.text((x+8, y+6), frame, fill="black")
+        sheet.save(out / f"contact-{group//12+1}.png")
+    print(f"Rendered {len(frames)} screens to {out}")
+    return scenes
 
 
 if __name__ == "__main__":

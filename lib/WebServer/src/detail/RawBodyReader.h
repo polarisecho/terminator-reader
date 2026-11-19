@@ -4,12 +4,17 @@
 
 // Read only this request's remaining body, in bulk. Timeout measures lack of
 // progress, not total upload duration. Clock/pause are injectable for host tests.
-template<class Client, class Deliver, class Clock, class Pause>
+struct RawBodyContinue {
+    bool operator()() const { return true; }
+};
+
+template<class Client, class Deliver, class Clock, class Pause, class Continue = RawBodyContinue>
 bool readRawBody(Client& client, size_t remaining, uint8_t* buffer,
                  size_t capacity, uint32_t timeout, Deliver deliver,
-                 Clock now, Pause pause) {
+                 Clock now, Pause pause, Continue keep_reading = {}) {
     uint32_t lastProgress = now();
     while (remaining) {
+        if (!keep_reading()) return false;
         const int available = client.available();
         if (available > 0) {
             size_t count = remaining < capacity ? remaining : capacity;

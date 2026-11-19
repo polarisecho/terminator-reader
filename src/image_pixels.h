@@ -28,6 +28,7 @@ inline uint8_t image_fs_quantize(const int16_t* gray_levels,
 // Coordinates are composed once, before entering any per-pixel loops.
 struct ImageNativeWriter {
   uint8_t* buffer = nullptr;
+  int clip_width = 0, clip_height = 0;
   int pitch = 0, x0 = 0, y0 = 0, dx = 0, dy = 0, row_dx = 0, row_dy = 0;
 
   static void packed_row(uint8_t* dst, int x, int direction,
@@ -54,6 +55,15 @@ struct ImageNativeWriter {
   // Source rows are already quantized in their original FS scan order.
   // Transposing a small strip here makes sideways output contiguous too.
   void write(int first_y, const uint8_t* rows, int width, int count) const {
+    if (clip_width > 0) {
+      for(int y=0;y<count;++y)for(int x=0;x<width;++x){
+        const int nx=x0+x*dx+(first_y+y)*row_dx,ny=y0+x*dy+(first_y+y)*row_dy;
+        if(nx<0||ny<0||nx>=clip_width||ny>=clip_height)continue;
+        uint8_t& cell=buffer[ny*pitch+nx/2];const uint8_t c=rows[y*width+x];
+        cell=(nx&1)?(uint8_t)((cell&0xf0)|c):(uint8_t)((cell&0x0f)|(c<<4));
+      }
+      return;
+    }
     if (dy == 0) {
       for (int y = 0; y < count; ++y)
         packed_row(buffer + (y0 + (first_y + y) * row_dy) * pitch,

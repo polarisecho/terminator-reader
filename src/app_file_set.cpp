@@ -10,6 +10,7 @@
 #include "sysmode.h"
 #include "thumbnail_cache.h"
 #include "utf8font.h"
+#include "ui_text.h"
 #include "ui_layout.h"
 
 #include <Arduino.h>
@@ -82,6 +83,7 @@ int thumbnail_frame_width() {
 }
 int thumbnail_frame_height() { return thumbnail_frame_width() * 4 / 3; }
 constexpr int kThumbnailFrame = 2;
+int confirm_right() { return g_ui.compact() ? g_right : info_left() - 30; }
 // After the last normal menu row, leave two empty rows before the popup.
 int confirm_top() {
     // Compact confirmations replace only the action list. Keep the grayscale
@@ -156,55 +158,8 @@ void refresh_bar() {
     g_previous = g_selected;
 }
 
-void fit_text_ellipsis(const char* source, char* out, size_t out_size,
-                       int max_width) {
-    if (!out || out_size == 0) return;
-    out[0] = 0;
-    if (!source || max_width <= 0) return;
-    if (utf8font_measure_text(source) <= max_width) {
-        strncpy(out, source, out_size - 1);
-        out[out_size - 1] = 0;
-        return;
-    }
-    static const char dots[] = "...";
-    const int dots_width = utf8font_measure_text(dots);
-    const char* p = source;
-    size_t used = 0;
-    int width = 0;
-    while (*p) {
-        const uint8_t len = utf8_char_length((uint8_t)*p);
-        if (len == 0) { ++p; continue; }
-        int advance = get_glyph_adv_width(decode_utf8_to_codepoint(p, len));
-        if (width + advance + dots_width > max_width ||
-            used + len + sizeof(dots) > out_size) break;
-        memcpy(out + used, p, len);
-        used += len;
-        width += advance;
-        p += len;
-    }
-    out[used] = 0;
-    if (used + sizeof(dots) <= out_size)
-        memcpy(out + used, dots, sizeof(dots));
-}
-
-int measure_text_safe(const char* text) {
-    if (!text) return 0;
-    int width = 0;
-    const char* p = text;
-    while (*p) {
-        const uint8_t len = utf8_char_length((uint8_t)*p);
-        if (len == 0) { ++p; continue; }
-        const uint16_t cp = decode_utf8_to_codepoint(p, len);
-        int advance = get_glyph_adv_width(cp);
-        if (advance <= 0 && cp < 0x80) advance = max(1, g_line_h / 2);
-        if (advance > 0) width += advance;
-        p += len;
-    }
-    return width;
-}
-
 void draw_footer(const char* center) {
-    const int y = screen_h() - g_line_h - 2;
+    const int y = screen_h() - utf8font_footer_height(g_line_h) - 2;
     const int mv = sysmode_read_battery_mv();
     char battery[16], time_text[16];
     sysmode_format_footer_battery(battery, sizeof(battery), mv);
@@ -212,22 +167,19 @@ void draw_footer(const char* center) {
     const bool warning = sysmode_begin_footer_warning(*g_disp, y, mv);
     sysmode_draw_footer_text(*g_disp, warning, battery, 5, y,
                              screen_w() - 5, g_line_h);
-    const int tw = measure_text_safe(time_text);
+    const int tw = utf8font_measure_footer_text(time_text);
     const int time_x = screen_w() - tw - 5;
     if (center && center[0]) {
-        const int battery_width = measure_text_safe(battery);
+        const int battery_width = utf8font_measure_footer_text(battery);
         const int gap = max(1, g_line_h / 2);
-        // Use the same measured edge + gap rule on both sides. Unknown ASCII
-        // glyphs (notably '%' in some fonts) receive a half-line fallback in
-        // measure_text_safe(), so no oversized fixed battery slot is needed.
         const int battery_right = 5 + battery_width;
         const int available_left = battery_right + gap;
         const int available_right = time_x - gap;
         const int available_width = available_right - available_left;
         if (available_width > 0) {
             char clipped[256];
-            fit_text_ellipsis(center, clipped, sizeof(clipped), available_width);
-            const int width = utf8font_measure_text(clipped);
+            ui_fit_text(center, clipped, sizeof(clipped), available_width, true);
+            const int width = utf8font_measure_footer_text(clipped);
             int center_x = (screen_w() - width) / 2;
             if (center_x < available_left) center_x = available_left;
             if (center_x + width > available_right)
@@ -256,7 +208,7 @@ int draw_wrapped_text(const char* text, int x, int y, int right,
         }
         const uint8_t len = utf8_char_length((uint8_t)*p);
         if (len == 0) { ++p; continue; }
-        const uint16_t cp = decode_utf8_to_codepoint(p, len);
+        const uint32_t cp = decode_utf8_to_codepoint(p, len);
         int advance = get_glyph_adv_width(cp);
         if (cp == 0x20) advance = g_line_h / 2;
         if (advance > 0 && cur_x + advance > right && cur_x > x) {
@@ -446,7 +398,7 @@ void refresh_confirm_panel(bool visible, int previous = -1) {
     t2_btn_capture_begin();
     g_disp->setMode(BB_MODE_1BPP);
     const int left = bar_x();
-    const int right = g_ui.compact() ? g_right : info_left() - 50;
+    const int right = confirm_right();
     const int top = confirm_top();
     const int bottom = min(screen_h() - 2 * g_line_h,
                            top + 3 * g_line_h + 50);
@@ -479,7 +431,7 @@ void refresh_confirm_panel(bool visible, int previous = -1) {
 void render_confirm_panel() {
     const int left = bar_x();
     const int top = confirm_top();
-    const int right = g_ui.compact() ? g_right : info_left() - 50;
+    const int right = confirm_right();
     const int bottom = min(screen_h() - 2 * g_line_h,
                            top + 3 * g_line_h + 50);
     for (int inset = 0; inset < 5; ++inset)
@@ -566,11 +518,11 @@ bool remove_tree(const char* path, const char* allowed_root) {
 bool delete_cache() {
     if (!g_book_id[0]) return false;
     char path[544];
-    snprintf(path, sizeof(path), "/sdcard/temp/reader/%s", g_book_id);
-    const bool first = remove_tree(path, "/sdcard/temp/reader");
+    snprintf(path, sizeof(path), "%s/%s", reader_storage_cache_root(), g_book_id);
+    const bool first = remove_tree(path, reader_storage_cache_root());
     // Rendered JPG/PNG caches mirror a source already under /sdcard/temp.
-    snprintf(path, sizeof(path), "/sdcard/temp/temp/reader/%s", g_book_id);
-    const bool second = remove_tree(path, "/sdcard/temp/temp/reader");
+    snprintf(path, sizeof(path), "%s/%s", reader_storage_render_cache_root(), g_book_id);
+    const bool second = remove_tree(path, reader_storage_render_cache_root());
     Serial.printf("file-set: delete cache id=%s main=%d render=%d\n",
                   g_book_id, first ? 1 : 0, second ? 1 : 0);
     return first || second;
@@ -586,10 +538,10 @@ bool prepare_thumbnail() {
     if (!is_epub() || !g_book_id[0]) return false;
     if (thumbnail_failure_cached(g_book_id)) return false;
     if (!ensure_dir("/sdcard/temp") ||
-        !ensure_dir("/sdcard/temp/reader")) return false;
+        !ensure_dir(reader_storage_cache_root())) return false;
     char cache_dir[544];
     const int dir_n = snprintf(cache_dir, sizeof(cache_dir),
-                               "/sdcard/temp/reader/%s", g_book_id);
+                               "%s/%s", reader_storage_cache_root(), g_book_id);
     if (dir_n <= 0 || (size_t)dir_n >= sizeof(cache_dir) ||
         !ensure_dir(cache_dir)) return false;
     char stem[544];
@@ -639,6 +591,7 @@ bool move_to(const char* folder) {
         return false;
     }
     const bool ok = rename(g_path, target) == 0;
+    if (ok && !reader_storage_is_secondary()) reader_storage_invalidate_shelf_index();
     Serial.printf("file-set: move %s -> %s status=%s\n", g_path, target,
                   ok ? "ok" : "fail");
     return ok;
@@ -655,6 +608,7 @@ bool complete_delete() {
         remove_tree(state_dir, state_root);
     }
     const bool ok = remove(g_path) == 0;
+    if (ok && !reader_storage_is_secondary()) reader_storage_invalidate_shelf_index();
     Serial.printf("file-set: complete delete %s status=%s\n", g_path,
                   ok ? "ok" : "fail");
     return ok;
@@ -696,6 +650,8 @@ bool file_set_open(const char* full_path) {
     refresh_full();
     return true;
 }
+
+void file_set_refresh() { if (g_disp) refresh_full(); }
 
 void file_set_close() {
     g_path[0] = g_name[0] = g_book_id[0] = 0;

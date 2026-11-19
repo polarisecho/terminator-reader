@@ -1,3 +1,4 @@
+#include "reader_storage.h"
 #include "app_reader_epub.h"
 
 #include "app_reader_txt.h"
@@ -21,7 +22,7 @@
 namespace {
 
 constexpr uint32_t EPUB_CACHE_MAGIC = 0x31435045U; // "EPC1"
-constexpr uint16_t EPUB_CACHE_VERSION = 15;
+constexpr uint16_t EPUB_CACHE_VERSION = 20;
 constexpr uint32_t EPUB_CHAPTER_MAGIC = 0x31504843U; // "CHP1"
 constexpr uint32_t EPUB_TOC_MAGIC = 0x31434f54U; // "TOC1"
 constexpr uint32_t EPUB_IMAGE_MAGIC = 0x31474d49U; // "IMG1"
@@ -123,7 +124,11 @@ struct CssRule {
     uint8_t decoration_style;
     uint16_t specificity;
     uint16_t order;
-    uint8_t properties;
+    uint16_t properties;
+    uint8_t font_mask;
+    uint8_t font_flags;
+    uint8_t font_inherit;
+    uint8_t font_important;
     uint32_t stylesheet_hash;
 };
 
@@ -139,6 +144,7 @@ struct DecorationContext {
     char tag[20];
     uint32_t start_offset;
     uint8_t flags;
+    uint8_t font_mask;
 };
 
 struct NoteDef {
@@ -262,8 +268,9 @@ void clear_build_styles() {
     g_heading_start = UINT32_MAX;
 }
 
-bool append_decoration_span(uint32_t start, uint32_t end, uint8_t flags) {
-    if (end <= start || !flags) return true;
+bool append_decoration_span(uint32_t start, uint32_t end, uint8_t flags,
+                            uint8_t font_mask, uint8_t depth) {
+    if (end <= start || (!flags && !font_mask)) return true;
     if (g_build_decoration_count == g_build_decoration_capacity) {
         const int next = g_build_decoration_capacity
             ? g_build_decoration_capacity * 2 : 64;
@@ -282,7 +289,9 @@ bool append_decoration_span(uint32_t start, uint32_t end, uint8_t flags) {
     span.start_offset = start;
     span.end_offset = end;
     span.flags = flags;
-    memset(span.reserved, 0, sizeof(span.reserved));
+    span.font_mask = font_mask;
+    span.depth = depth;
+    span.reserved = 0;
     return true;
 }
 
@@ -403,7 +412,10 @@ bool resolve_resource_path(const char* opf_path, const char* href,
                            char* output, size_t output_size) {
     char combined[768];
     const char* slash = strrchr(opf_path, '/');
-    const int base_len = slash ? (int)(slash - opf_path + 1) : 0;
+    // Fragment/query-only references retain the current document, not its folder.
+    const int base_len = !href[0] || href[0] == '#' || href[0] == '?'
+        ? (int)strlen(opf_path)
+        : (slash ? (int)(slash - opf_path + 1) : 0);
     if (snprintf(combined, sizeof(combined), "%.*s%s", base_len, opf_path,
                  href) >= (int)sizeof(combined)) return false;
     char* fragment = strpbrk(combined, "#?");
@@ -438,7 +450,7 @@ bool resolve_resource_path(const char* opf_path, const char* href,
     return used != 0;
 }
 
-enum : uint8_t {
+enum : uint16_t {
     CSS_TEXT_INDENT = 1,
     CSS_MARGIN_LEFT = 2,
     CSS_PADDING_LEFT = 4,
@@ -446,6 +458,7 @@ enum : uint8_t {
     CSS_DECORATION_STYLE = 16,
     CSS_IMAGE_INLINE = 32,
     CSS_IMAGE_BLOCK = 64,
+    CSS_FONT = 128,
 };
 
 void clear_css_rules() {
@@ -537,6 +550,38 @@ void parse_css_declarations(const char* begin, const char* end,
         text[vn] = 0;
         char* important = strcasestr(text, "!important");
         if (important) *important = 0;
+        if (strcmp(property, "font-weight") == 0 ||
+            strcmp(property, "font-style") == 0) {
+            char* token = text;
+            while (isspace((unsigned char)*token)) ++token;
+            size_t n = strlen(token);
+            while (n && isspace((unsigned char)token[n-1])) token[--n] = 0;
+            for (char* q = token; *q; ++q) *q = (char)tolower((unsigned char)*q);
+            const uint8_t bit = strcmp(property, "font-weight") == 0
+                ? READER_DECORATION_BOLD : READER_DECORATION_ITALIC;
+            bool valid = true, enabled = false, inherit = false;
+            if (!strcmp(token, "inherit") || !strcmp(token, "unset")) inherit = true;
+            else if (!strcmp(token, "normal") || !strcmp(token, "initial")) {}
+            else if (bit == READER_DECORATION_BOLD) {
+                if (!strcmp(token, "bold")) enabled = true;
+                else {
+                    char* stop = nullptr;
+                    const long weight = strtol(token, &stop, 10);
+                    valid = stop != token && !*stop && weight >= 1 && weight <= 1000;
+                    enabled = weight >= 600;
+                }
+            } else if (!strcmp(token, "italic") || !strcmp(token, "oblique")) enabled = true;
+            else valid = false;
+            if (valid && (important || !(rule->font_important & bit))) {
+                rule->properties |= CSS_FONT;
+                rule->font_mask |= bit;
+                rule->font_flags = (rule->font_flags & ~bit) | (enabled ? bit : 0);
+                rule->font_inherit = (rule->font_inherit & ~bit) | (inherit ? bit : 0);
+                rule->font_important = (rule->font_important & ~bit) | (important ? bit : 0);
+            }
+            p = value_end + (value_end < end);
+            continue;
+        }
         const bool decoration_shorthand =
             strcmp(property, "text-decoration") == 0;
         if (decoration_shorthand ||
@@ -1634,15 +1679,34 @@ void map_toc_anchor(const TextWriter* writer, const char* id) {
 }
 
 uint8_t decoration_flags_for_element(const char* name, const char* tag,
-                                     const char* tag_end) {
+                                     const char* tag_end, uint8_t* font_mask) {
     uint8_t flags = 0;
     if (strcmp(name, "u") == 0 || strcmp(name, "ins") == 0)
         flags |= READER_DECORATION_UNDERLINE;
     else if (strcmp(name, "s") == 0 || strcmp(name, "strike") == 0 ||
              strcmp(name, "del") == 0)
         flags |= READER_DECORATION_STRIKE;
+    if (strcmp(name, "b") == 0 || strcmp(name, "strong") == 0)
+        flags |= READER_DECORATION_BOLD;
+    if (strcmp(name, "i") == 0 || strcmp(name, "em") == 0)
+        flags |= READER_DECORATION_ITALIC;
     if (strcmp(name, "mark") == 0)
         flags |= READER_DECORATION_HIGHLIGHT;
+
+    *font_mask = flags & (READER_DECORATION_BOLD | READER_DECORATION_ITALIC);
+    int font_priority[2] = {-1, -1};
+    auto apply_font = [&](const CssRule& rule, int specificity) {
+        const uint8_t bits[] = {READER_DECORATION_BOLD, READER_DECORATION_ITALIC};
+        for (int k = 0; k < 2; ++k) {
+            const uint8_t bit = bits[k];
+            if (!(rule.font_mask & bit)) continue;
+            const int priority = ((rule.font_important & bit) ? 1000000 : 0) + specificity;
+            if (priority < font_priority[k]) continue;
+            font_priority[k] = priority;
+            flags = (flags & ~bit) | (rule.font_flags & bit);
+            *font_mask = (*font_mask & ~bit) | ((rule.font_inherit & bit) ? 0 : bit);
+        }
+    };
 
     char classes[160] = {};
     char element_id[96] = {};
@@ -1665,6 +1729,7 @@ uint8_t decoration_flags_for_element(const char* name, const char* tag,
         if (!css_stylesheet_active(rule.stylesheet_hash) ||
             !css_selector_matches(rule.selector, name, classes, element_id))
             continue;
+        apply_font(rule, rule.specificity);
         if ((rule.properties & CSS_DECORATION_LINE) &&
             ((int)rule.specificity > best_line_specificity ||
              ((int)rule.specificity == best_line_specificity &&
@@ -1687,19 +1752,21 @@ uint8_t decoration_flags_for_element(const char* name, const char* tag,
         parse_css_declarations(inline_style,
                                inline_style + strlen(inline_style),
                                &inline_rule);
+        apply_font(inline_rule, 100000);
         if (inline_rule.properties & CSS_DECORATION_LINE)
             line = inline_rule.decoration_line;
         if (inline_rule.properties & CSS_DECORATION_STYLE)
             style = inline_rule.decoration_style;
     }
-    flags &= READER_DECORATION_HIGHLIGHT;
+    flags &= READER_DECORATION_HIGHLIGHT | READER_DECORATION_BOLD |
+             READER_DECORATION_ITALIC;
     flags |= line;
     if (line & READER_DECORATION_UNDERLINE) flags |= style;
     return flags;
 }
 
 void open_decoration(const TextWriter* writer, const char* name,
-                     uint8_t flags) {
+                     uint8_t flags, uint8_t font_mask) {
     // Keep undecorated elements too, so nested equal-name tags (for example
     // a normal span inside a highlighted span) close the correct range.
     if (!writer || g_decoration_depth >= 64) return;
@@ -1708,6 +1775,7 @@ void open_decoration(const TextWriter* writer, const char* name,
     strncpy(item.tag, name, sizeof(item.tag) - 1);
     item.start_offset = g_style_output_base + writer_position(writer);
     item.flags = flags;
+    item.font_mask = font_mask;
 }
 
 void close_decoration(const TextWriter* writer, const char* name) {
@@ -1717,7 +1785,8 @@ void close_decoration(const TextWriter* writer, const char* name) {
         if (strcmp(item.tag, name) != 0) continue;
         append_decoration_span(
             item.start_offset,
-            g_style_output_base + writer_position(writer), item.flags);
+            g_style_output_base + writer_position(writer), item.flags,
+            item.font_mask, (uint8_t)(i + 1));
         memmove(&g_decoration_stack[i], &g_decoration_stack[i + 1],
                 (size_t)(g_decoration_depth - i - 1) *
                     sizeof(DecorationContext));
@@ -1859,9 +1928,11 @@ void handle_tag(TextWriter* writer, char* tag, int* skip_depth) {
     if (*skip_depth == 0) {
         if (closing)
             close_decoration(writer, name);
-        else if (!self_closing)
-            open_decoration(writer, name,
-                            decoration_flags_for_element(name, tag, tag_end));
+        else if (!self_closing) {
+            uint8_t font_mask = 0;
+            const uint8_t flags = decoration_flags_for_element(name, tag, tag_end, &font_mask);
+            open_decoration(writer, name, flags, font_mask);
+        }
     }
     const bool heading = name[0] == 'h' && name[1] >= '1' &&
                          name[1] <= '6' && name[2] == 0;
@@ -2299,6 +2370,22 @@ bool leading_note_id(const char* begin, const char* end,
     return false;
 }
 
+bool note_collection_starts_near_body(const char* html, const char* target) {
+    const char* body = strcasestr(html, "<body");
+    const char* p = body ? strchr(body, '>') : html;
+    if (!p || p >= target) return false;
+    if (body) ++p;
+    size_t visible = 0;
+    bool in_tag = false;
+    for (; p < target; ++p) {
+        if (*p == '<') in_tag = true;
+        else if (*p == '>') in_tag = false;
+        else if (!in_tag && !isspace((unsigned char)*p) && ++visible > 200)
+            return false;
+    }
+    return true;
+}
+
 void collect_cross_notes_from_html(const char* resource_path,
                                    const char* html) {
     // First collect EPUB 3/ARIA semantic targets. This covers same-file and
@@ -2427,7 +2514,8 @@ void collect_cross_notes_from_html(const char* resource_path,
                                              sizeof(id));
                 if (has_id)
                     add_cross_note(resource_path, id, tag_end + 1, close,
-                                   semantic_collection);
+                                   semantic_collection &&
+                                   note_collection_starts_near_body(html, p));
                 p = close + strlen(closing);
                 continue;
             }
@@ -2634,10 +2722,17 @@ void resolve_note_links() {
                     *hash = 0;
                     const int before = g_cross_note_count;
                     if (add_cross_note(resource, body.body.id, body.body.text,
-                                       body.body.text + body.body.length, false, true) &&
-                        g_cross_note_count > before) {
-                        g_cross_notes[before].hide_offset = body.block_offset;
-                        ++added;
+                                       body.body.text + body.body.length, false, true)) {
+                        // The semantic/publisher collector may already own this
+                        // note. A verified reciprocal pair must still hide its
+                        // original paragraph after inserting the inline record.
+                        for (int n = 0; n < g_cross_note_count; ++n) {
+                            if (strcasecmp(g_cross_notes[n].key, body.key) == 0) {
+                                g_cross_notes[n].hide_offset = body.block_offset;
+                                break;
+                            }
+                        }
+                        if (g_cross_note_count > before) ++added;
                     }
                 }
                 break;
@@ -3019,10 +3114,11 @@ bool append_xhtml_text(const char* input_path, FILE* output) {
         g_heading_start = UINT32_MAX;
     }
     for (int i = 0; i < g_decoration_depth; ++i) {
-        if (g_decoration_stack[i].flags)
+        if (g_decoration_stack[i].flags || g_decoration_stack[i].font_mask)
             append_decoration_span(g_decoration_stack[i].start_offset,
                                    document_end,
-                                   g_decoration_stack[i].flags);
+                                   g_decoration_stack[i].flags,
+                                   g_decoration_stack[i].font_mask, (uint8_t)(i + 1));
     }
     g_decoration_depth = 0;
     free(input_buffer);
@@ -3853,7 +3949,7 @@ bool reader_epub_open(const char* epub_path) {
         return false;
     }
     char cache_dir[512], meta_path[512], index_path[512];
-    snprintf(cache_dir, sizeof(cache_dir), "/sdcard/temp/reader/%s/epub",
+    snprintf(cache_dir, sizeof(cache_dir), "%s/%s/epub", reader_storage_cache_root(),
              g_storage_id);
     strncpy(g_epub_source_path, epub_path, sizeof(g_epub_source_path) - 1);
     g_epub_source_path[sizeof(g_epub_source_path) - 1] = 0;
@@ -3868,7 +3964,7 @@ bool reader_epub_open(const char* epub_path) {
     snprintf(g_image_path, sizeof(g_image_path), "%s/images.bin", cache_dir);
     snprintf(g_style_path, sizeof(g_style_path), "%s/styles.bin", cache_dir);
     snprintf(index_path, sizeof(index_path),
-             "/sdcard/temp/reader/%s/pages.idx", g_storage_id);
+             "%s/%s/pages.idx", reader_storage_cache_root(), g_storage_id);
     if (!mkdir_p(cache_dir)) return false;
 
     struct stat cached_text = {};
@@ -3921,8 +4017,10 @@ bool reader_epub_open(const char* epub_path) {
     reader_txt_set_style_spans(g_style_entries, g_style_count);
     reader_txt_set_decoration_spans(g_decoration_entries,
                                     g_decoration_count);
-    if (
-        !reader_txt_open(g_cache_text_path)) {
+    // Pagination must see the same image dimensions as the drawing pass.
+    reader_txt_set_inline_image_callbacks(draw_epub_inline_image,
+                                          size_epub_inline_image);
+    if (!reader_txt_open(g_cache_text_path)) {
         reader_epub_close();
         return false;
     }
@@ -3955,8 +4053,7 @@ bool reader_epub_open(const char* epub_path) {
     }
     reader_txt_set_external_page_callbacks(is_epub_image_page,
                                            draw_epub_image_page);
-    reader_txt_set_inline_image_callbacks(draw_epub_inline_image,
-                                          size_epub_inline_image);
+
 
     // A new book opens on its cover. Persistent restoration happens in the
     // document layer after the disposable caches have been loaded.

@@ -433,53 +433,41 @@ void bbepSetPixelFast2Clr_270(void *pb, int x, int y, unsigned char ucColor)
 
 int bbepSetPixel16Clr(void *pb, int x, int y, unsigned char ucColor)
 {
-    int i = 0;
-    int iPitch;
-    uint8_t u8, u8Mask = 0xf0;
     FASTEPDSTATE *pBBEP = (FASTEPDSTATE *)pb;
     
     // only available for local buffer operations
     if (!pBBEP) return BBEP_ERROR_BAD_PARAMETER;
     
-    iPitch = pBBEP->native_width >> 1;
-    
     if (x < 0 || x >= pBBEP->width || y < 0 || y >= pBBEP->height) { // off the screen
         pBBEP->last_error = BBEP_ERROR_BAD_PARAMETER;
         return BBEP_ERROR_BAD_PARAMETER;
     }
+    // Match the bitmap/image buffer and the rotation-specific fast writers:
+    // native even x is the high nibble, native odd x is the low nibble.
+    // In particular, 90-degree rotation pairs logical y, not logical x.
+    int native_x = x, native_y = y;
     switch (pBBEP->rotation) {
         case 0:
-            i = (x >> 1) + (y * iPitch);
-            if (x & 1) {
-                u8Mask >>= 4;
-                ucColor <<= 4;
-            }
             break;
         case 90:
-            i = (y >> 1) + ((pBBEP->width - 1 - x) * iPitch);
-            if (x & 1) {
-                u8Mask >>= 4;
-                ucColor <<= 4;
-            }
+            native_x = y;
+            native_y = pBBEP->width - 1 - x;
             break;
         case 180:
-            i = ((pBBEP->width - 1 - x) >> 1) + ((pBBEP->height - 1 - y) * iPitch);
-            if (!(x & 1)) {
-                u8Mask >>= 4;
-                ucColor <<= 4;
-            }
+            native_x = pBBEP->width - 1 - x;
+            native_y = pBBEP->height - 1 - y;
             break;
         case 270:
-            i = ((pBBEP->height - 1 - y) >> 1) + (x * iPitch);
-            if (!(y & 1)) {
-                u8Mask >>= 4;
-                ucColor <<= 4;
-            }
+            native_x = pBBEP->height - 1 - y;
+            native_y = x;
             break;
     }
-    u8 = pBBEP->pCurrent[i];
-    u8 = (u8 & u8Mask) | ucColor;
-    pBBEP->pCurrent[i] = u8;
+    const int index = native_y * (pBBEP->native_width >> 1) + (native_x >> 1);
+    const uint8_t value = ucColor & 15;
+    const uint8_t previous = pBBEP->pCurrent[index];
+    pBBEP->pCurrent[index] = (native_x & 1)
+        ? (uint8_t)((previous & 0xf0) | value)
+        : (uint8_t)((previous & 0x0f) | (value << 4));
     return BBEP_SUCCESS;
 } /* bbepSetPixel16Clr() */
 

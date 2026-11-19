@@ -80,6 +80,14 @@ static void writers() {
       assert(actual == expected);
     }
 }
+static void clipped_writers(){
+ for(int dx: {-1,1})for(int dy: {-1,1}){
+  std::vector<uint8_t> actual(12,0xa5),expected=actual,source(49);for(int i=0;i<49;++i)source[i]=i%16;
+  ImageNativeWriter w;w.buffer=actual.data();w.pitch=3;w.clip_width=5;w.clip_height=4;w.x0=dx>0?-2:6;w.y0=dy>0?-2:5;w.dx=dx;w.row_dy=dy;
+  for(int y=0;y<7;++y)for(int x=0;x<7;++x){int nx=w.x0+x*dx,ny=w.y0+y*dy;if(nx<0||ny<0||nx>=5||ny>=4)continue;auto& b=expected[ny*3+nx/2];b=nx%2?(b&240)|source[y*7+x]:(b&15)|(source[y*7+x]<<4);}
+  w.write(0,source.data(),7,7);assert(actual==expected);
+ }
+}
 static uint8_t old_gray(uint16_t p) {
   return uint8_t((((p >> 11) & 31) * 77 + 15) / 31 +
     (((p >> 5) & 63) * 150 + 31) / 63 + ((p & 31) * 28 + 15) / 31);
@@ -109,6 +117,6 @@ static void png_rows() {
     }
 }
 int main() {
-  dither(); writers(); png_rows();
+  dither(); writers(); clipped_writers(); png_rows();
   puts("pixels: exact FS, 19600 rotation/edge/tile cases and PNGdec format/alpha equivalence passed");
 }

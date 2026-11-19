@@ -7,6 +7,7 @@
 #include "FastEPD.h"
 #include "img.h"
 #include "loading_ui.h"
+#include "reader_cloud.h"
 #include "reader_storage.h"
 #include "sysmode.h"
 #include "thumbnail_cache.h"
@@ -179,6 +180,10 @@ int compare_books(const void* a, const void* b) {
 
 bool scan_tab() {
     g_count = 0;
+    const bool index_primary = !g_secondary && g_tab == 1 &&
+        !reader_cloud_busy() && !reader_cloud_conflict_pending();
+    bool index_complete = index_primary;
+    if (index_primary) reader_storage_begin_shelf_index();
     ensure_dir(g_secondary ? "/sdcard/Books2" : "/sdcard/Books");
     ensure_dir(tab_folder(g_tab));
     DIR* dir = opendir(tab_folder(g_tab));
@@ -187,7 +192,10 @@ bool scan_tab() {
         if (entry->d_name[0] == '.') continue;
         bool epub = false;
         if (!supported_name(entry->d_name, &epub)) continue;
-        if (g_count == g_capacity && !grow_books()) break;
+        if (g_count == g_capacity && !grow_books()) {
+            index_complete = false;
+            break;
+        }
         BookEntry& book = g_books[g_count];
         memset(&book, 0, sizeof(book));
         const int n = snprintf(book.path, sizeof(book.path), "%s/%s",
@@ -197,7 +205,12 @@ bool scan_tab() {
         if (stat(book.path, &st) != 0 || !S_ISREG(st.st_mode)) continue;
         display_name(entry->d_name, book.name, sizeof(book.name));
         uint64_t numeric = 0;
-        if (!reader_storage_book_id(book.path, &numeric, book.id)) continue;
+        if (!reader_storage_book_id(book.path, &numeric, book.id)) {
+            index_complete = false;
+            continue;
+        }
+        if (index_complete && !reader_storage_add_shelf_book(numeric, entry->d_name))
+            index_complete = false;
         book.open_order = reader_storage_open_order_load(book.id);
         book.opened_at = reader_storage_open_time_load(book.id);
         if (!book.opened_at) {
@@ -226,6 +239,7 @@ bool scan_tab() {
         delay(0);
     }
     closedir(dir);
+    if (index_complete) reader_storage_finish_shelf_index();
     if (g_count > 1)
         qsort(g_books, g_count, sizeof(BookEntry), compare_books);
     if (g_selected > g_count) g_selected = g_count;
@@ -268,9 +282,9 @@ bool prepare_cover(const BookEntry& book, char* out, size_t out_size) {
     if (!book.epub || !book.id[0]) return false;
     if (thumbnail_failure_cached(book.id)) return false;
     ensure_dir("/sdcard/temp");
-    ensure_dir("/sdcard/temp/reader");
+    ensure_dir(reader_storage_cache_root());
     char dir[544];
-    snprintf(dir, sizeof(dir), "/sdcard/temp/reader/%s", book.id);
+    snprintf(dir, sizeof(dir), "%s/%s", reader_storage_cache_root(), book.id);
     if (!ensure_dir(dir)) return false;
     char stem[544];
     snprintf(stem, sizeof(stem), "%s/shelf-cover-%dx%d", dir,
@@ -289,7 +303,7 @@ bool prepare_cover(const BookEntry& book, char* out, size_t out_size) {
 }
 
 void cover_ready_path(const BookEntry& book, char* out, size_t out_size) {
-    snprintf(out, out_size, "/sdcard/temp/reader/%s/shelf-cover.ready",
+    snprintf(out, out_size, "%s/%s/shelf-cover.ready", reader_storage_cache_root(),
              book.id);
 }
 
@@ -509,11 +523,11 @@ void draw_footer() {
     const bool warning = sysmode_begin_footer_warning(*g_disp, y, mv);
     sysmode_draw_footer_text(*g_disp, warning, battery, 5, y,
                              screen_w() - 5, 100);
-    const int page_w = utf8font_measure_text(page);
+    const int page_w = utf8font_measure_footer_text(page);
     sysmode_draw_footer_text(*g_disp, warning, page,
                              (screen_w() - page_w) / 2, y,
                              screen_w() - 5, 100);
-    const int time_w = utf8font_measure_text(time_text);
+    const int time_w = utf8font_measure_footer_text(time_text);
     sysmode_draw_footer_text(*g_disp, warning, time_text,
                              screen_w() - time_w - 5, y,
                              screen_w() - 5, 100);

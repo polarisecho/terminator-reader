@@ -16,8 +16,14 @@
 #include "app_launcher.h"
 #include "app_reader_txt_set.h"
 #include "app_settings.h"
+#include "local_network.h"
+#include "sleep_timeout.h"
 #include "loading_ui.h"
 #include "reader_storage.h"
+#include "reader_alarm.h"
+#include "reader_cloud.h"
+#include "reader_cover_log.h"
+#include "boot_cover.h"
 #include "epub_metadata.h"
 #include "sd.h"
 using std::min;
@@ -25,6 +31,8 @@ using std::max;
 constexpr int BB_MODE_1BPP=1, BB_MODE_4BPP=3, BBEP_BLACK=0, BBEP_WHITE=15;
 constexpr int BBEP_SUCCESS=0, CLEAR_FAST=0;
 inline void* ps_malloc(size_t n) { return malloc(n); }
+inline const uint8_t* vectorfont_reader_glyph(uint32_t, int) { return nullptr; }
+inline void vectorfont_close() {}
 struct { template<class... T> void printf(T...) {} void println(const char*) {} } Serial;
 inline float radians(float degrees) { return degrees * 3.14159265f / 180; }
 static std::string capture_update_path;
@@ -90,15 +98,35 @@ inline void sysmode_format_footer_battery(char* s,size_t n,int){snprintf(s,n,"4.
 inline void sysmode_format_rtc_time(char* s,size_t n){snprintf(s,n,"23:59");}
 inline bool sysmode_begin_footer_warning(FASTEPD&,int,int){return false;}
 inline bool sysmode_rtc_needs_sync(){return false;}
+inline bool sysmode_keep_boot_cover(){return true;}
+inline ReaderAlarmConfig reader_alarm_config(){return {1,420,true,true,1,{{420,true}}};}
+inline bool reader_alarm_local_enabled(){return true;}
+inline bool reader_cloud_busy(){return false;}
+inline bool reader_cloud_bound(){return true;}
+inline uint32_t reader_cloud_user_id(){return 1;}
+inline const char* reader_cloud_message(){return "同步完成";}
+inline const char* reader_cloud_conflict_title(){return "";}
+inline bool reader_cloud_conflict_is_batch(){return false;}
+inline size_t reader_cloud_report_count(){return 0;}
+inline bool reader_cloud_report_item(size_t,ReaderCloudBookResult*){return false;}
+static ReaderCoverLog host_cloud_log;
+inline ReaderCoverLog& reader_cloud_cover_log(){return host_cloud_log;}
+inline bool reader_storage_book_receipt(uint32_t,const char*,ReaderBookReceipt*){return false;}
+inline int boot_cover_image_count(bool){return 0;}
+inline bool boot_cover_image_options(bool,int,bool&,bool&){return false;}
 inline uint64_t sysmode_rtc_timestamp(){return 1800000000;}
-inline void sysmode_draw_footer_text(FASTEPD& d,bool,const char* t,int x,int y,int r,int lh){
-    utf8font_drawSentance_buf(t,x,y,r,lh,d.currentBuffer(),d.width(),d.height());
+inline void sysmode_draw_footer_text(FASTEPD& d,bool warning,const char* t,int x,int y,int r,int lh){
+    utf8font_draw_footer_line(t,x,y,r,lh,d.currentBuffer(),d.width(),d.height(),warning);
 }
 static bool host_shift=false;
 inline bool app_is_shift(){return host_shift;}
 inline void t2_btn_capture_begin(){} inline void t2_btn_capture_end(){} inline void t2_btn_capture_poll(){}
 inline void loading_ui_poll(){}
-inline bool power_auto_sleep_enabled(){return true;}
+static bool host_auto_sleep=true;
+static uint8_t host_sleep_minutes=10;
+inline bool power_auto_sleep_enabled(){return host_auto_sleep;}
+inline uint8_t power_sleep_timeout_minutes(){return host_sleep_minutes;}
+inline uint64_t reader_storage_book_updated(const char*){return 0;}
 inline uint64_t reader_storage_total_time_load(){return 36000000;}
 inline int reader_document_current_page(){return 12344;}
 inline int reader_document_total_pages(){return 99999;}
@@ -128,10 +156,12 @@ inline bool app_settings_gallery_show_filename(){return true;}
 int host_gallery_mode=0;
 inline int app_settings_gallery_display_type(){return host_gallery_mode;}
 inline bool localtime_r(const time_t* t,tm* out){auto p=localtime(t);if(!p)return false;*out=*p;return true;}
-using String=std::string;
-struct IPAddress { std::string toString()const{return "192.168.100.200";} IPAddress(int,int,int,int){} };
-struct { String SSID(){return "Very-long-WIFI-name-for-testing";} IPAddress localIP(){return {0,0,0,0};} } WiFi;
-inline bool station_connected(){return true;}
+namespace local_network {
+static Status preview_status{true,true,false,false,true,TransferStage::Waiting,
+                             ConnectionAttempt::Idle,"192.168.100.200",
+                             "Very-long-WIFI-name-for-testing",0,true,false};
+inline Status status(){return preview_status;}
+}
 
 // Only the rendering entry points are wrapped; metrics and pixels come from
 // the firmware renderer and the local .fdx/.fnt files.

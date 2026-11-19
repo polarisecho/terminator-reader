@@ -2,24 +2,26 @@
 #include "btn.h"
 #include "app_reader.h"
 #include "reader_document.h"
+#include "reader_cloud.h"
+#include "network_time.h"
 #include "sysmode.h"
+#include "sleep_timeout.h"
 #include <Arduino.h>
+#include <Preferences.h>
 #include <driver/gpio.h>
 #include <esp_sleep.h>
+#include <esp_system.h>
 
 namespace {
 
 constexpr gpio_num_t PCA9535_INT_GPIO = GPIO_NUM_1;
 constexpr uint32_t IDLE_SLEEP_MS = 10000;
-constexpr uint8_t TEST_DEEP_SLEEP_MINUTES = 1;
-// Keep the completed RTC/deep-sleep path compiled but dormant until the two
-// open-drain interrupt nets have external pull-ups fitted.
-constexpr bool TEST_ENABLE_DEEP_SLEEP = false;
-constexpr bool TEST_BYPASS_LIGHT_SLEEP = false;
 
 bool g_initialized = false;
 bool g_immediate_sleep = false;
+bool g_shutdown_requested = false;
 bool g_auto_sleep_enabled = true;
+uint8_t g_sleep_timeout_minutes = DEFAULT_SLEEP_TIMEOUT_MINUTES;
 uint32_t g_last_activity_ms = 0;
 bool g_deep_timer_armed = false;
 bool g_reader_paused_for_sleep = false;
@@ -35,16 +37,87 @@ void cancel_deep_timer() {
     g_deep_timer_armed = false;
 }
 
+void abort_deep_sleep() {
+    resume_reader_after_sleep();
+    app_restore_after_cancelled_sleep();
+    power_note_activity();
+}
+
+bool settle_wake_inputs(uint8_t& port0, uint8_t& port1,
+                        uint8_t& changed0, uint8_t& changed1,
+                        uint32_t minimum_ms) {
+    // PCA9535 has no per-input interrupt mask. TPS PG/nINT and SD-CD share
+    // /INT with the RTC/buttons, so all input transitions must settle first.
+    const uint32_t started = millis();
+    uint32_t stable_since = started;
+    port0 = t2_pca9535_read_port0();
+    port1 = t2_pca9535_read_port1();
+    changed0 = changed1 = 0;
+    while ((uint32_t)(millis() - started) < 1500) {
+        delay(5);
+        const uint8_t next0 = t2_pca9535_read_port0();
+        const uint8_t next1 = t2_pca9535_read_port1();
+        const uint8_t delta0 = (next0 ^ port0) & 0x11; // TPS PG, nINT
+        const uint8_t delta1 = (next1 ^ port1) & 0xfc; // buttons, RTC, SD-CD
+        changed0 |= delta0;
+        changed1 |= delta1;
+        port0 = next0;
+        port1 = next1;
+        if (((port1 >> 2) & 0x0f) != 0x0f || t2_btn_capture_pending()) return false;
+        if (delta0 || delta1 || !(port1 & 0x40) ||
+            digitalRead((uint8_t)PCA9535_INT_GPIO) == LOW)
+            stable_since = millis();
+        if ((uint32_t)(millis() - started) >= minimum_ms &&
+            (uint32_t)(millis() - stable_since) >= 100) return true;
+    }
+    return false;
+}
+
 void enter_deep_sleep() {
-    cancel_deep_timer();
-    if (g_reader_paused_for_sleep && reader_document_is_open())
-        reader_document_save_progress();
+    sysmode_alarm_poll();
+    // Verify the actual registers, not just our armed flag.
+    sysmode_rtc_timer_cancel();
+    g_deep_timer_armed = false;
+    if (!sysmode_rtc_timer_stopped()) {
+        power_note_activity();
+        return;
+    }
+    // A visible page remains reading time throughout light sleep. Pause only
+    // when it is actually replaced by the shutdown screen.
+    if (app_is_reader_mode() && reader_document_is_open()) {
+        reader_document_set_reading_active(false);
+        g_reader_paused_for_sleep = true;
+    }
+    if (reader_document_is_open()) {
+        // Normal close saves statistics and may request automatic upload.
+        // The closed book must never be resumed by cloud power_note_activity().
+        if (!app_close_book_for_sleep()) {
+            abort_deep_sleep();
+            return;
+        }
+        g_reader_paused_for_sleep = false;
+    }
+    const uint32_t sync_started = millis();
+    while (reader_cloud_pending()) {
+        network_time_poll();
+        reader_cloud_poll();
+        sysmode_alarm_poll();
+        t2_btn_capture_poll();
+        const uint8_t keys = t2_pca9535_read_port1();
+        if (((keys >> 2) & 0x0f) != 0x0f || t2_btn_capture_pending() ||
+            (uint32_t)(millis() - sync_started) >= 60000) {
+            // Keep SD mounted on user input or timeout. Any in-flight request
+            // continues under the normal app loop; no worker is cut off.
+            abort_deep_sleep();
+            return;
+        }
+        delay(10);
+    }
 
     LED_OFF;
     if (!sysmode_show_deep_sleep_screen()) {
-        Serial.println("sleep-test: deep-sleep screen refresh failed; staying awake");
-        resume_reader_after_sleep();
-        g_last_activity_ms = millis();
+        Serial.println("sleep: shutdown screen/power-down failed; staying awake");
+        abort_deep_sleep();
         return;
     }
 
@@ -53,19 +126,15 @@ void enter_deep_sleep() {
     // acknowledge both banks after the display shutdown has fully settled.
     uint8_t port0 = 0xff;
     uint8_t port1 = 0xff;
-    for (int i = 0; i < 3; ++i) {
-        port0 = t2_pca9535_read_port0();
-        port1 = t2_pca9535_read_port1();
-        delay(5);
-    }
-
+    uint8_t changed0 = 0, changed1 = 0;
+    const bool settled = settle_wake_inputs(port0, port1, changed0, changed1, 300);
     const int int_level = digitalRead((uint8_t)PCA9535_INT_GPIO);
-    Serial.printf("sleep-test: final PCA P0=0x%02X P1=0x%02X ESP_INT=%d\n",
+    Serial.printf("sleep: final PCA P0=0x%02X P1=0x%02X ESP_INT=%d\n",
                   port0, port1, int_level);
-    if (int_level == LOW) {
-        Serial.println("sleep-test: PCA INT still low; refusing immediate-wake deep sleep");
-        resume_reader_after_sleep();
-        g_last_activity_ms = millis();
+    if (!settled || int_level == LOW || !(port1 & (1U << 6)) ||
+        t2_btn_capture_pending() || !sysmode_rtc_timer_stopped()) {
+        Serial.println("sleep: interrupt/button active; cancelling deep sleep");
+        abort_deep_sleep();
         return;
     }
 
@@ -74,9 +143,31 @@ void enter_deep_sleep() {
         esp_sleep_enable_ext1_wakeup(wake_mask, ESP_EXT1_WAKEUP_ANY_LOW);
     // Light sleep retains external RAM; deep sleep is a cold-boot path and
     // must not keep the flash/PSRAM supply domain forced on.
-    esp_sleep_pd_config(ESP_PD_DOMAIN_VDDSDIO, ESP_PD_OPTION_AUTO);
-    Serial.printf("sleep: entering deep sleep after RTC countdown wake_cfg=%d\n",
-                  (int)wake_err);
+    const esp_err_t ram_err =
+        esp_sleep_pd_config(ESP_PD_DOMAIN_VDDSDIO, ESP_PD_OPTION_AUTO);
+    if (wake_err != ESP_OK || ram_err != ESP_OK) {
+        esp_sleep_pd_config(ESP_PD_DOMAIN_VDDSDIO, ESP_PD_OPTION_ON);
+        abort_deep_sleep();
+        Serial.println("sleep: deep-sleep configuration failed; staying awake");
+        return;
+    }
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+    // Commit after every cancellable check: close, unmount, then cut power.
+    if (!sysmode_shutdown_sd_for_deep_sleep()) {
+        Serial.println("sleep: SD power-off readback failed; rebooting to restore SD");
+        Serial.flush();
+        esp_restart();
+        return;
+    }
+    // Clear supply-related PCA changes. Late input takes the cold-boot wake
+    // path; never return to UI rendering with closed SD handles.
+    if (!settle_wake_inputs(port0, port1, changed0, changed1, 100)) {
+        Serial.println("sleep: wake inputs changed after SD shutdown; rebooting");
+        Serial.flush();
+        esp_restart();
+        return;
+    }
+    Serial.println("sleep: entering deep sleep");
     Serial.flush();
     esp_deep_sleep_start();
 }
@@ -84,8 +175,21 @@ void enter_deep_sleep() {
 } // namespace
 
 void power_manager_init() {
+    // Load before the boot screen can sleep; settings UI initializes only
+    // after the first button press. PCF8563 also survives an ESP reset.
+    Preferences prefs;
+    if (prefs.begin("reader", true)) {
+        g_auto_sleep_enabled = prefs.getBool("auto_sleep", true);
+        g_sleep_timeout_minutes = normalize_sleep_timeout(
+            prefs.getUChar("sleep_minutes", DEFAULT_SLEEP_TIMEOUT_MINUTES));
+        prefs.end();
+    }
+    sysmode_rtc_timer_cancel();
+    t2_pca9535_read_port0();
+    t2_pca9535_read_port1();
 #if !READER_ENABLE_LIGHT_SLEEP
     g_initialized = false;
+    g_shutdown_requested = false;
     g_immediate_sleep = false;
     g_last_activity_ms = millis();
     return;
@@ -104,18 +208,12 @@ void power_manager_init() {
     const esp_err_t ram_err =
         esp_sleep_pd_config(ESP_PD_DOMAIN_VDDSDIO, ESP_PD_OPTION_ON);
 
+    g_shutdown_requested = false;
     g_initialized = (wake_err == ESP_OK && ram_err == ESP_OK);
     g_last_activity_ms = millis();
     g_immediate_sleep = false;
     g_deep_timer_armed = false;
     g_reader_paused_for_sleep = false;
-    if (!TEST_ENABLE_DEEP_SLEEP) {
-        // PCF8563 survives an ESP reset, so explicitly stop a countdown left
-        // by the diagnostic firmware while the feature is compiled dormant.
-        sysmode_rtc_timer_cancel();
-        t2_pca9535_read_port0();
-        t2_pca9535_read_port1();
-    }
 
     if (!g_initialized)
         Serial.printf("sleep: init failed ext1=%d vddsdio=%d\n",
@@ -154,35 +252,36 @@ void power_set_auto_sleep_enabled(bool enabled) {
 
 bool power_auto_sleep_enabled() { return g_auto_sleep_enabled; }
 
+void power_set_sleep_timeout_minutes(uint8_t minutes) {
+    g_sleep_timeout_minutes = normalize_sleep_timeout(minutes);
+    power_note_activity();
+}
+
+uint8_t power_sleep_timeout_minutes() { return g_sleep_timeout_minutes; }
+
+void power_request_deep_sleep() { g_shutdown_requested = true; }
+
 bool power_manager_poll() {
+    if (g_shutdown_requested) {
+        // Let the selecting key release before arming the active-low wake pin.
+        if (((t2_pca9535_read_port1() >> 2) & 15) != 15 || t2_btn_capture_pending()) return false;
+        g_shutdown_requested = false;
+        enter_deep_sleep();
+        return false;
+    }
 #if !READER_ENABLE_LIGHT_SLEEP
     return false;
 #endif
     if (!g_initialized || !g_auto_sleep_enabled) return false;
 
-    if (TEST_BYPASS_LIGHT_SLEEP && g_deep_timer_armed) {
-        const uint8_t rtc_flags = sysmode_rtc_interrupt_flags();
-        if (rtc_flags & 0x04) {
-            const uint8_t port1 = t2_pca9535_read_port1();
-            Serial.printf("sleep-test: TF observed awake flags=0x%02X "
-                          "P1=0x%02X ESP_INT=%d\n",
-                          rtc_flags, port1,
-                          digitalRead((uint8_t)PCA9535_INT_GPIO));
-            enter_deep_sleep();
-        } else if (rtc_flags & 0x08) {
-            Serial.printf("sleep-test: AF observed awake flags=0x%02X\n",
-                          rtc_flags);
-            cancel_deep_timer();
-            resume_reader_after_sleep();
-            g_last_activity_ms = millis();
-            return true;
-        }
-        return false;
-    }
-
     const uint32_t now = millis();
     const bool idle_due = (uint32_t)(now - g_last_activity_ms) >= IDLE_SLEEP_MS;
     if (!g_immediate_sleep && !idle_due) return false;
+
+    if (sysmode_rtc_interrupt_flags() & 0x08) {
+        sysmode_alarm_poll();
+        return true;
+    }
 
     // Panel power-down changes inputs on port 0, while the buttons and RTC are
     // on port 1. Both banks share the PCA9535 /INT output, so acknowledge both
@@ -190,7 +289,7 @@ bool power_manager_poll() {
     // a button is held; otherwise the active-low wake source would wake at once.
     t2_pca9535_read_port0();
     const uint8_t port1_before_sleep = t2_pca9535_read_port1();
-    if (((port1_before_sleep >> 2) & 0x0f) != 0x0f) {
+    if (((port1_before_sleep >> 2) & 0x0f) != 0x0f || t2_btn_capture_pending()) {
         power_note_activity();
         return false;
     }
@@ -201,23 +300,8 @@ bool power_manager_poll() {
     }
 
     const bool deep_timeout_allowed =
-        TEST_ENABLE_DEEP_SLEEP && app_deep_sleep_timeout_allowed();
-    if (deep_timeout_allowed && !g_deep_timer_armed) {
-        if (app_is_reader_mode() && reader_document_is_open()) {
-            reader_document_set_reading_active(false);
-            g_reader_paused_for_sleep = true;
-        }
-        g_deep_timer_armed =
-            sysmode_rtc_timer_arm_minutes(TEST_DEEP_SLEEP_MINUTES);
-        if (!g_deep_timer_armed)
-            Serial.println("sleep: failed to arm PCF8563 countdown");
-        else if (TEST_BYPASS_LIGHT_SLEEP)
-            Serial.printf("sleep-test: light sleep bypassed; PCF8563 "
-                          "countdown armed for %u minute\n",
-                          TEST_DEEP_SLEEP_MINUTES);
-        // Arming/clearing the RTC source can itself change PCA9535 P1.6.
-        t2_pca9535_read_port1();
-    } else if (!deep_timeout_allowed) {
+        g_sleep_timeout_minutes != 0 && app_deep_sleep_timeout_allowed();
+    if (!deep_timeout_allowed) {
         cancel_deep_timer();
         resume_reader_after_sleep();
     }
@@ -225,17 +309,10 @@ bool power_manager_poll() {
     g_immediate_sleep = false;
     Serial.flush();
 
-    if (TEST_BYPASS_LIGHT_SLEEP) return false;
-
     while (true) {
-        const esp_err_t err = esp_light_sleep_start();
-        if (err != ESP_OK) {
-            Serial.printf("sleep: light sleep failed err=%d\n", (int)err);
-            cancel_deep_timer();
-            resume_reader_after_sleep();
-            return false;
-        }
-
+        const bool had_notice=sysmode_alarm_pending();
+        sysmode_alarm_poll();
+        if(had_notice!=sysmode_alarm_pending()) return true;
         // Read PCF status before acknowledging the cascaded PCA interrupt.
         const uint8_t rtc_flags = sysmode_rtc_interrupt_flags();
         // A transition on either PCA9535 bank may have caused this wake. Read
@@ -243,27 +320,69 @@ bool power_manager_poll() {
         // and make esp_light_sleep_start() return immediately forever.
         t2_pca9535_read_port0();
         const uint8_t port1 = t2_pca9535_read_port1();
-        const bool button_down = ((port1 >> 2) & 0x0f) != 0x0f;
-
-        if (g_deep_timer_armed && (rtc_flags & 0x04)) {
-            enter_deep_sleep();
-            return false; // esp_deep_sleep_start() normally never returns.
-        }
+        const bool button_down = ((port1 >> 2) & 0x0f) != 0x0f ||
+                                 t2_btn_capture_pending();
 
         // A button or a future calendar alarm is real activity. Other PCA
         // input changes are allowed to wake electrically but retain the same
         // absolute countdown and immediately return to light sleep.
-        if (button_down || (rtc_flags & 0x08)) {
-            cancel_deep_timer();
-            resume_reader_after_sleep();
-            g_last_activity_ms = millis();
+        if (rtc_flags & 0x08) sysmode_alarm_poll();
+        if (button_down) {
+            power_note_activity();
             return true;
         }
 
+        if (rtc_flags & 0x08) return true; // Refresh footer without resetting inactivity.
+
+        if (deep_timeout_allowed) {
+            const uint32_t remaining = sleep_timeout_remaining_ms(
+                millis(), g_last_activity_ms, g_sleep_timeout_minutes);
+            if (!remaining) {
+                enter_deep_sleep();
+                return false; // Normally a cold boot follows deep sleep.
+            }
+            if (!g_deep_timer_armed || (rtc_flags & 0x04)) {
+                // Minute ticks can wake early. Always use the original
+                // activity deadline; finish its remainder with second ticks.
+                g_deep_timer_armed = sysmode_rtc_timer_arm_seconds(
+                    static_cast<uint16_t>((remaining + 999) / 1000));
+                if (!g_deep_timer_armed) {
+                    sysmode_rtc_timer_cancel();
+                    Serial.println("sleep: failed to arm RTC; retrying after idle");
+                    power_note_activity();
+                    return false;
+                }
+                // Clearing TF changes P1.6. Acknowledge that edge before sleep.
+                const uint8_t after_arm = t2_pca9535_read_port1();
+                if (((after_arm >> 2) & 0x0f) != 0x0f || t2_btn_capture_pending()) {
+                    power_note_activity();
+                    return true;
+                }
+            }
+        }
+
         delay(1);
+        // TF/AF may have arrived between the earlier status read and the PCA
+        // acknowledgement. Read them again before sleeping without another
+        // PCA acknowledgement, so an already-latched RTC event cannot be lost.
+        const uint8_t pending_flags = sysmode_rtc_interrupt_flags();
+        if ((pending_flags & 0x08) || (deep_timeout_allowed && (pending_flags & 0x04)))
+            continue;
         if (digitalRead((uint8_t)PCA9535_INT_GPIO) == LOW) {
-            t2_pca9535_read_port0();
-            t2_pca9535_read_port1();
+            // A newly asserted timer must be consumed before acknowledging
+            // the cascade again. Other stuck inputs must not spin in sleep.
+            if (sysmode_rtc_interrupt_flags() & 0x0c) continue;
+            power_note_activity();
+            return true;
+        }
+        const uint64_t notice_us=sysmode_alarm_notice_remaining_us();
+        if(notice_us) esp_sleep_enable_timer_wakeup(notice_us);
+        else esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_TIMER);
+        const esp_err_t err = esp_light_sleep_start();
+        if (err != ESP_OK) {
+            Serial.printf("sleep: light sleep failed err=%d\n", (int)err);
+            power_note_activity();
+            return false;
         }
     }
 }

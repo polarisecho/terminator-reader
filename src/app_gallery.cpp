@@ -70,14 +70,19 @@ int per_page() {
     if (thumbnail_mode()) return columns() * rows();
     return max(1, (screen_h() - kGridY - kFooterH) / 100);
 }
-int thumb_w() { return g_ui.px(mode() == 1 ? 220 : 500); }
+constexpr int kMinColumnGap = 12;
+int thumb_w() {
+    const int cols = columns();
+    const int available = screen_w() - (cols + 1) * kMinColumnGap;
+    return min(g_ui.px(mode() == 1 ? 220 : 500), available / cols);
+}
 int thumb_h() { return thumb_w() * 4 / 3; }
 int title_h() {
     if (!g_ui.compact()) return mode() == 1 ? 70 : 92;
     return mode() == 1 ? 90 : 100;
 }
 int col_gap() {
-    return max(12, (screen_w() - columns() * thumb_w()) / (columns() + 1));
+    return max(kMinColumnGap, (screen_w() - columns() * thumb_w()) / (columns() + 1));
 }
 int row_step() {
     const int available = screen_h() - kGridY - kFooterH;
@@ -189,11 +194,11 @@ void draw_footer() {
     const bool warning = sysmode_begin_footer_warning(*g_disp, y, mv);
     sysmode_draw_footer_text(*g_disp, warning, battery, 5, y,
                              screen_w() - 5, 100);
-    const int page_w = utf8font_measure_text(page);
+    const int page_w = utf8font_measure_footer_text(page);
     sysmode_draw_footer_text(*g_disp, warning, page,
                              (screen_w() - page_w) / 2, y,
                              screen_w() - 5, 100);
-    const int time_w = utf8font_measure_text(time_text);
+    const int time_w = utf8font_measure_footer_text(time_text);
     sysmode_draw_footer_text(*g_disp, warning, time_text,
                              screen_w() - time_w - 5, y,
                              screen_w() - 5, 100);

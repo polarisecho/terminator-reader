@@ -31,6 +31,10 @@ static void* ps_malloc(size_t bytes) { return test_malloc(bytes); }
 struct { template<class... T> void printf(const char*,T...) {} void println(const char*) {} } Serial;
 constexpr int BBEP_SUCCESS=0;
 class FASTEPD { public: int loadBMP(uint8_t*,int,int,int,int) { return BBEP_SUCCESS; } };
+// These cache tests exercise the bitmap path in isolation. Real fallback
+// rendering is covered by test/vectorfont.
+const uint8_t* vectorfont_reader_glyph(uint32_t, int) { return nullptr; }
+void vectorfont_close() {}
 #define malloc test_malloc
 #define free test_free
 #include "font_under_test.inc"
@@ -43,10 +47,11 @@ static void fixture(int id) {
     const uint32_t end=84;
     auto& slot=g_fonts[id];
     slot.index_size=sizeof(header)+sizeof(glyphs)+sizeof(end);
-    slot.index=static_cast<uint8_t*>(test_malloc(slot.index_size));
-    memcpy(slot.index,&header,sizeof(header));
-    memcpy(slot.index+sizeof(header),glyphs,sizeof(glyphs));
-    memcpy(slot.index+sizeof(header)+sizeof(glyphs),&end,sizeof(end));
+    auto* index=static_cast<uint8_t*>(test_malloc(slot.index_size));
+    slot.index=index;
+    memcpy(index,&header,sizeof(header));
+    memcpy(index+sizeof(header),glyphs,sizeof(glyphs));
+    memcpy(index+sizeof(header)+sizeof(glyphs),&end,sizeof(end));
     slot.data=fopen((test_directory+"/font"+std::to_string(id)+".fnt").c_str(),"w+b"); assert(slot.data);
     std::vector<uint8_t> data(end);
     for(size_t i=0;i<data.size();++i) data[i]=uint8_t(i*37+id*113);
@@ -124,8 +129,115 @@ static void lifetime_checks() {
     }
     utf8font_deinit(); assert(allocations.empty());
 }
+
+static void flash_ascii_checks() {
+    const FontIndexHeader header{0x0300, 94, 80, 4, 9};
+    std::vector<GlyphInfo> glyphs;
+    std::vector<uint8_t> pixels;
+    for (uint16_t cp = 0x21; cp <= 0x7e; ++cp) {
+        glyphs.push_back({cp, (uint32_t)pixels.size(), 2, 0, 0, uint8_t(cp % 8 + 5)});
+        pixels.push_back(0x0f);
+    }
+    static std::vector<uint8_t> flash_index, flash_pixels;
+    flash_pixels = pixels;
+    auto index_bytes = [](FontIndexHeader hdr, const std::vector<GlyphInfo>& records,
+                          uint32_t end) {
+        std::vector<uint8_t> index(sizeof(hdr) + records.size() * sizeof(GlyphInfo) + sizeof(end));
+        memcpy(index.data(), &hdr, sizeof(hdr));
+        memcpy(index.data() + sizeof(hdr), records.data(), records.size() * sizeof(GlyphInfo));
+        memcpy(index.data() + index.size() - sizeof(end), &end, sizeof(end));
+        return index;
+    };
+    flash_index = index_bytes(header, glyphs, pixels.size());
+    assert(!utf8font_register_flash_ascii(UTF8FONT_ASCII_80, flash_index.data(), flash_index.size(),
+        flash_pixels.data(), flash_pixels.size() - 1));
+    assert(utf8font_register_flash_ascii(UTF8FONT_ASCII_80, flash_index.data(), flash_index.size(),
+        flash_pixels.data(), flash_pixels.size()));
+    assert(utf8font_select_font(UTF8FONT_ASCII_80));
+    assert(utf8font_measure_text("A A") == 21 && !utf8font_find_glyph(0x4e2d));
+    uint8_t bitmap = 0;
+    assert(utf8font_read_glyph('A', &bitmap, 1, nullptr) && bitmap == 0x0f);
+
+    FontIndexHeader sd_header = header;
+    ++sd_header.glyph_count;
+    glyphs.push_back({0x4e2d, (uint32_t)pixels.size(), 2, 0, 0, 80});
+    pixels.push_back(0x00);
+    const auto sd_index = index_bytes(sd_header, glyphs, pixels.size());
+    const std::string base = test_directory + "/mixed";
+    auto write = [](const std::string& path, const std::vector<uint8_t>& data) {
+        FILE* file = fopen(path.c_str(), "wb");
+        assert(file && fwrite(data.data(), 1, data.size(), file) == data.size());
+        assert(fclose(file) == 0);
+    };
+    write(base + ".fdx", sd_index);
+    write(base + ".fnt", pixels);
+    assert(utf8font_init((base + ".fdx").c_str(), (base + ".fnt").c_str()));
+    assert(utf8font_font_loaded(UTF8FONT_ASCII_80) && g_fonts[UTF8FONT_BODY].ascii_glyphs);
+    assert(utf8font_measure_text(u8"A 中") == 95);
+    assert(fseek(g_font_data, 0, SEEK_SET) == 0);
+    allocation_calls = 0;
+    std::vector<uint8_t> frame(640, 0xff);
+    mode = 3;
+    utf8font_set_display_rotation(0, 40, 32);
+    assert(render(0, frame.data(), 0, 0, 'A') == 6 && frame[0] == 0x0f);
+    assert(utf8font_read_glyph('A', &bitmap, 1, nullptr) && bitmap == 0x0f);
+    assert(ftell(g_font_data) == 0 && allocation_calls == 0 && g_cache_bytes == 0);
+
+    // Same advances and bearings, different bitmap. Keep the SD font's pixels.
+    utf8font_deinit();
+    pixels['A' - 0x21] = 0xf0;
+    write(base + ".fnt", pixels);
+    assert(utf8font_init((base + ".fdx").c_str(), (base + ".fnt").c_str()));
+    assert(!g_fonts[UTF8FONT_BODY].ascii_glyphs);
+    assert(utf8font_read_glyph('A', &bitmap, 1, nullptr) && bitmap == 0xf0);
+
+    // An older image provides 60px footer ASCII even with an 80px SD font.
+    FontIndexHeader footer_header = header;
+    footer_header.glyph_height = 60;
+    glyphs.pop_back();
+    glyphs['A' - 0x21].advance_width = 11;
+    static std::vector<uint8_t> footer_index, footer_pixels;
+    footer_pixels.assign(flash_pixels.size(), 0x3f);
+    footer_index = index_bytes(footer_header, glyphs, footer_pixels.size());
+    assert(utf8font_register_flash_ascii(UTF8FONT_ASCII_60, footer_index.data(),
+        footer_index.size(), footer_pixels.data(), footer_pixels.size()));
+    assert(utf8font_footer_ascii_height() == 60);
+    assert(utf8font_footer_height(40) == 60);
+    assert(utf8font_measure_footer_text(u8"A中") == 91);
+    assert(utf8font_measure_footer_text("A\xe4\xb8") == 11);
+    assert(utf8font_measure_text(u8"A中") == 86);
+    utf8font_set_display_rotation(0, 128, 96);
+    frame.assign(128 * 96 / 2, 0xff);
+    utf8font_draw_footer_line(u8"A中", 0, 0, 91, 80, frame.data(), 128, 96, false);
+    assert(frame[17 * 64] == 0x3f); // 60px fzyx baseline aligned to the 80px line.
+    assert((frame[5] & 0x0f) == 0 && (frame[6] >> 4) == 0);
+    frame.assign(frame.size(), 0);
+    utf8font_draw_footer_line(u8"A中", 0, 0, 90, 80, frame.data(), 128, 96, true);
+    assert(frame[17 * 64] == 0xc0 && frame[5] == 0 && frame[6] == 0);
+    assert(utf8font_current_font() == UTF8FONT_BODY);
+
+    // A resource image with both sizes prefers the new 72px glyphs.
+    footer_header.glyph_height = 72;
+    glyphs['A' - 0x21].advance_width = 13;
+    static std::vector<uint8_t> index72, pixels72;
+    pixels72.assign(flash_pixels.size(), 0x4f);
+    index72 = index_bytes(footer_header, glyphs, pixels72.size());
+    assert(utf8font_register_flash_ascii(UTF8FONT_ASCII_72, index72.data(),
+        index72.size(), pixels72.data(), pixels72.size()));
+    assert(utf8font_footer_ascii_height() == 72 && utf8font_footer_height(40) == 72);
+    assert(utf8font_measure_footer_text(u8"A中") == 93);
+    frame.assign(frame.size(), 0xff);
+    utf8font_draw_footer_line(u8"A中", 0, 0, 93, 80, frame.data(), 128, 96, false);
+    assert(frame[6 * 64] == 0x4f && frame[17 * 64] == 0xff);
+    assert((frame[6] & 0x0f) == 0 && (frame[7] >> 4) == 0);
+    assert(utf8font_current_font() == UTF8FONT_BODY);
+    utf8font_deinit();
+    assert(allocations.empty());
+}
+
 int main(int argc, char** argv) {
     assert(argc==2); test_directory=argv[1];
     fixture(0); fixture(1); pixel_checks(); lifetime_checks();
+    if (TEST_BORROW) flash_ascii_checks();
     printf("pixels=%llu\n",(unsigned long long)hash_value);
 }

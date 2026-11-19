@@ -2,6 +2,7 @@
 
 #include "FastEPD.h"
 #include "sysmode.h"
+#include "screenshot_timestamps.h"
 
 #include <Arduino.h>
 #include <dirent.h>
@@ -319,9 +320,9 @@ bool page_screenshot_save(FASTEPD& disp, const uint8_t* framebuffer, const char*
         return false;
     }
     const uint32_t started = millis();
-    const bool ok = encode_png4(file, disp, framebuffer) && fflush(file) == 0;
+    bool ok = encode_png4(file, disp, framebuffer) && fflush(file) == 0;
     const long final_size = ftell(file);
-    fclose(file);
+    if (fclose(file) != 0) ok = false;
     if (!ok) {
         remove(path);
         Serial.printf("screenshot: encode failed %s\n", path);
@@ -329,10 +330,8 @@ bool page_screenshot_save(FASTEPD& disp, const uint8_t* framebuffer, const char*
     }
     const uint64_t saved_at = sysmode_rtc_timestamp();
     if (saved_at) {
-        utimbuf times = {};
-        times.actime = times.modtime = static_cast<time_t>(saved_at);
-        if (utime(path, &times) != 0)
-            Serial.printf("screenshot: timestamp failed %s\n", path);
+        if (!screenshot_stamp_saved(path, static_cast<time_t>(saved_at)))
+            Serial.printf("screenshot: file/directory timestamp failed %s\n", path);
     }
     if (out_path && out_path_size) {
         strncpy(out_path, path, out_path_size - 1);

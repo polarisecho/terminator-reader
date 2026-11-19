@@ -76,7 +76,7 @@ static void promote_new_book_index(const char* path) {
     if (!reader_storage_book_id(path, &numeric_id, book_id)) return;
     char index_path[128];
     snprintf(index_path, sizeof(index_path),
-             "/sdcard/temp/reader/%s/pages.idx", book_id);
+             "%s/%s/pages.idx", reader_storage_cache_root(), book_id);
     struct stat st = {};
     const bool missing = stat(index_path, &st) != 0 || !S_ISREG(st.st_mode);
     if (missing)
@@ -211,7 +211,7 @@ static void open_launcher_item_settings(AppLauncherItem item) {
             app_settings_open_section(APP_SETTINGS_FOLDER);
             break;
         case APP_LAUNCHER_NETWORK:
-            app_settings_open_section(APP_SETTINGS_SYSTEM);
+            app_network_transfer_open();
             break;
         case APP_LAUNCHER_SETTINGS:
         default:
@@ -360,6 +360,13 @@ static void save_reader_screenshot() {
     sysmode_show_reader_action_indicator(*g_disp, "");
     Serial.printf("screenshot: result=%s path=%s\n",
                   saved ? "ok" : "failed", saved_path);
+
+    // Screenshot input may have interrupted the next-page render. Once PNG
+    // saving and footer cleanup finish, rebuild only a missing future frame.
+    // Synchronize the release before capture starts, as when leaving SHIFT.
+    g_btn_prev = t2_btnReadAll() & 0x0F;
+    sysmode_sync_button_state(g_btn_prev);
+    reader_document_pre_render();
 }
 
 static void return_from_image() {
@@ -428,12 +435,40 @@ void app_reader_init(FASTEPD& disp) {
 
 AppMode app_get_mode() { return g_mode; }
 
+bool app_close_book_for_sleep() {
+    const bool leaving_reader = g_mode == APP_MODE_READER || g_mode == APP_MODE_BOOK_SET;
+    if (!reader_document_close()) return false;
+    if (g_mode == APP_MODE_BOOK_SET) reader_txt_set_close();
+    if (!leaving_reader) return true;
+    if (g_reader_return_mode == APP_MODE_BOOKSHELF && app_bookshelf_is_secondary()) {
+        return_to_primary_bookshelf();
+    } else {
+        app_set_mode(g_reader_return_mode);
+    }
+    return true;
+}
+
 bool app_deep_sleep_timeout_allowed() {
-    return g_mode != APP_MODE_SET ||
-           !app_settings_blocks_deep_sleep_timeout();
+    return !app_settings_blocks_deep_sleep_timeout();
 }
 
 bool app_is_reader_mode() { return g_mode == APP_MODE_READER; }
+
+void app_restore_after_cancelled_sleep() {
+    if (!g_disp) return; // Boot screen has not entered the application yet.
+    switch (g_mode) {
+        case APP_MODE_LAUNCHER: app_launcher_show(); break;
+        case APP_MODE_MENU: menu_reader_refresh(); break;
+        case APP_MODE_READER: reader_document_show_current(); break;
+        case APP_MODE_BOOK_SET: reader_txt_set_refresh(); break;
+        case APP_MODE_SET: app_settings_refresh(); break;
+        case APP_MODE_IMAGE: render_current_image(); break;
+        case APP_MODE_FILE_SET: file_set_refresh(); break;
+        case APP_MODE_BOOKSHELF: app_bookshelf_refresh(); break;
+        case APP_MODE_GALLERY: app_gallery_refresh(); break;
+        case APP_MODE_IMAGE_SET: image_set_refresh(); break;
+    }
+}
 
 void app_set_mode(AppMode mode) {
     g_mode = mode;
@@ -448,8 +483,25 @@ static inline bool btn_released(uint8_t mask, uint8_t cur, uint8_t prev) {
     return ((prev & mask) == 0) && ((cur & mask) != 0);
 }
 
+static void leave_book_settings() {
+    reader_txt_set_close();
+    if (g_reader_return_mode == APP_MODE_BOOKSHELF && app_bookshelf_is_secondary()) {
+        return_to_primary_bookshelf();
+        return;
+    }
+    app_set_mode(g_reader_return_mode);
+    if (g_reader_return_mode == APP_MODE_BOOKSHELF)
+        app_bookshelf_refresh();
+    else
+        menu_reader_refresh();
+    g_btn_prev = t2_btnReadAll() & 0x0F;
+}
+
 static void handle_txt_set_action(TxtSetAction act) {
     switch (act) {
+        case TXT_SET_SHUTDOWN:
+            power_request_deep_sleep();
+            break;
         case TXT_SET_RETURN:
         case TXT_SET_BOOKMARK_READ:
             reader_txt_set_close();
@@ -483,27 +535,21 @@ static void handle_txt_set_action(TxtSetAction act) {
                 g_disp->backupPlane();
                 reader_document_set_reading_active(true);
                 reader_document_pre_render();
+            } else if (!reader_document_position_valid()) {
+                reader_document_close();
+                leave_book_settings();
+                sysmode_show_reader_action_indicator(*g_disp, "Rebuild failed");
             } else {
                 reader_txt_set_refresh();
+                sysmode_show_reader_action_indicator(*g_disp, "Save failed");
             }
             loading_ui_end();
             g_btn_prev = t2_btnReadAll() & 0x0F;
             break;
         }
         case TXT_SET_EXIT:
-            reader_txt_set_close();
-            reader_document_close();
-            if (g_reader_return_mode == APP_MODE_BOOKSHELF &&
-                app_bookshelf_is_secondary()) {
-                return_to_primary_bookshelf();
-                break;
-            }
-            app_set_mode(g_reader_return_mode);
-            if (g_reader_return_mode == APP_MODE_BOOKSHELF)
-                app_bookshelf_refresh();
-            else
-                menu_reader_refresh();
-            g_btn_prev = t2_btnReadAll() & 0x0F;
+            if (reader_document_close()) leave_book_settings();
+            else sysmode_show_reader_action_indicator(*g_disp, "Save failed");
             break;
         default:
             break;

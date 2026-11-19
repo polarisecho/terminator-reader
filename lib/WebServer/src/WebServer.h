@@ -106,6 +106,8 @@ public:
   void serveStatic(const char* uri, fs::FS& fs, const char* path, const char* cache_header = NULL );
   void onNotFound(THandlerFunction fn);  //called when handler is not assigned
   void onFileUpload(THandlerFunction ufn); //handle file uploads
+  void setBodyLimit(size_t (*limit)(const String&, bool)) { _bodyLimit = limit; }
+  void setUploadPoll(bool (*poll)(const String&)) { _uploadPoll = poll; }
 
   String uri() { return _currentUri; }
   HTTPMethod method() { return _currentMethod; }
@@ -217,6 +219,8 @@ protected:
   RequestArgument* _currentHeaders;
   size_t           _contentLength;
   int              _clientContentLength;	// "Content-Length" from header of incoming POST or GET request
+  size_t (*_bodyLimit)(const String&, bool) = nullptr;
+  bool (*_uploadPoll)(const String&) = nullptr;
   String           _responseHeaders;
 
   String           _hostHeader;

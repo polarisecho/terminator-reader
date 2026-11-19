@@ -38,13 +38,17 @@ enum : uint8_t {
     READER_DECORATION_HIGHLIGHT = 8,
     READER_DECORATION_DASHED = 16,
     READER_DECORATION_DOTTED = 32,
+    READER_DECORATION_BOLD = 64,
+    READER_DECORATION_ITALIC = 128,
 };
 
 struct ReaderTextDecorationSpan {
     uint32_t start_offset;
     uint32_t end_offset;
     uint8_t flags;
-    uint8_t reserved[3];
+    uint8_t font_mask; // Explicit font properties, including normal resets.
+    uint8_t depth;
+    uint8_t reserved;
 };
 
 // Spans are owned by the document backend and must remain valid while the TXT

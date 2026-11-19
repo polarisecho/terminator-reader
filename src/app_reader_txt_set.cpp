@@ -91,9 +91,8 @@ static int bookmark_line_x() {
            g_ui.px(20);
 }
 static int action_x() {
-    if (g_ui.compact())
-        return g_max_w - utf8font_measure_text("覆盖") - 28;
-    return bookmark_x() + g_ui.px(720);
+    return g_max_w - max(utf8font_measure_text("读取"),
+                         utf8font_measure_text("覆盖")) - 28;
 }
 // Keep the five-digit page column compact: digits are narrower than CJK
 // glyphs, so shifting it left by roughly 1/4 line height still leaves room.
@@ -151,7 +150,7 @@ static void fit_toc_text(const char* input, char* output, size_t output_size,
     while (*input && used + 1 < output_size) {
         const uint8_t len = utf8_char_length((uint8_t)*input);
         if (!len || strlen(input) < len || used + len >= output_size) break;
-        const uint16_t cp = decode_utf8_to_codepoint(input, len);
+        const uint32_t cp = decode_utf8_to_codepoint(input, len);
         const int advance = get_glyph_adv_width(cp);
         if (width + advance + dots + ellipsis_gap > max_width) {
             // Glyph bitmaps can extend a little beyond their advance width.
@@ -209,7 +208,7 @@ static int toc_header_total_x() {
     return toc_header_slash_x() + utf8font_measure_text("/") + g_ui.px(15);
 }
 static int toc_header_range_x() {
-    return toc_header_total_x() + toc_header_number_w() + g_ui.px(45);
+    return toc_header_total_x() + toc_header_number_w() + g_ui.px(10);
 }
 
 static void draw_toc_current_index() {
@@ -412,7 +411,7 @@ static void render_bookmark_panel() {
                                   bookmark_value_right(), g_line_h, buf, w, h);
         if (bookmark_is_current(i)) {
             const int marker_x = bookmark_x() + utf8font_measure_text(label) + 10;
-            utf8font_drawSingleLine_buf(g_ui.compact() ? "当前" : "（当前）", marker_x,
+            utf8font_drawSingleLine_buf("当前", marker_x,
                                         bookmark_y(i + 1),
                                         bookmark_value_left() - 10,
                                         g_line_h, buf, w, h);
@@ -543,14 +542,14 @@ static void close_bookmark_action(bool bookmark_changed) {
 //  渲染
 // ═══════════════════════════════════
 static void render_footer(uint8_t* buf, int w, int h) {
-    int foot_y = h - g_line_h - 2;
+    int foot_y = h - utf8font_footer_height(g_line_h) - 2;
     if (foot_y < g_y) foot_y = g_y;
 
     // 底部居中页码
     char pn[32];
     snprintf(pn, sizeof(pn), "%d / %d",
              reader_document_current_page() + 1, reader_document_total_pages());
-    int pn_w = utf8font_measure_text(pn);
+    int pn_w = utf8font_measure_footer_text(pn);
     int pn_x = (w - pn_w) / 2;
     if (pn_x < 0) pn_x = 0;
     // 左下角电压
@@ -566,7 +565,7 @@ static void render_footer(uint8_t* buf, int w, int h) {
 
     char ts[16];
     sysmode_format_rtc_time(ts, sizeof(ts));
-    int tw = utf8font_measure_text(ts);
+    int tw = utf8font_measure_footer_text(ts);
     sysmode_draw_footer_text(*g_disp, footer_warning, ts, w - tw - 5,
                              foot_y, w - 5, g_line_h);
 
@@ -801,9 +800,7 @@ TxtSetAction reader_txt_set_enter() {
             // 退出到主菜单：由调用方处理
             return TXT_SET_EXIT;
         case TXT_SET_SHUTDOWN:
-            // TODO: 关机
-            Serial.println("txt_set: 关机（未实现）");
-            return TXT_SET_NONE;
+            return TXT_SET_SHUTDOWN;
         case TXT_SET_BOOKMARK:
             open_bookmark_panel();
             return TXT_SET_NONE;

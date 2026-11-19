@@ -204,7 +204,7 @@ const BBPANELDEF panelDefs[] = {
       16, BB_NOT_USED, BB_NOT_USED, BB_NOT_USED, BB_NOT_USED, BB_NOT_USED, 47, u8M5Matrix, sizeof(u8M5Matrix), 16, -1600}, // BB_PANEL_M5PAPERS3
 
     {0, 0, 20000000, BB_PANEL_FLAG_NONE, {8,18,17,16, 15,7,6,5,}, 8, 1, 48, 45, 21, 7, 38,
-      47, 0, 40, 39, BB_NOT_USED, 0, 2, u8GrayMatrix, sizeof(u8GrayMatrix), 16, -1600}, // BB_PANEL_EPDIY_V7
+      47, 0, 40, 39, BB_NOT_USED, 0, 2, u8GrayMatrix, sizeof(u8GrayMatrix), 16, -1600}, // BB_PANEL_TERMINATOR_2_0_8
 
     {1024, 758, 13333333, BB_PANEL_FLAG_SLOW_SPH, {4,5,18,19,23,25,26,27}, 8, 4, 2, 32, 33, 0, 2,
       0, 7, 21, 22, 3, 5, 15, u8GrayMatrix, sizeof(u8GrayMatrix), 16, -1600}, // BB_PANEL_INKPLATE6PLUS
@@ -213,10 +213,10 @@ const BBPANELDEF panelDefs[] = {
       0, 7, 21, 22, 3, 5, 0, u8Ink5V2Matrix, sizeof(u8Ink5V2Matrix), 16, -1600}, // BB_PANEL_INKPLATE5V2
 //4,3,5,9,6,10,7,11,  15,12,16,13,17,14,18,21
     {0, 0, 20000000, BB_PANEL_FLAG_NONE, {3,46,9,10, 11,12,13,14,   8,18,17,16, 15,7,6,5   }, 16, 1, 48, 45, 21, 7, 38,
-      47, 0, 40, 39, BB_NOT_USED, 0, BB_NOT_USED, u8GrayMatrix, sizeof(u8GrayMatrix), 16, -1600}, // BB_PANEL_EPDIY_V7_16
+      47, 0, 40, 39, BB_NOT_USED, 0, BB_NOT_USED, u8GrayMatrix, sizeof(u8GrayMatrix), 16, -1600}, // BB_PANEL_TERMINATOR_2_0
 
     {0, 0, 20000000, BB_PANEL_FLAG_NONE, {3,46,9,10, 11,12,13,14,   5,6,7,15, 16,17,18,8   }, 16, 1, 48, 45, 21, 7, 38,
-      47, 0, 40, 39, BB_NOT_USED, 0, BB_NOT_USED, u8GrayMatrix, sizeof(u8GrayMatrix), 16, -1600}, // BB_PANEL_EPDIY_V7_16_UARTOUT
+      47, 0, 40, 39, BB_NOT_USED, 0, BB_NOT_USED, u8GrayMatrix, sizeof(u8GrayMatrix), 16, -1600}, // BB_PANEL_TERMINATOR_2_1_2
 
     {0, 0, 26666666, BB_PANEL_FLAG_NONE, {5,6,7,15,16,17,18,8}, 8, 11, 45, 48, 41, 9, 42,
       4, 14, 39, 40, BB_NOT_USED, 0, 0, u8M5Matrix, sizeof(u8M5Matrix), 16, -1600}, // BB_PANEL_V7_RAW
@@ -231,6 +231,11 @@ const BBPANELDEF panelDefs[] = {
       50, 27, 28, 29, 37, 0, 35, u8GrayMatrix, sizeof(u8GrayMatrix), 32, -1600}, // BB_PANEL_EPDINKY_P4
 {0, 0, 26666666, BB_PANEL_FLAG_NONE, {10,11,12,13,14,15,16,17,2,3,4,5,6,7,8,9}, 16, 26, 45, 51, 46, 47, 48,
       50, 27, 28, 29, 37, 0, 35, u8GrayMatrix, sizeof(u8GrayMatrix), 16, -1600}, // BB_PANEL_EPDINKY_P4_16
+    // Original pin definitions from bitbank2/FastEPD tag 1.5.2.
+    {0, 0, 20000000, BB_PANEL_FLAG_NONE, {5,6,7,15,16,17,18,8}, 8, 11, 45, 48, 41, 8, 42,
+      4, 14, 39, 40, BB_NOT_USED, 0, 0, u8SixInchMatrix, sizeof(u8SixInchMatrix), 16, -1600}, // BB_PANEL_EPDIY_V7
+    {0, 0, 20000000, BB_PANEL_FLAG_NONE, {9,10,11,12,13,14,21,47,5,6,7,15,16,17,18,8}, 16, 11, 45, 48, 41, 8, 42,
+      4, 14, 39, 40, BB_NOT_USED, 0, 46, u8GrayMatrix, sizeof(u8GrayMatrix), 16, -1600}, // BB_PANEL_EPDIY_V7_16
 };
 //
 // Forward references for panel callback functions
@@ -271,17 +276,19 @@ uint8_t Inkplate5V2ExtIO(uint8_t iOp, uint8_t iPin, uint8_t iVal);
 const BBPANELPROCS panelProcs[] = {
     {NULL,NULL,NULL,NULL,NULL}, // BB_PANEL_NONE
     {PaperS3EinkPower, PaperS3IOInit, PaperS3RowControl, NULL, NULL}, // BB_PANEL_M5PAPERS3
-    {EPDiyV7EinkPower, EPDiyV7IOInit, EPDiyV7RowControl, EPDiyV7IODeInit, EPDiyV7ExtIO}, // BB_PANEL_EPDIY_V7
+    {EPDiyV7EinkPower, EPDiyV7IOInit, EPDiyV7RowControl, EPDiyV7IODeInit, EPDiyV7ExtIO}, // BB_PANEL_TERMINATOR_2_0_8
     {Inkplate6PlusEinkPower, Inkplate6PlusIOInit, Inkplate6PlusRowControl, NULL, NULL}, // BB_PANEL_INKPLATE6PLUS
     {Inkplate5V2EinkPower, Inkplate5V2IOInit, Inkplate5V2RowControl, NULL, Inkplate5V2ExtIO}, // Inkplate5V2
-    {EPDiyV7EinkPower, EPDiyV7IOInit, EPDiyV7RowControl, EPDiyV7IODeInit, EPDiyV7ExtIO}, // BB_PANEL_EPDIY_V7_16
-    {EPDiyV7EinkPower, EPDiyV7IOInit, EPDiyV7RowControl, EPDiyV7IODeInit, EPDiyV7ExtIO}, // BB_PANEL_EPDIY_V7_16_UARTOUT
+    {EPDiyV7EinkPower, EPDiyV7IOInit, EPDiyV7RowControl, EPDiyV7IODeInit, EPDiyV7ExtIO}, // BB_PANEL_TERMINATOR_2_0
+    {EPDiyV7EinkPower, EPDiyV7IOInit, EPDiyV7RowControl, EPDiyV7IODeInit, EPDiyV7ExtIO}, // BB_PANEL_TERMINATOR_2_1_2
     {EPDiyV7RAWEinkPower, EPDiyV7RAWIOInit, EPDiyV7RowControl, NULL, NULL}, // BB_PANEL_V7_RAW
     {LilyGoEinkPower, LilyGoIOInit, LilyGoRowControl, NULL, NULL},// BB_PANEL_LILYGO_T5PRO
     {EPDiyV7EinkPower, EPDiyV7IOInit, EPDiyV7RowControl, EPDiyV7IODeInit, EPDiyV7ExtIO}, // BB_PANEL_LILYGO_T5P4  
     {EPDiyV7EinkPower, EPDiyV7IOInit, EPDiyV7RowControl, EPDiyV7IODeInit, EPDiyV7ExtIO}, // BB_PANEL_TRMNL_X
     {epdInkyEinkPower, epdInkyIOInit, EPDiyV7RowControl, NULL, NULL}, // BB_PANEL_EPDINKY_P4
     {epdInkyEinkPower, epdInkyIOInit, EPDiyV7RowControl, NULL, NULL}, // BB_PANEL_EPDINKY_P4_16
+    {EPDiyV7EinkPower, EPDiyV7IOInit, EPDiyV7RowControl, EPDiyV7IODeInit, EPDiyV7ExtIO}, // BB_PANEL_EPDIY_V7
+    {EPDiyV7EinkPower, EPDiyV7IOInit, EPDiyV7RowControl, EPDiyV7IODeInit, EPDiyV7ExtIO}, // BB_PANEL_EPDIY_V7_16
 };
 
 uint8_t ioRegs[24]; // MCP23017 copy of I/O register state so that we can just write new bits
@@ -423,6 +430,9 @@ void bbepPCA9535PinMode(uint8_t pin, uint8_t mode)
     const uint8_t port = pin / 8;
     
     pin &= 7;
+    // Preserve every other pin, including board-owned SD power/buttons on
+    // port 1. The software mirror may have been reset by panel init.
+    bbepI2CReadRegister(0x20, 6 + port, &ioRegs[6 + port], 1);
     if (mode == INPUT) {
         ioRegs[6 + port] |= (1 << pin);
     } else {
@@ -439,6 +449,8 @@ void bbepPCA9535DigitalWrite(uint8_t pin, uint8_t value)
     const uint8_t port = pin / 8;
     
     pin &= 7;
+    // Read the output latch, not the input level or an uninitialized mirror.
+    bbepI2CReadRegister(0x20, 2 + port, &ioRegs[2 + port], 1);
     if (value) {
         ioRegs[2 + port] |= (1 << pin);
     } else {
@@ -758,9 +770,11 @@ bool EPDiyV7EinkPowerService(void *pBBEP)
     const uint32_t now = bbepPowerMillis();
     if (pState->powerDownPhase == EPD_POWER_DOWN_WAIT_RAILS) {
         uint8_t u8PG = 0xff;
-        bbepI2CReadRegister(0x68, TPS_REG_PG, &u8PG, 1);
+        uint8_t reg = TPS_REG_PG;
+        const bool bReadPG = bbepI2CWrite(0x68, &reg, 1) &&
+                             bbepI2CRead(0x68, &u8PG, 1) == 1;
         pState->powerDownLastPG = u8PG;
-        const bool bRailsOff = (u8PG & 0xfa) == 0;
+        const bool bRailsOff = bReadPG && (u8PG & 0xfa) == 0;
         const bool bTimedOut =
             !bRailsOff &&
             (uint32_t)(now - pState->powerDownStartedMs) >= 200;
@@ -778,9 +792,16 @@ bool EPDiyV7EinkPowerService(void *pBBEP)
     if (pState->powerDownPhase == EPD_POWER_DOWN_WAIT_DISCHARGE &&
         (int32_t)(now - pState->powerDownDeadlineMs) >= 0) {
         uint8_t ucTemp[2] = {TPS_REG_ENABLE, 0x00};
-        bbepI2CWrite(0x68, ucTemp, 2); // EPD_VDD (V3P3) off
+        if (!bbepI2CWrite(0x68, ucTemp, 2)) // EPD_VDD (V3P3) off
+            pState->powerDownFault = 1;
         delayMicroseconds(100);
         bbepPCA9535DigitalWrite(3, 0); // WAKEUP off / SLEEP
+        // Verify the physical PCA9535 pins for PWRUP, VCOM_CTRL and WAKEUP.
+        uint8_t inputReg = 0;
+        uint8_t levels = 0xff;
+        if (!bbepI2CWrite(0x20, &inputReg, 1) ||
+            bbepI2CRead(0x20, &levels, 1) != 1 || (levels & 0x0e) != 0)
+            pState->powerDownFault = 1;
         pState->powerDownPhase = EPD_POWER_DOWN_IDLE;
         return false;
     }
@@ -798,12 +819,18 @@ const bool bED103TC2 = (pState->native_width == 1872 &&
                         pState->native_height == 1404);
 const bool bED115OC1 = (pState->native_width == 2760 &&
                         pState->native_height == 2070);
+const bool bSequencedPanel = bED103TC2 || bED115OC1;
 
     if (bOn == pState->pwr_on) return BBEP_SUCCESS;
     if (bOn) {
         const uint32_t u32Attempt = ++u32PowerUpAttempt;
         const uint8_t u8UPSEQ0 = bED103TC2 ? 0xe1 : 0xe4;
         const uint8_t u8UPSEQ1 = bED103TC2 ? 0xaa : 0x55;
+        if (bED103TC2) {
+            // Finish the previous shutdown before the TC2 cold-start reset.
+            // Keep OC1's existing fast resume path separate.
+            while (EPDiyV7EinkPowerService(pState)) vTaskDelay(1);
+        }
         const bool bResumePowerDown =
             bED115OC1 &&
             pState->powerDownPhase != EPD_POWER_DOWN_IDLE;
@@ -827,17 +854,15 @@ const bool bED115OC1 = (pState->native_width == 2760 &&
             vTaskDelay(110); // allow the TPS active-discharge interval to finish
         }
 
-        // ED115OC1 requires VDD before every high-voltage rail and no data
-        // activity until VCOM is stable.  Keep its panel drivers disabled
-        // during power sequencing.  ED103TC2 retains the previously verified
-        // behavior for now.
-        bbepPCA9535DigitalWrite(7, bED115OC1 ? 0 : 1); // OE
-        bbepPCA9535DigitalWrite(5, bED115OC1 ? 0 : 1); // GMOD
+        // Both panels require VDD before high voltage and no data activity
+        // until VCOM is stable. Other panel types retain their legacy path.
+        bbepPCA9535DigitalWrite(7, bSequencedPanel ? 0 : 1); // OE
+        bbepPCA9535DigitalWrite(5, bSequencedPanel ? 0 : 1); // GMOD
         bbepPCA9535DigitalWrite(1, 0); // PWRUP must be low in STANDBY
         bbepPCA9535DigitalWrite(2, 0); // VCOM CTRL off while programming
         bbepPCA9535DigitalWrite(3, 1); // WAKEUP on
 
-        if (bED103TC2 || bED115OC1) {
+        if (bSequencedPanel) {
             vTaskDelay(4); // enter STANDBY and enable I2C before programming sequence
 
             const uint8_t u8DWNSEQ0 = bED115OC1 ? 0x1b : 0x1e;
@@ -851,6 +876,7 @@ const bool bED115OC1 = (pState->native_width == 2760 &&
             int iReadAddrOK = 0;
             int iReadCount = 0;
             int iSeqTry = 0;
+            bool bSequenceOK = false;
             for (iSeqTry = 1; iSeqTry <= 10; iSeqTry++) {
                 ucTemp[0] = TPS_REG_UPSEQ0;
                 ucTemp[1] = u8UPSEQ0;
@@ -860,33 +886,28 @@ const bool bED115OC1 = (pState->native_width == 2760 &&
                 ucTemp[1] = u8UPSEQ1;
                 iWrite1OK = bbepI2CWrite(0x68, ucTemp, 2);
 
-                if (bED115OC1) {
-                    ucTemp[0] = TPS_REG_DWNSEQ0;
-                    ucTemp[1] = u8DWNSEQ0;
-                    iWriteDwn0OK = bbepI2CWrite(0x68, ucTemp, 2);
+                ucTemp[0] = TPS_REG_DWNSEQ0;
+                ucTemp[1] = u8DWNSEQ0;
+                iWriteDwn0OK = bbepI2CWrite(0x68, ucTemp, 2);
 
-                    ucTemp[0] = TPS_REG_DWNSEQ1;
-                    ucTemp[1] = u8DWNSEQ1;
-                    iWriteDwn1OK = bbepI2CWrite(0x68, ucTemp, 2);
-                }
+                ucTemp[0] = TPS_REG_DWNSEQ1;
+                ucTemp[1] = u8DWNSEQ1;
+                iWriteDwn1OK = bbepI2CWrite(0x68, ucTemp, 2);
 
                 uint8_t u8Register = TPS_REG_UPSEQ0;
                 iReadAddrOK = bbepI2CWrite(0x68, &u8Register, 1);
                 iReadCount = bbepI2CRead(0x68, u8SeqReadback, iSeqBytes);
-                if (u8SeqReadback[0] == u8UPSEQ0 &&
+                bSequenceOK = iWrite0OK && iWrite1OK &&
+                    iWriteDwn0OK && iWriteDwn1OK && iReadAddrOK &&
+                    iReadCount == iSeqBytes &&
+                    u8SeqReadback[0] == u8UPSEQ0 &&
                     u8SeqReadback[1] == u8UPSEQ1 &&
-                    (!bED115OC1 ||
-                     (u8SeqReadback[2] == u8DWNSEQ0 &&
-                      u8SeqReadback[3] == u8DWNSEQ1))) {
-                    break;
-                }
+                    u8SeqReadback[2] == u8DWNSEQ0 &&
+                    u8SeqReadback[3] == u8DWNSEQ1;
+                if (bSequenceOK) break;
                 vTaskDelay(2);
             }
-            if (u8SeqReadback[0] != u8UPSEQ0 ||
-                u8SeqReadback[1] != u8UPSEQ1 ||
-                (bED115OC1 &&
-                 (u8SeqReadback[2] != u8DWNSEQ0 ||
-                  u8SeqReadback[3] != u8DWNSEQ1))) {
+            if (!bSequenceOK) {
 #ifdef ARDUINO
                 Serial.println("EPD power: sequence programming FAILED; high voltage not started");
 #endif
@@ -895,7 +916,7 @@ const bool bED115OC1 = (pState->native_width == 2760 &&
             }
         }
 
-        if (bED115OC1) {
+        if (bSequencedPanel) {
             // Program VCOM before it can be enabled, then turn on the TPS V3P3
             // switch (EPD_VDD) at least 100 us before any high-voltage rail.
             vcom = pState->iVCOM / -10;
@@ -907,7 +928,7 @@ const bool bED115OC1 = (pState->native_width == 2760 &&
             ucTemp[0] = TPS_REG_ENABLE;
             ucTemp[1] = 0x20; // V3P3_EN only; all high-voltage rails remain off
             bbepI2CWrite(0x68, ucTemp, 2);
-            delayMicroseconds(100); // ED115OC1 Tdn/Tne requirement
+            delayMicroseconds(100); // VDD before the first high-voltage rail
         }
         }
 
@@ -927,8 +948,8 @@ const bool bED115OC1 = (pState->native_width == 2760 &&
 #endif
         }
         bbepPCA9535DigitalWrite(1, 1); // PWRUP on
-        if (!bED115OC1) {
-            bbepPCA9535DigitalWrite(2, 1); // legacy/TC2 VCOM CTRL timing
+        if (!bSequencedPanel) {
+            bbepPCA9535DigitalWrite(2, 1); // legacy VCOM CTRL timing
         }
         vTaskDelay(3); // allow time to power up
         int iPinTimeout = 0;
@@ -955,8 +976,8 @@ const bool bED115OC1 = (pState->native_width == 2760 &&
 #endif
             return BBEP_IO_ERROR;
         }
-        if (bED115OC1) {
-            // VGG is now valid.  Observe Tgv before VCOM, then enable VCOM at
+        if (bSequencedPanel) {
+            // VGG/VGH is now valid. Observe Tgv before VCOM, then enable it at
             // the value programmed in STANDBY and leave ample settling time
             // before enabling the panel drivers/data path (Tvd >= 100 us).
             delayMicroseconds(100);
@@ -971,7 +992,7 @@ const bool bED115OC1 = (pState->native_width == 2760 &&
             ucTemp[0] = TPS_REG_ENABLE;
             ucTemp[1] = 0x3f; // enable output
             bbepI2CWrite(0x68, ucTemp, 2);
-            // Set VCOM for the legacy/TC2 path after the rails are enabled.
+            // Set VCOM for the legacy path after the rails are enabled.
             vcom = pState->iVCOM / -10;
             ucTemp[0] = 3;
             ucTemp[1] = (uint8_t)vcom;
@@ -998,13 +1019,15 @@ const bool bED115OC1 = (pState->native_width == 2760 &&
     } else { // power off
         bbepPCA9535DigitalWrite(7, 0); // OE off
         bbepPCA9535DigitalWrite(5, 0); // GMOD off
-        if (bED115OC1) {
+        if (bSequencedPanel) {
             // bbepClear(BB_CLEAR_NEUTRAL) already leaves 230 us after the last
             // row; retain an explicit guard before VCOM starts discharging.
             delayMicroseconds(100);
 
-            // ED115OC1: VCOM first, then VGG -> VPOS -> VEE -> VNEG as
-            // programmed in DWNSEQ0=1B.  EPD_VDD stays on throughout.
+            // VCOM first. OC1: VGG -> VPOS -> VEE -> VNEG (DWNSEQ0=1B).
+            // TC2: VGH -> VPOS -> VNEG -> VGL (DWNSEQ0=1E).
+            // EPD_VDD stays on throughout. Actual discharge slopes, including
+            // TC2 Ted >= 0.5 s, still depend on hardware and need measurement.
             ucTemp[0] = TPS_REG_ENABLE;
             ucTemp[1] = 0x2f; // VCOM_EN off; V3P3 and high-voltage rails retained
             bbepI2CWrite(0x68, ucTemp, 2);
@@ -1019,7 +1042,7 @@ const bool bED115OC1 = (pState->native_width == 2760 &&
             pState->powerDownPhase = EPD_POWER_DOWN_WAIT_RAILS;
             pState->pwr_on = 0;
         } else {
-            // Keep the verified ED103TC2/legacy power-down behavior unchanged.
+            // Other panel types retain their legacy power-down behavior.
             bbepPCA9535DigitalWrite(1, 0); // PWRUP off
             bbepPCA9535DigitalWrite(2, 0); // VCOM CTRL off
             int iTimeout = 0;
@@ -1291,14 +1314,14 @@ int EPDiyV7IOInit(void *pBBEP)
     bbepPinMode(pState->panelDef.ioLE, OUTPUT);
     bbepPinMode(pState->panelDef.ioCL, OUTPUT);
     bbepI2CInit((uint8_t)pState->panelDef.ioSDA, (uint8_t)pState->panelDef.ioSCL, pState->bit_bang);
-    memset(ioRegs, 0, sizeof(ioRegs)); // copy of IO expander registers
+    bbepI2CReadRegister(0x20, 0, ioRegs, 8); // preserve board-owned port 1
     for (int i=1; i<4; i++) { // set 1-7 bits as outputs
-        bbepPCA9535PinMode(i, OUTPUT);
         bbepPCA9535DigitalWrite(i, 0); // set outputs low
+        bbepPCA9535PinMode(i, OUTPUT); // latch first: no brief TPS enable pulse
     }
     for (int i=5; i<8; i++) {
-        bbepPCA9535PinMode(i, OUTPUT);
         bbepPCA9535DigitalWrite(i, 0); // set outputs low
+        bbepPCA9535PinMode(i, OUTPUT);
     }
     bbepPCA9535PinMode(0, INPUT); // TPS_PWR_GOOD
     bbepPCA9535PinMode(4, INPUT); // TPS_nINT
@@ -1730,7 +1753,7 @@ int bbepSetDefinedPanel(FASTEPDSTATE *pState, int iPanel)
             rc = bbepSetPanelSize(pState, 1280, 720, BB_PANEL_FLAG_MIRROR_X, -1600);
             if (rc != BBEP_SUCCESS) return rc;
             return bbepSetCustomMatrix(pState, u8FivePointTwoMatrix, sizeof(u8FivePointTwoMatrix));
-        case BBEP_DISPLAY_ED1150C1:
+        case BBEP_DISPLAY_ED115OC1:
             // Experimental ED115OC1 VCOM value matching current FastEPD upstream.
             // This is a comparison test, not a substitute for panel-specific calibration.
             rc = bbepSetPanelSize(pState, 2760, 2070, BB_PANEL_FLAG_NONE, -1000);
@@ -2482,7 +2505,7 @@ static int bbepScanPartialRows(FASTEPDSTATE *pState, int iStartLine, int iEndLin
 {
     int i, pass, iDMAOff;
     const int originalStart = iStartLine;
-    const bool skipRows = pState->iPanelType == BB_PANEL_EPDIY_V7_16;
+    const bool skipRows = pState->iPanelType == BB_PANEL_TERMINATOR_2_0;
     if (pState->iFlags & BB_PANEL_FLAG_MIRROR_Y) {
         // adjust start/end line to be flipped
         int i;

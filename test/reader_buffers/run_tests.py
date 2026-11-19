@@ -39,7 +39,7 @@ for size in (40, 60, 80, 100):
     entries = [struct.unpack_from('<HIBBBB', index, header + i * 10) for i in range(count)]
     end = struct.unpack_from('<I', index, header + count * 10)[0]
     glyphs = {row[0]: (row, (entries[i+1][1] if i+1 < count else end)) for i, row in enumerate(entries)}
-    for text in ('SHIFT', 'saving', *sorted(set('SHIFTsaving'))):
+    for text in ('SHIFT', 'saving', '闹钟：07:05', '4.1V', '07:06', *sorted(set('SHIFTsaving闹钟：07:054.1V6'))):
         points, pen = [], 0
         for char in text:
             (cp, offset, width, dx, dy, advance), stop = glyphs[ord(char)]
@@ -57,7 +57,9 @@ with tempfile.TemporaryDirectory(prefix='reader-buffers-') as directory:
     temp = Path(directory)
     (temp / 'page_buffer.inc').write_text(re.sub(r'^#include[^\n]*', '', source('reader_page_buffer'), flags=re.M), encoding='utf-8')
     bodies = [function(source('app_reader_txt'), n) for n in
-              ('turn_page', 'reader_txt_show_current', 'reader_txt_pre_render', 'reader_txt_move_pages')]
+              ('pre_render_should_abort', 'pre_render_next_page', 'turn_page',
+               'reader_txt_next_page', 'reader_txt_show_current',
+               'reader_txt_pre_render', 'reader_txt_move_pages')]
     bodies += [function(source('app_reader'), n) for n in
                ('save_reader_screenshot', 'move_reader_with_shift')]
     bodies += [function(source('app_reader_txt_set'), 'reader_txt_set_open')]

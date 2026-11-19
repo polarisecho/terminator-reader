@@ -38,8 +38,9 @@ bool reader_document_can_open(ReaderDocumentType type);
 bool reader_document_open(FASTEPD& disp, const char* path,
                           ReaderDocumentType type,
                           const ReaderViewport& viewport);
-void reader_document_close();
+bool reader_document_close();
 bool reader_document_is_open();
+bool reader_document_position_valid();
 ReaderDocumentType reader_document_type();
 const char* reader_document_name();
 // Metadata title when available, otherwise the extension-free filename.

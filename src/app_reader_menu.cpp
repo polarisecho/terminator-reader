@@ -147,7 +147,7 @@ static void render_list() {
 
     const FontIndexHeader* font = utf8font_header();
     const int font_h = font ? font->glyph_height : g_line_h;
-    const int foot_y = h - font_h - FOOTER_BOTTOM_MARGIN;
+    const int foot_y = h - utf8font_footer_height(font_h) - FOOTER_BOTTOM_MARGIN;
     const int total = menu_reader_total_pages();
 
     int mv = sysmode_read_battery_mv();
@@ -156,34 +156,35 @@ static void render_list() {
     const bool footer_warning =
         sysmode_begin_footer_warning(*g_disp, foot_y, mv);
     sysmode_draw_footer_text(*g_disp, footer_warning, voltage, 5, foot_y,
-                             w - 5, g_line_h);
+                               w - 5, font_h);
 
     char page[32];
     snprintf(page, sizeof(page), "%d/%d页", total > 0 ? g_page + 1 : 0,
              total);
     char time_text[16];
     sysmode_format_rtc_time(time_text, sizeof(time_text));
-    const int time_w = utf8font_measure_text(time_text);
-    const int center_left = 5 + utf8font_measure_text(voltage) + g_line_h / 3;
-    int center_right = w - time_w - 5 - g_line_h / 3;
-    if (app_is_shift())
-        center_right = min(center_right,
-            w * 3 / 4 - utf8font_measure_text("SHIFT") / 2 - g_line_h / 3);
+    const int time_w = utf8font_measure_footer_text(time_text);
+    const int center_left = 5 + utf8font_measure_footer_text(voltage) + g_line_h / 3;
+    const int shift_w = utf8font_measure_footer_text("SHIFT");
+    const int status_w = max(shift_w, utf8font_measure_footer_text("saving"));
+    const int center_right = min(w - time_w - 5,
+                                 w * 3 / 4 - status_w / 2) - g_line_h / 3;
     char fitted_page[32];
-    ui_fit_text(page, fitted_page, sizeof(fitted_page), center_right - center_left);
-    const int page_w = utf8font_measure_text(fitted_page);
+    ui_fit_text(page, fitted_page, sizeof(fitted_page), center_right - center_left, true);
+    const int page_w = utf8font_measure_footer_text(fitted_page);
     const int page_x = max(center_left, min((w - page_w) / 2, center_right - page_w));
     sysmode_draw_footer_text(*g_disp, footer_warning, fitted_page,
-                             page_x, foot_y, center_right, g_line_h);
+                             page_x, foot_y, center_right, font_h);
     if (app_is_shift()) {
-        const int shift_w = utf8font_measure_text("SHIFT");
         const int shift_x = w * 3 / 4 - shift_w / 2;
+        const int ascii_h = utf8font_footer_ascii_height();
         sysmode_draw_footer_text(*g_disp, footer_warning, "SHIFT", shift_x,
-                                 foot_y, w - 5, g_line_h);
+            ascii_h ? h - ascii_h - FOOTER_BOTTOM_MARGIN : foot_y,
+            w - 5, ascii_h ? ascii_h : font_h);
     }
     sysmode_draw_footer_text(*g_disp, footer_warning, time_text,
                              w - time_w - 5,
-                             foot_y, w - 5, g_line_h);
+                              foot_y, w - 5, font_h);
     t2_btn_capture_poll();
 }
 

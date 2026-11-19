@@ -471,6 +471,11 @@ bool FASTEPD::servicePower(void)
     return bbepEinkPowerService(&_state);
 } /* servicePower() */
 
+bool FASTEPD::powerDownFailed(void) const
+{
+    return _state.powerDownFault != 0;
+}
+
 int FASTEPD::clearWhite(bool bKeepOn)
 {
     if (!_state.pCurrent || !_state.dma_buf) return BBEP_ERROR_NO_MEMORY;

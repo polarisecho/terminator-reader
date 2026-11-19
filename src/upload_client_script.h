@@ -1,13 +1,12 @@
 // JavaScript literal included inside send_transfer_page.
 R"JS(
 const uploadJobs = new Map();
-function uploadRequest(method, url, blob, headers, onProgress) {
+function uploadRequest(method, url, blob, headers) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open(method, url);
     xhr.timeout = method === 'GET' ? 10000 : 30000;
     Object.entries(headers || {}).forEach(([key, value]) => xhr.setRequestHeader(key, value));
-    if (onProgress) xhr.upload.onprogress = onProgress;
     xhr.onload = () => {
       let body;
       try { body = JSON.parse(xhr.responseText); }
@@ -45,6 +44,9 @@ async function sendOne(url, file, index, count, fill, seg, folder) {
     uploadJobs.set(key, job);
   }
   let offset = job.offset, failures = 0, last = '', needStatus = resuming;
+  seg.style.outline = '';
+  seg.style.outlineOffset = '';
+  fill.style.width = Math.min(95, offset * 95 / total || 0) + '%';
   try {
     if (!total || total > 0x7fffffff) {
       uploadJobs.delete(key);
@@ -59,35 +61,30 @@ async function sendOne(url, file, index, count, fill, seg, folder) {
           needStatus = false;
           if (reply.complete) break;
         }
-        const end = Math.min(total, offset + chunkSize), base = offset;
+        const end = Math.min(total, offset + chunkSize);
         state.textContent = '正在发送第 ' + (index + 1) + ' / ' + count + ' 个文件';
+        current.textContent = file.name + ' · 设备已确认 ' + Math.floor(offset * 100 / total) + '%';
         const reply = await uploadRequest('POST', '/upload/chunk', file.slice(offset, end), {
           'Content-Type': 'application/octet-stream', 'X-Upload-Kind': kind,
           'X-Upload-Id': job.id, 'X-Upload-Name': encodeURIComponent(file.name),
           'X-Upload-Folder': encodeURIComponent(folder || ''),
           'X-Upload-Offset': String(offset), 'X-Upload-Total': String(total)
-        }, e => {
-          if (e.lengthComputable) {
-            const p = Math.round((base + e.loaded) * 100 / total);
-            fill.style.width = Math.min(95, p * .95) + '%';
-            current.textContent = file.name + ' · 手机已发送 ' + p + '%';
-          }
         });
         const confirmed = checkedUploadOffset(reply, total);
         if (confirmed < end) throw new Error('设备尚未确认完整分块');
         offset = job.offset = confirmed;
         failures = 0;
         last = reply.message;
-        const p = Math.round(offset * 100 / total);
+        const p = Math.floor(offset * 100 / total);
         fill.style.width = Math.min(95, p * .95) + '%';
-        current.textContent = file.name + ' · 设备已写入 ' + p + '%';
+        current.textContent = file.name + ' · 设备已确认 ' + p + '%';
       } catch (error) {
         // A request which never reached the device has no session yet. Only
         // retry from zero when no previous block has been confirmed.
         if (needStatus && error.status === 404 && job.offset === 0 && !resuming) {
           needStatus = false;
         } else if (error.status >= 400 && error.status < 500 && error.code !== 'offset') {
-          if (error.code === 'missing' || error.code === 'invalid' ||
+          if (error.code === 'cancelled' || error.code === 'missing' || error.code === 'invalid' ||
               (error.code === 'busy' && job.offset === 0)) uploadJobs.delete(key);
           throw error;
         } else {
@@ -102,11 +99,80 @@ async function sendOne(url, file, index, count, fill, seg, folder) {
       {'Content-Type': 'application/x-www-form-urlencoded'}).catch(() => {});
     uploadJobs.delete(key);
     fill.style.width = '100%';
-    return {ok: true, msg: last || file.name + '：完成'};
+    return {ok: true, msg: file.name + '：' + (last || '完成')};
   } catch (error) {
     seg.style.outline = '3px solid #dc2626';
     seg.style.outlineOffset = '-3px';
-    return {ok: false, msg: file.name + '：' + error.message};
+    return {ok: false, cancelled: error.code === 'cancelled',
+      msg: file.name + '：' + error.message};
+  }
+}
+function bindUploadQueue(scope = document) {
+  const forms = Array.from(scope.querySelectorAll('form'));
+  const retry = document.getElementById('retry-uploads');
+  let batch = [], running = false;
+
+  async function process(items) {
+    running = true;
+    const controls = forms.flatMap(form => Array.from(form.elements));
+    controls.forEach(control => control.disabled = true);
+    retry.hidden = true;
+    try {
+      for (const item of items) {
+        item.result = await sendOne(item.url, item.file, item.index, batch.length,
+          item.fill, item.segment, item.folder);
+        result.textContent = batch.filter(entry => entry.result)
+          .map(entry => entry.result.msg).join('\n');
+        if (item.result.cancelled) {
+          state.textContent = '上传已取消';
+          current.textContent = '已完成的文件会保留。';
+          return;
+        }
+      }
+      const failed = batch.filter(entry => !entry.result.ok).length;
+      state.textContent = '完成 ' + (batch.length - failed) + ' / ' + batch.length + ' · 失败 ' + failed;
+      current.textContent = failed ? '可重试失败项，已完成的文件会保留。' : '所有文件均已由设备确认保存。';
+      retry.hidden = failed === 0;
+    } finally {
+      running = false;
+      controls.forEach(control => control.disabled = false);
+    }
+  }
+
+  retry.addEventListener('click', () => {
+    if (running || retry.hidden) return;
+    return process(batch.filter(item => !item.result.ok));
+  });
+  for (const form of forms) {
+    form.addEventListener('submit', event => {
+      event.preventDefault();
+      if (running) return;
+      const input = form.querySelector('input[type=file]');
+      const files = Array.from(input.files);
+      if (!files.length) return;
+      const folder = form.querySelector('input[name=folder]')?.value.trim() || '';
+      input.value = '';
+      segments.textContent = legend.textContent = result.textContent = current.textContent = '';
+      batch = files.map((file, index) => {
+        const segment = document.createElement('div');
+        const fill = document.createElement('div');
+        const tag = document.createElement('span');
+        const color = colors[index % colors.length];
+        segment.className = 'seg';
+        fill.className = 'fill';
+        segment.style.flexGrow = String(Math.max(1, file.size));
+        segment.style.flexBasis = '0';
+        fill.style.background = color;
+        segment.appendChild(fill);
+        segments.appendChild(segment);
+        tag.className = 'tag';
+        tag.style.borderLeft = '6px solid ' + color;
+        tag.textContent = (index + 1) + '. ' + file.name;
+        legend.appendChild(tag);
+        return {url: form.action, file, index, folder, fill, segment};
+      });
+      return process(batch);
+    });
   }
 }
 )JS"

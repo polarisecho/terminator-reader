@@ -123,7 +123,7 @@ static void reset_io() {
 }
 static FASTEPDSTATE make_state(int width, int flags, int height = 7) {
     FASTEPDSTATE s = {};
-    s.iPanelType = BB_PANEL_EPDIY_V7_16;
+    s.iPanelType = BB_PANEL_TERMINATOR_2_0;
     s.mode = BB_MODE_1BPP;
     s.panelDef.iLinePadding = 16;
     s.panelDef.pGrayMatrix = u8ED115OC1Matrix;
@@ -235,11 +235,11 @@ static void region_checks(int width, int flags) {
         }
         check_guards();
         const auto optimized=frames;
-        s.iPanelType=BB_PANEL_EPDIY_V7;
+        s.iPanelType=BB_PANEL_TERMINATOR_2_0_8;
         reset_io();
         assert(bbepPartialUpdateRegion(&s,pixels.data(),rect.x,rect.y,rect.w,rect.h,false,mask)==BBEP_SUCCESS);
         assert(!skipped_rows && frames==optimized);
-        s.iPanelType=BB_PANEL_EPDIY_V7_16;
+        s.iPanelType=BB_PANEL_TERMINATOR_2_0;
         }
     }
     reset_io();
@@ -365,7 +365,7 @@ static void fault_checks() {
 }
 static void allocation_checks() {
     for(int fail=0;fail<4;++fail) {
-        FASTEPDSTATE s={}; s.iPanelType=BB_PANEL_EPDIY_V7_16;
+        FASTEPDSTATE s={}; s.iPanelType=BB_PANEL_TERMINATOR_2_0;
         s.panelDef.iLinePadding=16; s.panelDef.pGrayMatrix=u8ED115OC1Matrix;
         s.panelDef.iMatrixSize=sizeof(u8ED115OC1Matrix);
         fail_after=fail;
@@ -383,9 +383,9 @@ static void allocation_checks() {
         assert(s.panelDef.pGrayMatrix==u8ED115OC1Matrix);
     }
     fail_after=-1; release(s);
-    FASTEPDSTATE empty={}; empty.iPanelType=BB_PANEL_EPDIY_V7_16;
+    FASTEPDSTATE empty={}; empty.iPanelType=BB_PANEL_TERMINATOR_2_0;
     fail_after=0;
-    assert(bbepSetDefinedPanel(&empty,BBEP_DISPLAY_ED1150C1)==BBEP_ERROR_NO_MEMORY);
+    assert(bbepSetDefinedPanel(&empty,BBEP_DISPLAY_ED115OC1)==BBEP_ERROR_NO_MEMORY);
     fail_after=-1; assert(allocations.empty());
 }
 static void arena_and_skip_checks() {
@@ -418,12 +418,12 @@ static void arena_and_skip_checks() {
             const int optimized_submissions=submissions;
             bbepBegin1bppOverlay(&s,BBEP_WHITE,BBEP_WHITE);
             s.pCurrent[span.first*3]=0;
-            s.iPanelType=BB_PANEL_EPDIY_V7; // existing transfer-every-row fallback
+            s.iPanelType=BB_PANEL_TERMINATOR_2_0_8; // existing transfer-every-row fallback
             reset_io();
             assert(bbepPartialUpdate(&s,false,span.first,span.second)==BBEP_SUCCESS);
             assert(!skipped_rows && submissions==5*31 && frames==optimized);
             assert(optimized_submissions<submissions);
-            s.iPanelType=BB_PANEL_EPDIY_V7_16;
+            s.iPanelType=BB_PANEL_TERMINATOR_2_0;
             reset_io();
             assert(bbepPartialUpdate(&s,true,span.first,span.second)==BBEP_SUCCESS);
             assert(!submissions && !power_calls); // unchanged: no power-on

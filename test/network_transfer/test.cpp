@@ -12,6 +12,7 @@
 #include <sys/stat.h>
 #include <utime.h>
 #include "detail/RawBodyReader.h"
+#include "local_network.h"
 using std::min;
 class String : public std::string {
 public:
@@ -23,12 +24,10 @@ public:
 };
 static uint32_t tick;
 uint32_t millis(){return tick;}
-static int depth;
-void loading_ui_begin(){++depth;} void loading_ui_end(){--depth;assert(depth>=0);}
-void loading_ui_poll(){} void power_note_activity(){}
+void power_note_activity(){}
 uint64_t sysmode_rtc_timestamp(){return 0;}
 struct {template<class... A>void printf(const char*,A...){} } Serial;
-enum {VIEW_NETWORK_TRANSFER,VIEW_ROOT}; int g_view=VIEW_NETWORK_TRANSFER;
+using local_network::TransferStage;
 enum {RAW_START,RAW_WRITE,RAW_END,RAW_ABORTED};
 enum {UPLOAD_FILE_START,UPLOAD_FILE_WRITE,UPLOAD_FILE_END,UPLOAD_FILE_ABORTED};
 struct HTTPRaw {int status=0;size_t currentSize=0;uint8_t buf[1436];};
@@ -72,8 +71,7 @@ bool choose_upload_path(const char*,const char* name,char* out,size_t n){snprint
 void reset(){
     fail_write=fail_flush=fail_seek=fail_close=fail_rename=false;
     reset_upload_state();for(auto& r:g_upload_receipts)r.clear();g_multipart_busy=false;
-    tick=0;g_view=VIEW_NETWORK_TRANSFER;g_server.headers.clear();g_server.args.clear();
-    assert(depth==0);
+    tick=0;g_server.headers.clear();g_server.args.clear();
 }
 void begin(const char* id,size_t offset,size_t total,size_t length,const char* name="book.epub"){
     g_server.headers={{"X-Upload-Id",id},{"X-Upload-Kind","book"},{"X-Upload-Name",name},
@@ -103,19 +101,26 @@ void session_checks(){
     begin("a",0,12,4);write("abcd");end();assert(g_chunk_committed==4&&contents(temp)=="abcd");
     begin("a",2,12,4);end();assert(g_server.status==409&&g_chunk_committed==4);
     begin("a",4,12,4,"different.epub");end();assert(g_server.status==409);
-    begin("a",4,12,4);write("ef");abort_body();assert(g_chunk_committed==4&&g_upload_bytes==4&&depth==1);
+    begin("a",4,12,4);write("ef");abort_body();assert(g_chunk_committed==4&&g_upload_bytes==4&&g_transfer_stage==TransferStage::Interrupted);
     g_server.args["id"]="a";send_chunk_upload_status();assert(g_server.status==200&&g_server.response.find("\"offset\":4")!=std::string::npos);
     // The replay replaces even a partial chunk whose old suffix is longer.
     begin("a",4,12,2);write("ef");end();assert(g_chunk_committed==6);
-    begin("a",6,12,6);write("ghijkl");end();assert(contents(final)=="abcdefghijkl"&&depth==0&&g_chunk_reply_complete);
+    begin("a",6,12,6);write("ghijkl");end();assert(contents(final)=="abcdefghijkl"&&g_transfer_stage==TransferStage::Saved&&g_chunk_reply_complete);
     unsigned saved_paths=paths;
     begin("a",6,12,6);write("ghijkl");end();assert(paths==saved_paths&&g_chunk_reply_complete);
     begin("b",0,6,6);write("123");abort_body();
     g_server.args["id"]="a";send_chunk_upload_status();assert(g_server.status==200&&g_server.response.find("\"complete\":true")!=std::string::npos);
     // An aborted, rejected request may not cancel the active writer.
     begin("c",0,6,6);abort_body();assert(g_chunk_upload_id=="b"&&g_upload_active);
-    tick+=kUploadIdleMs;expire_chunk_upload();assert(!g_upload_active&&depth==0&&!find_upload_receipt("a"));
+    tick+=kUploadIdleMs;expire_chunk_upload();assert(!g_upload_active&&!find_upload_receipt("a"));
     assert(contents(final)=="abcdefghijkl");
+    begin("cancel",0,6,6);write("123");
+    const std::string abandoned=g_upload_temp;
+    g_upload_cancelled=true;abort_body();g_upload_cancelled=false;
+    assert(!g_upload_active&&!std::filesystem::exists(abandoned));
+    g_server.args["id"]="cancel";send_chunk_upload_status();
+    assert(g_server.status==409&&g_server.response.find("cancelled")!=std::string::npos);
+    begin("cancel",0,6,6);end();assert(g_server.status==409&&!g_upload_active);
     // Completion records are not evicted by later completed uploads.
     reset();
     for(int i=0;i<8;++i){const auto id="saved"+std::to_string(i);begin(id.c_str(),0,1,1);write("x");end();assert(g_server.status==200);}
@@ -131,7 +136,6 @@ void session_checks(){
     begin("gone",2,6,4);end();assert(g_server.status==410);
     begin("bad",0,4,5);end();assert(g_server.status==400&&!g_upload_file);
     begin("big",0,0x80000000ULL,2);end();assert(g_server.status==400);
-    g_view=VIEW_ROOT;begin("closed",0,4,4);end();assert(g_server.status==403);
     // Storage faults never produce a successful commit.
     for(int fault=0;fault<5;++fault){
         reset();begin("fault",0,4,4);std::string target=g_upload_final;
@@ -140,11 +144,11 @@ void session_checks(){
         if(fault==2)fail_close=true;
         if(fault==3)fail_rename=true;
         write("data");if(fault==4){fail_seek=true;abort_body();}else end();
-        assert(!g_upload_active&&!std::filesystem::exists(target)&&depth==0);
+        assert(!g_upload_active&&!std::filesystem::exists(target));
     }
     reset();tick=UINT32_MAX-1000;begin("wrap",0,4,4);write("x");abort_body();
     tick+=kUploadIdleMs-1;expire_chunk_upload();assert(g_upload_active);
-    ++tick;expire_chunk_upload();assert(!g_upload_active&&depth==0);
+    ++tick;expire_chunk_upload();assert(!g_upload_active);
 }
 struct Client {
     std::vector<uint8_t> input;size_t pos=0,calls=0,maxRead=1436;
@@ -171,5 +175,8 @@ void raw_checks(){
     assert(tick==6000); // inactivity timeout, not a total duration limit
     c=Client{};c.online=false;tick=0;
     assert(!readRawBody(c,1,buf,sizeof(buf),5000,[](size_t){},millis,[]{++tick;}));assert(tick==0);
+    c=Client{};c.input.resize(4);c.readyAt=4000;tick=0;
+    assert(!readRawBody(c,4,buf,sizeof(buf),5000,[](size_t){},millis,[]{++tick;},[]{return tick<20;}));
+    assert(c.pos==0&&tick==20);
 }
 int main(){raw_checks();session_checks();reset();puts("PASS: bulk reads, short tails, request boundaries, disconnects, session ownership, replay, resume, receipts, expiry and storage faults");}

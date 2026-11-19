@@ -21,12 +21,14 @@ static SerialStub Serial;
 ''')
     storage = (ROOT / 'src/reader_storage.cpp').read_text(encoding='utf-8')
     # Both prefixes are eight bytes, preserving the production mkdir_p guard.
-    storage = storage.replace('/sdcard/', 'fixture/')
+    storage = storage.replace('/sdcard/', 'fixture/').replace('"/sdcard"', '"fixture"')
     storage = storage.replace('mkdir(temp, 0755)', 'test_mkdir(temp)')
     cpp = '''#include <filesystem>
 #include <cassert>
 #include <cstdio>
 #include <direct.h>
+#include <io.h>
+int fsync(int fd) { return _commit(fd); }
 int test_mkdir(const char* p) { return _mkdir(p); }
 void loading_ui_poll() {}
 ''' + storage + r'''
@@ -89,17 +91,136 @@ int main() {
     assert(full_count==40);
     assert(reader_storage_daily_pending(7,"02AABBCCDDEE",rows,16)==0);
     // Corrupt local ACKs cause a safe resend, never silent loss.
-    FILE* f=fopen("fixture/t2/data/reading-sync/02AABBCCDDEE/7/0123456789abcdef/20744.bin","wb");
+    FILE* f=fopen("fixture/t2/data/reading-sync/02AABBCCDDEE/7/0123456789abcdef/20744.bin.slot1","wb");
+    assert(f); fputs("broken",f); fclose(f);
+    f=fopen("fixture/t2/data/reading-sync/02AABBCCDDEE/7/0123456789abcdef/20744.bin.slot0","wb");
     assert(f); fputs("broken",f); fclose(f);
     assert(reader_storage_daily_pending(7, "02AABBCCDDEE", rows, 16) == 1);
-    // A power cut between renaming the old file and installing .new preserves .bak.
-    std::filesystem::remove("fixture/t2/data/reading-days/20744/0123456789abcdef.bin.bak");
-    std::filesystem::rename("fixture/t2/data/reading-days/20744/0123456789abcdef.bin",
-                            "fixture/t2/data/reading-days/20744/0123456789abcdef.bin.bak");
+    // A torn write in the active slot leaves the preceding valid day's record.
+    f=fopen("fixture/t2/data/reading-days/20744/0123456789abcdef.bin.slot1","wb");
+    assert(f); fputs("broken",f); fclose(f);
     assert(reader_storage_daily_pending(7, "02AABBCCDDEE", rows, 16) == 1);
-    assert(rows[0].reading_seconds == 301);
+    assert(rows[0].reading_seconds == 299);
     // Unsafe book IDs may not create paths outside the fixed data root.
     assert(!reader_storage_daily_add("../../bad",20744,10,"bad","bad"));
+
+    char source[33],again[33];const char* seed="1234567890abcdef1234567890abcdef";
+    assert(reader_storage_source_id(source,seed));
+    assert(reader_storage_source_id(again,"fedcba0987654321fedcba0987654321"));assert(!strcmp(source,again));
+    ReaderPersistentState state={};state.reading_seconds=777;state.position_offset=123;
+    assert(reader_storage_state_save(id,state));
+    const char* state_path = "fixture/t2/data/books/0123456789abcdef/state.bin";
+    char inactive[576];
+    slot_path(inactive, state_path, 1);
+    assert(std::filesystem::create_directory(inactive));
+    auto replacement=state;replacement.position_offset=999;
+    assert(!reader_storage_state_save(id,replacement));
+    assert(reader_storage_state_load(id,&replacement)&&replacement.position_offset==123);
+    assert(std::filesystem::remove(inactive));
+    const char* legacy_path = "fixture/t2/data/s2/books/0123456789abcdef/state.bin.bak";
+    assert(ensure_parent(legacy_path));
+    StateFile legacy={STATE_MAGIC,STORAGE_VERSION,sizeof(StateFile),state,0};
+    legacy.checksum=checksum32(&legacy,offsetof(StateFile,checksum));
+    f=fopen(legacy_path,"wb");assert(f);assert(fwrite(&legacy,sizeof(legacy),1,f)==1);fclose(f);
+    reader_storage_set_secondary(true);
+    assert(reader_storage_state_load(id,&replacement)&&replacement.position_offset==123);
+    replacement.position_offset=456;
+    assert(reader_storage_state_save(id,replacement));
+    assert(reader_storage_state_load(id,&replacement)&&replacement.position_offset==456);
+    assert(std::filesystem::exists(legacy_path));
+    reader_storage_set_secondary(false);
+    ReaderBookSnapshot book={};strcpy(book.book_id,id);strcpy(book.title,"EPUB metadata title");book.state=state;book.page_index=6;book.total_pages=30;
+    assert(reader_storage_snapshot_save(book));ReaderBookSnapshot saved[2];assert(reader_storage_snapshots(saved,2,nullptr)==1&&saved[0].revision==1);
+    reader_storage_set_secondary(true);assert(reader_storage_state_save("fedcba9876543210",state));
+    strcpy(book.book_id,"fedcba9876543210");assert(!reader_storage_snapshot_save(book));
+    assert(reader_storage_snapshots(saved,2,nullptr)==1&&!strcmp(saved[0].book_id,id));
+    uint32_t offsets[5]={400,500,0xffffffff,0xffffffff,0xffffffff},flags[5]={};
+    assert(reader_storage_apply_bookmarks(id,offsets,flags));assert(reader_storage_is_secondary());
+    assert(reader_storage_apply_bookmarks("fedcba9876543210",offsets,flags));
+    assert(!std::filesystem::exists("fixture/t2/data/books/fedcba9876543210"));
+    reader_storage_set_secondary(false);assert(reader_storage_state_load(id,&state));
+    assert(state.position_offset==123&&state.reading_seconds==777&&state.bookmark_offsets[0]==400);
+    assert(!reader_storage_apply_bookmarks("../../escape",offsets,flags));
+    std::filesystem::create_directories("fixture/font/nested");std::filesystem::create_directories("fixture/test/nested");
+    std::filesystem::create_directories("fixture/Books/nested/font");
+
+    std::filesystem::create_directories("fixture/Books/Shelf");std::filesystem::create_directories("fixture/Books/Inbox");std::filesystem::create_directories("fixture/Books/Finished");std::filesystem::create_directories("fixture/Books2/Shelf");
+    const char* paths[]={"fixture/Books/Shelf/a.epub","fixture/Books/Inbox/b.epub","fixture/Books/Finished/c.txt","fixture/Books2/Shelf/d.epub"};
+    char shelf_ids[4][17];
+    for(int i=0;i<4;++i){FILE* file=fopen(paths[i],"wb");assert(file);fprintf(file,"different book %d",i);fclose(file);uint64_t numeric;assert(reader_storage_book_id(paths[i],&numeric,shelf_ids[i]));
+        reader_storage_set_secondary(i==3);ReaderBookSnapshot sample={};strcpy(sample.book_id,shelf_ids[i]);sample.state.book_id=numeric;sample.state.reading_seconds=42;sample.page_index=3;
+        assert(reader_storage_state_save(sample.book_id,sample.state));
+        if(i<3){assert(reader_storage_daily_add(sample.book_id,20766,42,"book","book.epub"));assert(reader_storage_snapshot_save(sample));assert(reader_storage_book_touch(sample.book_id,123456));}
+        else{assert(!reader_storage_snapshot_save(sample));assert(!reader_storage_daily_add(sample.book_id,20766,42,"S2","s2.epub"));}
+    }
+    reader_storage_set_secondary(false);assert(reader_storage_refresh_primary_shelf());
+    assert(reader_storage_on_primary_shelf(shelf_ids[0]));for(int i=1;i<4;++i)assert(!reader_storage_on_primary_shelf(shelf_ids[i]));
+    assert(reader_storage_daily_pending(9,"000000000000",rows,16,true)==1);
+    ReaderBookSnapshot shelf_books[8];assert(reader_storage_snapshots(shelf_books,8,nullptr,9,true)==1);assert(!strcmp(shelf_books[0].title,"a.epub"));
+    assert(reader_storage_book_ack(9,shelf_books[0],123999));assert(reader_storage_snapshots(shelf_books,8,nullptr,9,true)==0);
+    ReaderBookReceipt receipt={};assert(reader_storage_book_receipt(9,shelf_ids[0],&receipt)&&receipt.page_index==3&&receipt.reading_seconds==42&&receipt.synced_at==123999);
+    assert(reader_storage_book_updated(shelf_ids[0])==123456);
+    assert(reader_storage_snapshot_save(shelf_books[0]));assert(reader_storage_snapshots(shelf_books,8,nullptr,9,true)==1);
+    assert(reader_storage_refresh_primary_shelf(true));assert(reader_storage_daily_full(rows,16,nullptr,true)==3);
+    assert(reader_storage_snapshots(shelf_books,8,nullptr,0,true)==3);assert(!reader_storage_on_primary_shelf(shelf_ids[3]));
+    uint32_t version=7,loaded_version=0;assert(reader_storage_cloud_version(9,shelf_ids[1],&version,true));
+    assert(reader_storage_cloud_version(9,shelf_ids[1],&loaded_version,false)&&loaded_version==7);
+    assert(!reader_storage_cloud_version(10,shelf_ids[1],&loaded_version,false));
+    ReaderBookSnapshot remote={};for(int i=0;i<3;++i)if(!strcmp(shelf_books[i].book_id,shelf_ids[1])) remote=shelf_books[i];
+    assert(!strcmp(remote.book_id,shelf_ids[1]));
+    remote.state.position_offset=900;remote.state.reading_seconds=100;remote.page_index=9;remote.state.bookmark_offsets[0]=800;
+    assert(reader_storage_restore_snapshot(9,remote,124000));
+    assert(reader_storage_state_load(shelf_ids[1],&state)&&state.position_offset==900&&state.reading_seconds==100&&state.bookmark_offsets[0]==800);
+    assert(reader_storage_daily_full(rows,16,nullptr,true)==3);
+    assert(reader_storage_snapshots(shelf_books,8,nullptr,9,true)==2);
+    remote.state.reading_seconds=10;assert(reader_storage_restore_snapshot(9,remote,124001));
+    assert(reader_storage_state_load(shelf_ids[1],&state)&&state.reading_seconds==100);
+    assert(reader_storage_restore_snapshot(9,remote,124002,true));
+    assert(reader_storage_state_load(shelf_ids[1],&state)&&state.reading_seconds==10);
+    assert(reader_storage_snapshots(shelf_books,8,nullptr,9,true)==2);
+    strcpy(remote.book_id,shelf_ids[3]);assert(!reader_storage_restore_snapshot(9,remote,124001));
+
+    // Same hash on primary/S2 must never share regenerable caches.
+    reader_storage_set_secondary(false);
+    char primary_cache[128], secondary_cache[128];
+    assert(reader_storage_cache_dir(id,primary_cache,sizeof(primary_cache)));
+    ReaderPersistentState preserved={};preserved.reading_seconds=777;preserved.position_offset=123;
+    assert(reader_storage_state_save(id,preserved));
+    reader_storage_set_secondary(true);
+    assert(reader_storage_cache_dir(id,secondary_cache,sizeof(secondary_cache)));
+    assert(strcmp(primary_cache,secondary_cache)!=0);
+    preserved.reading_seconds=888;assert(reader_storage_state_save(id,preserved));
+    std::filesystem::create_directories(primary_cache);
+    std::filesystem::create_directories(secondary_cache);
+    assert(reader_storage_clear_caches(false));
+    assert(!std::filesystem::exists(primary_cache));
+    assert(std::filesystem::exists(secondary_cache));
+    assert(reader_storage_state_load(id,&preserved)&&preserved.reading_seconds==888);
+    reader_storage_set_secondary(false);
+    assert(reader_storage_state_load(id,&preserved)&&preserved.reading_seconds==777&&preserved.position_offset==123);
+    assert(reader_storage_clear_reading_data(false));
+    assert(!reader_storage_state_load(id,&preserved));
+    reader_storage_set_secondary(true);
+    assert(reader_storage_state_load(id,&preserved)&&preserved.reading_seconds==888);
+    assert(reader_storage_clear_all_caches());
+    assert(!std::filesystem::exists(secondary_cache));
+    assert(reader_storage_state_load(id,&preserved));
+    reader_storage_set_secondary(false);
+    puts("isolated primary/S2 caches, persistent progress and selective record deletion passed");
+    puts("account cloud versions, explicit download, no daily duplication and S2 rejection passed");
+    std::filesystem::remove(paths[0]);assert(reader_storage_refresh_primary_shelf());assert(reader_storage_daily_pending(9,"000000000000",rows,16,true)==0);
+    puts("scope and incremental backup: default Shelf, confirmed three shelves, S2 exclusion, removed books, revision receipts and timestamps passed");
+    assert(reader_storage_refresh_primary_shelf(true));
+    ReaderBookSnapshot targets[8];assert(reader_storage_download_targets(targets,8,nullptr)==2);
+    assert(reader_storage_snapshots(shelf_books,8,nullptr,0,true)==0);
+    targets[0].state.reading_seconds=31;targets[0].state.position_offset=55;
+    assert(reader_storage_restore_snapshot(9,targets[0],124003,true));
+    assert(reader_storage_state_load(targets[0].book_id,&state)&&state.reading_seconds==31&&state.position_offset==55);
+    assert(reader_storage_snapshots(shelf_books,8,nullptr,9,true)==0);
+    puts("full download: physical shelf targets without prior local records, exact restore and clean receipt passed");
+    assert(reader_storage_reset_card());assert(std::filesystem::exists("fixture/font/nested")&&std::filesystem::exists("fixture/test/nested"));
+    assert(!std::filesystem::exists("fixture/Books")&&!std::filesystem::exists("fixture/t2"));
+    puts("portable storage: stable card identity, primary snapshots, S2 exclusion, account bookmarks preserve progress, guarded reset passed");
     puts("storage: threshold, hidden exclusion, retry ACK, account isolation, >16 records passed");
 }
 '''

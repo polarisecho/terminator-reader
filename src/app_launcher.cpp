@@ -20,7 +20,7 @@ static const char* const kLauncherLabels[APP_LAUNCHER_COUNT] = {
     "阅读器",
     "图库",
     "文件夹",
-    "网络传输",
+    "传书与同步",
     "设置",
 };
 
@@ -148,20 +148,20 @@ static void draw_launcher() {
     }
 
     // Footer values are sampled only while this page is rendered.
-    const int footer_y = screen_h - font_h - 2;
+    const int footer_y = screen_h - utf8font_footer_height(font_h) - 2;
     const int battery_mv = sysmode_read_battery_mv();
     char battery[16];
     char time_text[32];
     sysmode_format_footer_battery(battery, sizeof(battery), battery_mv);
     if (sysmode_rtc_needs_sync())
-        snprintf(time_text, sizeof(time_text), "需要同步时间");
+        snprintf(time_text, sizeof(time_text), "时间无效，请联网同步");
     else
         sysmode_format_rtc_time(time_text, sizeof(time_text));
     const bool footer_warning =
         sysmode_begin_footer_warning(disp, footer_y, battery_mv);
     sysmode_draw_footer_text(disp, footer_warning, battery, 5, footer_y,
                              screen_w - 5, font_h);
-    const int time_w = utf8font_measure_text(time_text);
+    const int time_w = utf8font_measure_footer_text(time_text);
     sysmode_draw_footer_text(disp, footer_warning, time_text,
                              screen_w - time_w - 5, footer_y,
                              screen_w - 5, font_h);

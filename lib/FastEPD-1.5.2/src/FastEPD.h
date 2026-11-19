@@ -64,17 +64,20 @@ enum {
 enum {
     BB_PANEL_NONE=0,
     BB_PANEL_M5PAPERS3,
-    BB_PANEL_EPDIY_V7,
+    BB_PANEL_TERMINATOR_2_0_8,
     BB_PANEL_INKPLATE6PLUS,
     BB_PANEL_INKPLATE5V2,
-    BB_PANEL_EPDIY_V7_16,
-    BB_PANEL_EPDIY_V7_16_UARTOUT,
+    BB_PANEL_TERMINATOR_2_0,
+    BB_PANEL_TERMINATOR_2_1_2,
     BB_PANEL_V7_RAW,
     BB_PANEL_LILYGO_T5PRO,
     BB_PANEL_LILYGO_T5P4,
     BB_PANEL_TRMNL_X,
     BB_PANEL_EPDINKY_P4,
     BB_PANEL_EPDINKY_P4_16,
+    // Original FastEPD wiring; Terminator variants above keep their existing IDs.
+    BB_PANEL_EPDIY_V7,
+    BB_PANEL_EPDIY_V7_16,
     BB_PANEL_CUSTOM,
     BB_PANEL_VIRTUAL,
     BB_PANEL_COUNT
@@ -87,7 +90,7 @@ enum {
     BBEP_DISPLAY_ED0970TC1,
     BBEP_DISPLAY_ED103TC2,
     BBEP_DISPLAY_ED052TC4,
-    BBEP_DISPLAY_ED1150C1,
+    BBEP_DISPLAY_ED115OC1,
     BBEP_DISPLAY_COUNT
 };
 
@@ -268,9 +271,11 @@ class FASTEPD
     int einkPower(int bOn);
     // Progress an asynchronous panel power-down. Returns true while pending.
     bool servicePower(void);
+    bool powerDownFailed(void) const;
     bool powerTransitionPending(void) const { return _state.powerDownPhase != 0; }
     void deInit(void) {if (_state.pfnIODeInit) (*_state.pfnIODeInit)(&_state);}
     int fullUpdate(int iClearMode = CLEAR_SLOW, bool bKeepOn = false, BB_RECT *pRect = NULL);
+    const uint8_t *visibleBuffer(void) const { return _state.pVisibleBW; }
     uint32_t fullUpdateSerial(void) const { return _state.fullUpdateSerial; }
     // Run the black half of CLEAR_FAST before rendering. Leaves a neutral
     // panel powered on and the framebuffer intact; finish with CLEAR_EX_FAST.

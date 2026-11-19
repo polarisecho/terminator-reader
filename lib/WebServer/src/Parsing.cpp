@@ -42,36 +42,17 @@ const char * _http_method_str[] = {
 static const char Content_Type[] PROGMEM = "Content-Type";
 static const char filename[] PROGMEM = "filename";
 
-static char* readBytesWithTimeout(WiFiClient& client, size_t maxLength, size_t& dataLength, int timeout_ms)
-{
-  char *buf = nullptr;
-  dataLength = 0;
-  while (dataLength < maxLength) {
-    int tries = timeout_ms;
-    size_t newLength;
-    while (!(newLength = client.available()) && tries--) delay(1);
-    if (!newLength) {
-      break;
-    }
-    if (!buf) {
-      buf = (char *) malloc(newLength + 1);
-      if (!buf) {
-        return nullptr;
-      }
-    }
-    else {
-      char* newBuf = (char *) realloc(buf, dataLength + newLength + 1);
-      if (!newBuf) {
-        free(buf);
-        return nullptr;
-      }
-      buf = newBuf;
-    }
-    client.readBytes(buf + dataLength, newLength);
-    dataLength += newLength;
-    buf[dataLength] = '\0';
+#include <limits.h>
+
+static bool parseBodyLength(const String& value, int& length) {
+  if (!value.length()) return false;
+  length = 0;
+  for (unsigned i = 0; i < value.length(); ++i) {
+    const int digit = value[i] - '0';
+    if (digit < 0 || digit > 9 || length > (INT_MAX - digit) / 10) return false;
+    length = length * 10 + digit;
   }
-  return buf;
+  return true;
 }
 
 bool WebServer::_parseRequest(WiFiClient& client) {
@@ -138,6 +119,7 @@ bool WebServer::_parseRequest(WiFiClient& client) {
     String headerValue;
     bool isForm = false;
     bool isEncoded = false;
+    bool hasLength = false;
     //parse headers
     while(1){
       req = client.readStringUntil('\r');
@@ -168,12 +150,24 @@ bool WebServer::_parseRequest(WiFiClient& client) {
           isForm = true;
         }
       } else if (headerName.equalsIgnoreCase(F("Content-Length"))){
-        _clientContentLength = headerValue.toInt();
+        if (hasLength || !parseBodyLength(headerValue, _clientContentLength)) {
+          send(400, "text/plain", "Invalid Content-Length");
+          return false;
+        }
+        hasLength = true;
+      } else if (_bodyLimit && headerName.equalsIgnoreCase(F("Transfer-Encoding"))){
+        send(400, "text/plain", "Transfer-Encoding is unsupported");
+        return false;
       } else if (headerName.equalsIgnoreCase(F("Host"))){
         _hostHeader = headerValue;
       }
     }
 
+    if (_bodyLimit && (static_cast<size_t>(_clientContentLength) > _bodyLimit(_currentUri, isForm) ||
+                       (isForm && !_clientContentLength))) {
+      send(413, "text/plain", "Request body too large");
+      return false;
+    }
     if (!isForm && _currentHandler && _currentHandler->canRaw(_currentUri)){
       log_v("Parse raw");
       _currentRaw.reset(new HTTPRaw());
@@ -184,30 +178,42 @@ bool WebServer::_parseRequest(WiFiClient& client) {
       _currentHandler->raw(*this, _currentUri, *_currentRaw);
       _currentRaw->status = RAW_WRITE;
 
-      const bool received = _clientContentLength >= 0 && readRawBody(
+      bool cancelled = false;
+      const bool received = readRawBody(
         client, static_cast<size_t>(_clientContentLength), _currentRaw->buf,
         sizeof(_currentRaw->buf), HTTP_MAX_POST_WAIT,
         [this](size_t count) {
           _currentRaw->currentSize = count;
           _currentRaw->totalSize += count;
           _currentHandler->raw(*this, _currentUri, *_currentRaw);
-        }, []() { return uint32_t(millis()); }, []() { delay(1); });
+        }, []() { return uint32_t(millis()); }, []() { delay(1); },
+        [this, &cancelled]() {
+          cancelled = _uploadPoll && !_uploadPoll(_currentUri);
+          return !cancelled;
+        });
       if (!received) {
         _currentRaw->status = RAW_ABORTED;
         _currentHandler->raw(*this, _currentUri, *_currentRaw);
+        if (cancelled) send(409, "application/json", "{\"code\":\"cancelled\",\"message\":\"上传已取消\"}");
         return false;
       }
       _currentRaw->status = RAW_END;
       _currentHandler->raw(*this, _currentUri, *_currentRaw);
       log_v("Finish Raw");
     } else if (!isForm) {
-      size_t plainLength;
-      char* plainBuf = readBytesWithTimeout(client, _clientContentLength, plainLength, HTTP_MAX_POST_WAIT);
-      if (plainLength < _clientContentLength) {
-      	free(plainBuf);
-      	return false;
-      }
       if (_clientContentLength > 0) {
+        const size_t length = static_cast<size_t>(_clientContentLength);
+        char* plainBuf = static_cast<char*>(malloc(length + 1));
+        if (!plainBuf) { send(503, "text/plain", "Request buffer unavailable"); return false; }
+        size_t offset = 0;
+        uint8_t buffer[1024];
+        const bool received = readRawBody(client, length, buffer,
+            sizeof(buffer), HTTP_MAX_POST_WAIT, [&](size_t count) {
+              memcpy(plainBuf + offset, buffer, count);
+              offset += count;
+            }, []() { return uint32_t(millis()); }, []() { delay(1); });
+        if (!received || memchr(plainBuf, '\0', length)) { free(plainBuf); return false; }
+        plainBuf[length] = '\0';
         if(isEncoded){
           //url encoded form
           if (searchStr != "") searchStr += '&';
@@ -221,7 +227,6 @@ bool WebServer::_parseRequest(WiFiClient& client) {
           arg.value = String(plainBuf);
         }
 
-        log_v("Plain: %s", plainBuf);
         free(plainBuf);
       } else {
         // No content - but we can still have arguments in the URL.
@@ -337,11 +342,16 @@ void WebServer::_uploadWriteByte(uint8_t b){
 }
 
 int WebServer::_uploadReadByte(WiFiClient& client) {
+  if (_uploadPoll && !_uploadPoll(_currentUri)) return -2;
   int res = client.read();
 
   if (res < 0) {
-    while(!client.available() && client.connected())
+    const uint32_t started = millis();
+    while(!client.available() && client.connected()) {
+      if (_uploadPoll && !_uploadPoll(_currentUri)) return -2;
+      if (uint32_t(millis() - started) >= HTTP_MAX_POST_WAIT) return -1;
       delay(2);
+    }
 
     res = client.read();
   }
@@ -407,6 +417,8 @@ bool WebServer::_parseForm(WiFiClient& client, String boundary, uint32_t len){
               line = client.readStringUntil('\r');
               client.readStringUntil('\n');
               if (line.startsWith("--"+boundary)) break;
+              if (!client.connected() || line.length() > 1024 ||
+                  argValue.length() + line.length() + 1 > 1024) return false;
               if (argValue.length() > 0) argValue += "\n";
               argValue += line;
             }
@@ -444,7 +456,10 @@ bool WebServer::_parseForm(WiFiClient& client, String boundary, uint32_t len){
                 int ret = _uploadReadByte(client);
                 if (ret < 0) {
                     // Unexpected, we should have had data available per above
-                    return _parseFormUploadAborted();
+                    _parseFormUploadAborted();
+                    if (ret == -2)
+                        send(409, "application/json", "{\"code\":\"cancelled\",\"message\":\"上传已取消\"}");
+                    return false;
                 }
                 char in = (char) ret;
                 if (in == fastBoundary[ boundaryPtr ]) {

@@ -1,0 +1,27 @@
+{
+  "name": "FreeType",
+  "version": "2.14.3",
+  "description": "Pinned, reduced static CFF/TrueType grayscale font engine for the reader",
+  "license": "FTL",
+  "build": {
+    "srcDir": "upstream/src",
+    "includeDir": "upstream/include",
+    "srcFilter": [
+      "-<*>",
+      "+<base/ftbase.c>",
+      "+<base/ftinit.c>",
+      "+<base/ftsystem.c>",
+      "+<base/ftdebug.c>",
+      "+<cff/cff.c>",
+      "+<truetype/truetype.c>",
+      "+<sfnt/sfnt.c>",
+      "+<psaux/psaux.c>",
+      "+<psnames/psnames.c>",
+      "+<pshinter/pshinter.c>",
+      "+<smooth/smooth.c>"
+    ],
+    "flags": [
+      "-DFT2_BUILD_LIBRARY"
+    ]
+  }
+}

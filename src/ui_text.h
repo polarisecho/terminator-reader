@@ -4,7 +4,7 @@
 #include <string.h>
 
 // A fitted UI label must account for bitmap overhang, not just pen advance.
-inline int ui_glyph_width(uint16_t cp) {
+inline int ui_glyph_width(uint32_t cp) {
     const GlyphInfo* glyph = utf8font_find_glyph(cp);
     const int advance = get_glyph_adv_width(cp);
     const int ink = glyph ? glyph->glyph_offset_width + glyph->glyph_width : 0;
@@ -12,11 +12,11 @@ inline int ui_glyph_width(uint16_t cp) {
 }
 
 inline void ui_fit_text(const char* source, char* out, size_t capacity,
-                        int width) {
+                        int width, bool footer = false) {
     if (!out || !capacity) return;
     out[0] = 0;
     if (!source || width <= 0) return;
-    const int dots = utf8font_measure_text("...");
+    const int dots = footer ? utf8font_measure_footer_text("...") : utf8font_measure_text("...");
     size_t used = 0, ellipsis_at = 0;
     int pen = 0;
     const char* p = source;
@@ -24,11 +24,14 @@ inline void ui_fit_text(const char* source, char* out, size_t capacity,
         const uint8_t len = utf8_char_length((uint8_t)*p);
         if (!len) { ++p; continue; }
         if (strlen(p) < len) break;
-        const uint16_t cp = decode_utf8_to_codepoint(p, len);
-        if (used + len >= capacity || pen + ui_glyph_width(cp) > width) break;
+        const uint32_t cp = decode_utf8_to_codepoint(p, len);
+        if (footer && utf8font_is_line_break(cp)) break;
+        const FooterGlyphMetrics glyph = footer ? utf8font_footer_glyph_metrics(cp) :
+            FooterGlyphMetrics{get_glyph_adv_width(cp), ui_glyph_width(cp)};
+        if (used + len >= capacity || pen + glyph.right > width) break;
         memcpy(out + used, p, len);
         used += len;
-        pen += get_glyph_adv_width(cp);
+        pen += glyph.advance;
         if (pen + dots <= width && used + 3 < capacity) ellipsis_at = used;
         p += len;
     }
@@ -61,7 +64,7 @@ inline void ui_draw_wrapped_text(const char* text, int x, int y, int right,
             const uint8_t len = utf8_char_length((uint8_t)*text);
             if (!len) { ++text; continue; }
             if (strlen(text) < len) return;
-            const uint16_t cp = decode_utf8_to_codepoint(text, len);
+            const uint32_t cp = decode_utf8_to_codepoint(text, len);
             if (used + len >= sizeof(line) || pen + ui_glyph_width(cp) > right - x)
                 break;
             memcpy(line + used, text, len);
