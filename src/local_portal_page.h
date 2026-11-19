@@ -12,7 +12,7 @@ h2{font-size:22px;letter-spacing:-.035em}h3{font-size:16px}.muted,small{color:va
 header{display:flex;justify-content:space-between;align-items:center;gap:14px;margin-bottom:24px}
 .brand{color:var(--accent);font-size:13px;font-weight:720;letter-spacing:.12em}.connection{text-align:right;color:var(--muted);font-size:13px}
 .pill{display:inline-block;padding:4px 10px;border-radius:20px;background:var(--sage);color:var(--accent);font-weight:690;margin-bottom:3px}
-nav{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:6px;padding:5px;background:#e9e6dc;border-radius:14px;margin-bottom:22px}
+nav{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;padding:5px;background:#e9e6dc;border-radius:14px;margin-bottom:22px}
 button,input,select,textarea{font:inherit;color:inherit}button,input[type=file],input[type=checkbox],select{cursor:pointer}
 button{background:var(--accent);color:white;border:1px solid transparent;border-radius:9px;min-height:42px;padding:8px 14px;font-weight:660}
 button.secondary{background:var(--card);color:var(--accent);border-color:var(--line)}
@@ -36,6 +36,9 @@ label.field{display:grid;gap:4px;color:var(--muted);font-size:13px}.dest{display
 .preview canvas{display:block;width:100%;max-width:325px;height:auto;background:white;box-shadow:0 2px 13px #2a26202b}
 .version{display:grid;gap:7px}.version label{font-weight:680}.version select{max-width:280px}
 .fields{display:grid;grid-template-columns:1fr 1fr;gap:8px}.wide{grid-column:1 / -1}
+.setting-controls{display:grid;gap:8px}.settings-grid{align-items:start}
+.maintenance-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding-block:12px;border-top:1px solid var(--line)}
+.maintenance-row small{margin-top:3px}.maintenance-row button{flex:none}.danger button{color:#8c3627}
 .editor-row,.alarm-row{padding:11px;border:1px solid var(--line);border-radius:10px;display:grid;gap:8px}
 .row-title{display:flex;justify-content:space-between;align-items:center;gap:8px}.row-title button{min-height:32px;padding-block:3px}
 .weekday{display:flex;flex-wrap:wrap;gap:6px 12px}
@@ -48,18 +51,20 @@ label.field{display:grid;gap:4px;color:var(--muted);font-size:13px}.dest{display
 .shot,a{color:var(--accent);overflow-wrap:anywhere}.empty,.shot-date{color:var(--muted)}.shot-date{margin-top:8px;font-weight:680}
 footer{border-top:1px solid var(--line);margin-top:24px;padding-top:13px;display:flex;justify-content:space-between;gap:10px;font-size:13px;color:var(--muted)}
 [hidden]{display:none!important}
-@media(max-width:640px){main{padding:24px 14px}.grid,.stage{grid-template-columns:1fr}.card,.status{padding:15px}.preview canvas{max-width:225px}}
+@media(max-width:640px){main{padding:24px 14px}.grid,.stage{grid-template-columns:1fr}.card,.status{padding:15px}.preview canvas{max-width:225px}
+nav{gap:3px}nav button{padding-inline:2px;font-size:clamp(11px,3.45vw,15px);white-space:normal;line-height:1.25}}
 </style>
 </head>
 <body><main>
 <header><div><div class="brand">晨昏线</div><h1>本地连接</h1></div>
 <div class="connection"><span id="link-mode" class="pill">正在连接</span><div id="clock-status" aria-live="polite">正在读取设备时间…</div></div></header>
 <nav role="tablist" aria-label="本地连接">
-<button id="tab-books" role="tab" aria-selected="true" aria-controls="books">本地传书</button>
-<button id="tab-wifi" role="tab" aria-selected="false" aria-controls="wifi">Wi-Fi 配置</button>
+<button id="tab-wifi" role="tab" aria-selected="true" aria-controls="wifi">Wi-Fi 配置</button>
+<button id="tab-books" role="tab" aria-selected="false" aria-controls="books">本地传书</button>
 <button id="tab-design" role="tab" aria-selected="false" aria-controls="design">封面与闹钟</button>
+<button id="tab-settings" role="tab" aria-selected="false" aria-controls="settings">设备设置</button>
 </nav>
-<section id="books" role="tabpanel" aria-labelledby="tab-books" class="stack transfer-area">
+<section id="books" role="tabpanel" aria-labelledby="tab-books" class="stack transfer-area" hidden>
 <div class="grid">
 <section class="card"><h2>发送书籍</h2><small>TXT 或 EPUB，保存到「待看」。</small>
 <form method="post" action="/upload/book" enctype="multipart/form-data">
@@ -76,7 +81,7 @@ footer{border-top:1px solid var(--line);margin-top:24px;padding-top:13px;display
 <button id="retry-uploads" class="secondary" type="button" hidden>只重试失败项</button></section>
 <details id="screenshot-section" class="status"><summary>截图下载</summary><div id="shots" class="downloads"></div></details>
 </section>
-<section id="wifi" role="tabpanel" aria-labelledby="tab-wifi" class="card" hidden>
+<section id="wifi" role="tabpanel" aria-labelledby="tab-wifi" class="card">
 <div class="panel-title"><h2>连接 Wi-Fi</h2></div>
 <p id="wifi-current" class="muted"></p>
 <form id="wifi-form" class="wifi-form">
@@ -95,7 +100,10 @@ footer{border-top:1px solid var(--line);margin-top:24px;padding-top:13px;display
 </div>
 <div id="design-content" class="stack"></div>
 </section>
-<footer><span>Terminator</span><span>阅读器设置 · 预留</span></footer>
+<section id="settings" role="tabpanel" aria-labelledby="tab-settings" class="stack" hidden>
+<div id="settings-content" class="grid settings-grid"></div>
+</section>
+<footer><span>Terminator</span></footer>
 </main>
 <script>
 const state=document.getElementById('state'),segments=document.getElementById('segments'),

@@ -1,14 +1,19 @@
 #include "local_portal.h"
 
+#include "app_image_set.h"
+#include "app_settings.h"
 #include "boot_cover.h"
 #include "cover_image.h"
+#include "img.h"
 #include "local_network.h"
 #include "network_time.h"
 #include "reader_alarm.h"
 #include "reader_cloud.h"
+#include "reader_storage.h"
 #include "sysmode.h"
 
 #include <Arduino.h>
+#include <SD_MMC.h>
 #include <WebServer.h>
 #include <WiFi.h>
 #include <cJSON.h>
@@ -26,6 +31,30 @@ FILE* image_upload = nullptr;
 size_t image_bytes = 0;
 int image_status = 400;
 char image_id[65];
+
+struct PortalSetting {
+    const char* name;
+    ReaderSetting setting;
+};
+constexpr PortalSetting settings[] = {
+    {"font", ReaderSetting::Font},
+    {"footerRight", ReaderSetting::FooterRight},
+    {"footerCenter", ReaderSetting::FooterCenter},
+    {"galleryLayout", ReaderSetting::GalleryLayout},
+    {"galleryLinear", ReaderSetting::GalleryLinear},
+    {"galleryFullscreen", ReaderSetting::GalleryFullscreen},
+    {"galleryNames", ReaderSetting::GalleryNames},
+    {"galleryDither", ReaderSetting::GalleryDither},
+    {"galleryRefreshThumbnails", ReaderSetting::GalleryRefreshThumbnails},
+    {"dailyStats", ReaderSetting::DailyStats},
+    {"hideShortRecords", ReaderSetting::HideShortRecords},
+    {"autoSync", ReaderSetting::AutoSync},
+    {"autoSleep", ReaderSetting::AutoSleep},
+    {"sleepMinutes", ReaderSetting::SleepMinutes},
+    {"keepBootCover", ReaderSetting::KeepBootCover},
+    {"alarmEnabled", ReaderSetting::AlarmEnabled},
+    {"offline", ReaderSetting::Offline},
+};
 
 bool hotspot_request(WebServer& server) {
     const auto mode = WiFi.getMode();
@@ -100,6 +129,7 @@ void send_state(WebServer& server) {
     cJSON_AddBoolToObject(state.get(), "ntpSynced", network_time_succeeded());
     cJSON_AddBoolToObject(state.get(), "cloudBound", reader_cloud_bound());
     cJSON_AddBoolToObject(state.get(), "cloudBusy", reader_cloud_busy());
+    cJSON_AddBoolToObject(state.get(), "offline", reader_cloud_offline());
     cJSON_AddStringToObject(state.get(), "cloudStatus", reader_cloud_message());
     send_json(server, state.get());
 }
@@ -265,6 +295,10 @@ void select_source(WebServer& server) {
 void sync_cloud(WebServer& server) {
     const auto body = request_json(server);
     if (!body) return;
+    if (reader_cloud_offline()) {
+        failure(server, 409, "离线模式已开启，VP 连接已暂停");
+        return;
+    }
     if (WiFi.status() != WL_CONNECTED || !WiFi.localIP()[0] || !reader_cloud_bound()) {
         failure(server, 409, "请先让阅读器连接 Wi-Fi 并绑定云端账号");
         return;
@@ -279,6 +313,69 @@ void sync_cloud(WebServer& server) {
         ? reader_cloud_sync_alarm(width, height) : reader_cloud_sync_cover(width, height);
     if (started) server.send(202);
     else failure(server, 503, reader_cloud_message());
+}
+
+void send_settings(WebServer& server) {
+    Json data(cJSON_CreateObject(), cJSON_Delete);
+    for (const auto& spec : settings)
+        cJSON_AddNumberToObject(data.get(), spec.name, app_settings_value(spec.setting));
+    send_json(server, data.get());
+}
+
+void save_setting(WebServer& server) {
+    const auto body = request_json(server);
+    if (!body) return;
+    const auto* name = field(body.get(), "setting");
+    uint32_t value;
+    if (!cJSON_IsString(name) || !unsigned_field(body.get(), "value", UINT8_MAX, value)) {
+        failure(server, 400, "设置名称或值无效");
+        return;
+    }
+    for (const auto& spec : settings) {
+        if (strcmp(name->valuestring, spec.name)) continue;
+        switch (app_settings_set(spec.setting, value)) {
+            case ReaderSettingResult::Saved: server.send(204); break;
+            case ReaderSettingResult::Invalid: failure(server, 400, "设置值不受支持"); break;
+            case ReaderSettingResult::Busy: failure(server, 409, "VP 任务尚未结束，请结束后开启离线模式"); break;
+            case ReaderSettingResult::StorageError: failure(server, 503, "设备设置写入失败"); break;
+        }
+        return;
+    }
+    failure(server, 400, "这项设置不可修改");
+}
+
+void run_maintenance(WebServer& server) {
+    const auto body = request_json(server);
+    if (!body) return;
+    const auto* operation = field(body.get(), "operation");
+    if (!cJSON_IsString(operation) || !cJSON_IsTrue(field(body.get(), "confirmed"))) {
+        failure(server, 400, "请确认要执行的清理操作");
+        return;
+    }
+    const char* name = operation->valuestring;
+    const bool overrides = strcmp(name, "galleryOverrides") == 0;
+    const bool caches = strcmp(name, "caches") == 0;
+    const bool s2 = strcmp(name, "s2") == 0;
+    if (!overrides && !caches && !s2) {
+        failure(server, 400, "未知的清理操作");
+        return;
+    }
+    if (reader_cloud_busy() || reader_document_is_open()) {
+        failure(server, 409, "请先退出书籍或等待云端任务结束");
+        return;
+    }
+    if (SD_MMC.cardType() == CARD_NONE) {
+        failure(server, 503, "TF 卡未挂载");
+        return;
+    }
+    if (overrides && !image_set_clear_overrides()) {
+        failure(server, 503, "清空图片专属设置失败");
+        return;
+    }
+    const bool ok = overrides ? img_clear_all_gallery_caches() :
+                    caches ? reader_storage_clear_generated_caches() : reader_storage_clear_s2_contents();
+    if (ok) server.send(204);
+    else failure(server, 500, "有项目未能清理，请检查 TF 卡后重试");
 }
 
 void write_image_upload(WebServer& server, const HTTPRaw& raw) {
@@ -381,7 +478,8 @@ size_t local_portal_body_limit(const String& uri) {
     if (uri == "/portal/cover") return 8600;
     if (uri == "/portal/alarm") return 2048;
     if (uri == "/portal/time") return 96;
-    if (uri == "/portal/source" || uri == "/portal/cloud") return 128;
+    if (uri == "/portal/source" || uri == "/portal/cloud" ||
+        uri == "/portal/settings" || uri == "/portal/maintenance") return 128;
     return 0;
 }
 
@@ -394,6 +492,9 @@ void register_local_portal_routes(WebServer& server) {
     server.on("/portal/alarm", HTTP_POST, [&] { save_alarm(server); });
     server.on("/portal/source", HTTP_POST, [&] { select_source(server); });
     server.on("/portal/cloud", HTTP_POST, [&] { sync_cloud(server); });
+    server.on("/portal/settings", HTTP_GET, [&] { send_settings(server); });
+    server.on("/portal/settings", HTTP_POST, [&] { save_setting(server); });
+    server.on("/portal/maintenance", HTTP_POST, [&] { run_maintenance(server); });
     server.on("/portal/image", HTTP_GET, [&] { send_image(server); });
     server.addHandler(new CoverImageUpload());
 }

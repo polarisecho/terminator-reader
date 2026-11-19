@@ -65,6 +65,8 @@ size_t reader_storage_daily_load(ReaderDailyRecord* records,
 // Remove all disposable reader indexes/render caches, preserving progress.
 bool reader_storage_clear_all_caches();
 bool reader_storage_clear_caches(bool secondary);
+bool reader_storage_clear_generated_caches();
+bool reader_storage_clear_s2_contents();
 bool reader_storage_clear_reading_data(bool secondary);
 const char* reader_storage_cache_root();
 const char* reader_storage_render_cache_root();

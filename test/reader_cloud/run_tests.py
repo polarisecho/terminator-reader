@@ -205,6 +205,34 @@ int main() {
     assert(reader_storage_clear_all_caches());
     assert(!std::filesystem::exists(secondary_cache));
     assert(reader_storage_state_load(id,&preserved));
+    std::filesystem::create_directories("fixture/Books2/Inbox");
+    std::filesystem::create_directories("fixture/Books2/Finished");
+    for (const char* path : {"fixture/Books2/Inbox/e.EPUB", "fixture/Books2/Finished/f.TXT",
+                             "fixture/Books2/Shelf/keep.jpg"}) {
+        FILE* file=fopen(path,"wb");assert(file);fclose(file);
+    }
+    std::filesystem::create_directories(primary_cache);
+    std::filesystem::create_directories(secondary_cache);
+    std::filesystem::create_directories("fixture/temp/temp/reader-s2/cached");
+    std::filesystem::create_directories("fixture/temp/epub-inline/temp/reader-s2/cached");
+    assert(reader_storage_clear_s2_contents());
+    assert(reader_storage_clear_s2_contents());
+    assert(!std::filesystem::exists(paths[3]));
+    assert(!std::filesystem::exists("fixture/Books2/Inbox/e.EPUB"));
+    assert(!std::filesystem::exists("fixture/Books2/Finished/f.TXT"));
+    assert(std::filesystem::exists("fixture/Books2/Shelf/keep.jpg"));
+    assert(std::filesystem::exists("fixture/Books2/Finished"));
+    assert(!std::filesystem::exists(secondary_cache));
+    assert(!std::filesystem::exists("fixture/temp/temp/reader-s2/cached"));
+    assert(!std::filesystem::exists("fixture/temp/epub-inline/temp/reader-s2/cached"));
+    assert(std::filesystem::exists(primary_cache) && std::filesystem::exists(paths[0]));
+    assert(reader_storage_state_load(id,&preserved)&&preserved.reading_seconds==888);
+    std::filesystem::create_directories("fixture/temp/gallery-small/generated");
+    std::filesystem::create_directories("fixture/temp/cover/generated");
+    assert(reader_storage_clear_generated_caches());
+    assert(std::filesystem::is_empty("fixture/temp"));
+    assert(std::filesystem::exists(paths[0]) && reader_storage_state_load(id,&preserved));
+    puts("local maintenance: S2 shelves and caches only, preserved progress, idempotent cleanup and full generated cache cleanup passed");
     reader_storage_set_secondary(false);
     puts("isolated primary/S2 caches, persistent progress and selective record deletion passed");
     puts("account cloud versions, explicit download, no daily duplication and S2 rejection passed");

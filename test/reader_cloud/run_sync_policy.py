@@ -17,7 +17,7 @@ code=r'''
 #include "reader_cloud.h"
 #include "cJSON.h"
 enum Mode{IDLE,SYNC_CHECK,BOOK_SYNC,BOOK_CHECK,BOOK_SEND};Mode mode=IDLE;
-bool bound=true,blocked=false,automatic_pending=false,manual_sync=false,incremental_mode=false;
+bool bound=true,blocked=false,offline=false,automatic_pending=false,manual_sync=false,incremental_mode=false;
 bool conflict_pending=false,download_only=false,take_cloud=false,force_upload=false,full_approved=false,batch_conflict=false,full_preflight=false,compare_upload=false,pending_only=true,reading_flow=false,report_ready=false,sync_succeeded=false,full_cursor_valid=false;
 void* inflight=nullptr;uint32_t allowed_version=0,remote_version=17,user_id=9,due=0;
 int uploaded=0;size_t checked_count=0,changed_count=0,skipped_conflicts=0,book_count=0;
@@ -41,9 +41,13 @@ size_t reader_storage_snapshots(ReaderBookSnapshot* out,size_t,const char* after
 size_t reader_storage_download_targets(ReaderBookSnapshot* out,size_t n,const char* after){return reader_storage_snapshots(out,n,after,0,true);}
 uint64_t reader_storage_book_updated(const char*){return 0;}
 size_t reader_cloud_utf8_prefix(const char*,size_t n){return n;}
-'''+'\n'.join(function(n) for n in ['reader_cloud_sync','reader_cloud_sync_incremental','reader_cloud_sync_normal','reader_cloud_download','books_body','skip_incremental_conflict','field','decode_book_recovery'])+r'''
+'''+'\n'.join(function(n) for n in ['offline_blocks_request','reader_cloud_sync','reader_cloud_sync_incremental','reader_cloud_sync_normal','reader_cloud_download','books_body','skip_incremental_conflict','field','decode_book_recovery'])+r'''
 void reset(){mode=IDLE;conflict_pending=false;dirty=true;calls=0;checked_count=0;}
 int main(){
+ offline=true;
+ assert(!reader_cloud_sync(false,true)&&!reader_cloud_sync_incremental()&&!reader_cloud_download());
+ assert(mode==IDLE&&!automatic_pending&&!scan_full);
+ offline=false;
  strcpy(fixture.book_id,"0123456789abcdef");strcpy(fixture.title,"book");fixture.revision=1;
  fixture.page_index=42;fixture.total_pages=123;fixture.bookmark_pages[1]=9;
  fixture.state.position_offset=123456;fixture.state.position_flags=4;

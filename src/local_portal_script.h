@@ -5,8 +5,9 @@ R"JS(
   const cache = new Map();
   const images = new Map();
   const cloudLink = 'https://editor.example.invalid/';
-  let device, phoneSync = '', design = 'boot', activeTab = 'books', renderId = 0;
+  let device, phoneSync = '', design = 'boot', activeTab = 'wifi', renderId = 0;
   let wifiSubmitting = false, cloudJob = null;
+  let settingsLoading = false;
 
   function element(tag, value, className) {
     const node = document.createElement(tag);
@@ -40,8 +41,9 @@ R"JS(
 
   async function refreshDevice() {
     try {
+      const wasOffline = device?.offline;
       device = await get('/portal/state');
-      byId('link-mode').textContent = device.hotspot ? '设备热点' : '局域网';
+      byId('link-mode').textContent = (device.hotspot ? '设备热点' : '局域网') + (device.offline ? ' · 离线' : '');
       if (device.hotspot && !phoneSync) {
         phoneSync = '正在用手机时间校准';
         try {
@@ -75,6 +77,8 @@ R"JS(
           await reloadVersion(finished.page);
           if (activeTab === 'design') await showDesign(device.cloudStatus);
         }
+      } else if (wasOffline !== undefined && wasOffline !== device.offline && activeTab === 'design') {
+        await showDesign();
       }
     } catch {
       byId('link-mode').textContent = '连接中断';
@@ -111,6 +115,7 @@ R"JS(
       byId(node.getAttribute('aria-controls')).hidden = !selected;
     });
     if (tab === 'design') showDesign();
+    if (tab === 'settings') showSettings();
   }
   document.querySelectorAll('[role=tab]').forEach(node => {
     node.onclick = () => setTab(node.getAttribute('aria-controls'));
@@ -174,6 +179,112 @@ R"JS(
     return input;
   }
 
+  const settingGroups = [
+    ['系统与联网', [
+      ['offline', '离线模式', null, '暂停 VP 绑定和云端同步。配网、传书、校时和本机编辑仍可用。'],
+      ['autoSync', '退出本书后自动上传'],
+      ['autoSleep', '自动省电'],
+      ['sleepMinutes', '定时息屏', [0,1,5,10,15,30,60].map(n => [n, n ? n + ' 分钟' : '关闭'])],
+      ['keepBootCover', '封面休眠保留画面'],
+      ['alarmEnabled', '本机闹钟总开关'],
+    ]],
+    ['阅读', [
+      ['font', '阅读字号', [[0,'正文 80 / 大字 100'],[1,'正文 60 / 大字 80'],[2,'正文 40 / 大字 60']],
+        '下次打开书籍时生效。'],
+      ['footerRight', '页脚右侧', [[0,'时间 / 阅读时间轮换'],[1,'时间'],[2,'阅读时间']]],
+      ['footerCenter', '页脚中间', [[0,'总页码'],[1,'章节内页码'],[2,'总百分比'],[3,'章节百分比']]],
+      ['dailyStats', '记录每日阅读时长'],
+      ['hideShortRecords', '隐藏不足 5 分钟的阅读记录'],
+    ]],
+    ['图库', [
+      ['galleryLayout', '列表样式', [[0,'文字'],[1,'小图'],[2,'大图']]],
+      ['galleryLinear', '图片灰阶', [[1,'线性'],[0,'非线性色阶 1']]],
+      ['galleryFullscreen', '默认图片大小', [[0,'原大小'],[1,'全屏']]],
+      ['galleryNames', '显示文件名'],
+      ['galleryDither', 'Floyd–Steinberg 抖动'],
+      ['galleryRefreshThumbnails', '修改图片时更新缩略图'],
+    ]],
+  ];
+
+  function settingCard(title, entries, values) {
+    const card = element('section', undefined, 'card stack');
+    const controls = element('div', undefined, 'setting-controls');
+    const message = element('p', '', 'feedback');
+    message.setAttribute('role', 'status');
+    for (const [key, label, options, note] of entries) {
+      const change = async value => {
+        const input = control.querySelector('input,select');
+        input.disabled = true;
+        feedback(message, '正在保存「' + label + '」…');
+        try {
+          await post('/portal/settings', {setting: key, value: Number(value)});
+          values[key] = Number(value);
+          feedback(message, '已保存「' + label + '」。');
+          if (key === 'offline') await refreshDevice();
+          if (key === 'alarmEnabled' && cache.has('alarm')) cache.get('alarm').data.master = !!value;
+        } catch (error) {
+          if (options) input.value = values[key];
+          else input.checked = !!values[key];
+          feedback(message, error.message, true);
+        } finally { input.disabled = false; }
+      };
+      const control = options
+        ? field(label, selectInput(options, values[key], change))
+        : checkbox(label, !!values[key], change);
+      const row = element('div');
+      row.append(control);
+      if (note) row.append(element('small', note));
+      controls.append(row);
+    }
+    card.append(element('h2', title), controls, message);
+    return card;
+  }
+
+  function maintenanceCard() {
+    const card = element('section', undefined, 'card');
+    const message = element('p', '', 'feedback');
+    message.setAttribute('role', 'status');
+    card.append(element('h2', '存储维护'));
+    const operations = [
+      ['galleryOverrides','清空单图设置','恢复单张图片的旋转、灰阶、大小和抖动为图库默认值。','恢复'],
+      ['caches','清空缓存','清理主书架、S2、图库和封面的可重新生成缓存。','清空'],
+      ['s2','清除 S2 内容','永久删除 S2 的待看、书架、完成三栏中所有 TXT 和 EPUB 及 S2 缓存。保留阅读进度和书签。','删除'],
+    ];
+    for (const [operation, title, detail, action] of operations) {
+      const row = element('div', undefined, 'maintenance-row' + (operation === 's2' ? ' danger' : ''));
+      const text = element('div');
+      text.append(element('h3', title), element('small', detail));
+      const trigger = button(action, async () => {
+        if (!window.confirm(title + '？\n' + detail)) return;
+        const buttons = card.querySelectorAll('button');
+        buttons.forEach(node => { node.disabled = true; });
+        feedback(message, '正在执行「' + title + '」…');
+        try {
+          await post('/portal/maintenance', {operation, confirmed: true});
+          feedback(message, '「' + title + '」已完成。');
+        } catch (error) { feedback(message, error.message, true); }
+        finally { buttons.forEach(node => { node.disabled = false; }); }
+      });
+      trigger.setAttribute('aria-label', title);
+      row.append(text, trigger);
+      card.append(row);
+    }
+    card.append(message);
+    return card;
+  }
+
+  async function showSettings() {
+    if (settingsLoading) return;
+    settingsLoading = true;
+    const target = byId('settings-content');
+    try {
+      const values = await get('/portal/settings');
+      target.replaceChildren(...settingGroups.map(([title,entries]) => settingCard(title, entries, values)), maintenanceCard());
+    } catch (error) {
+      target.replaceChildren(element('p', error.message, 'error'), button('重新读取设置', showSettings));
+    } finally { settingsLoading = false; }
+  }
+
   function versionPanel(page, model, message) {
     const panel = element('section', undefined, 'card version');
     const {data} = model;
@@ -213,7 +324,8 @@ R"JS(
     link.href = cloudLink;
     link.target = '_blank';
     link.rel = 'noopener noreferrer';
-    actions.append(pull, link);
+    if (device?.offline) actions.append(element('small', '离线模式已开启，可查看已缓存的云端版。'));
+    else actions.append(pull, link);
     const canCopy = page === 'alarm' ? data.cloud.revision > 0 : !!data.cloud.document;
     if (model.view === 'cloud' && canCopy) actions.append(button('复制为本机草稿', () => {
       if (model.dirty && !window.confirm('用云端版替换未保存的本机草稿？')) return;

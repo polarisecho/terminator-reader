@@ -18,6 +18,7 @@ bool image_set_open(const char* path, int default_angle,
                     bool default_floyd_steinberg = false);
 void image_set_close();
 void image_set_refresh();
+bool image_set_clear_overrides();
 ImageSetResult image_set_move(int delta);
 ImageSetResult image_set_enter();
 ImageSetResult image_set_back();

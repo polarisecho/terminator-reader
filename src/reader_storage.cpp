@@ -4,6 +4,7 @@
 #include <Arduino.h>
 #include <ctype.h>
 #include <dirent.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -202,7 +203,7 @@ bool remove_cache_tree(const char* path, const char* allowed_root) {
     if (!cache_path_is_under(path, allowed_root) ||
         strcmp(path, allowed_root) == 0) return false;
     struct stat st = {};
-    if (stat(path, &st) != 0) return true;
+    if (stat(path, &st) != 0) return errno == ENOENT;
     if (!S_ISDIR(st.st_mode)) return remove(path) == 0;
     DIR* dir = opendir(path);
     if (!dir) return false;
@@ -223,7 +224,7 @@ bool remove_cache_tree(const char* path, const char* allowed_root) {
 
 bool clear_cache_children(const char* root) {
     DIR* dir = opendir(root);
-    if (!dir) return true;
+    if (!dir) return errno == ENOENT;
     bool ok = true;
     struct dirent* entry = nullptr;
     while ((entry = readdir(dir)) != nullptr) {
@@ -234,6 +235,27 @@ bool clear_cache_children(const char* root) {
                                    entry->d_name);
         if (count <= 0 || static_cast<size_t>(count) >= sizeof(child) ||
             !remove_cache_tree(child, root)) ok = false;
+    }
+    closedir(dir);
+    return ok;
+}
+
+bool clear_secondary_books(const char* folder) {
+    DIR* dir = opendir(folder);
+    if (!dir) return errno == ENOENT;
+    bool ok = true;
+    while (dirent* entry = readdir(dir)) {
+        const char* name = entry->d_name;
+        const char* extension = strrchr(name, '.');
+        if (!extension || (strcasecmp(extension, ".txt") && strcasecmp(extension, ".epub"))) continue;
+        char path[640];
+        const int size = snprintf(path, sizeof(path), "%s/%s", folder, name);
+        if (size <= 0 || static_cast<size_t>(size) >= sizeof(path)) {
+            ok = false;
+            continue;
+        }
+        struct stat st = {};
+        if (stat(path, &st) != 0 || (S_ISREG(st.st_mode) && remove(path) != 0)) ok = false;
     }
     closedir(dir);
     return ok;
@@ -332,11 +354,23 @@ const char* reader_storage_render_cache_root() {
 bool reader_storage_clear_caches(bool secondary) {
     const bool main_ok = clear_cache_children(secondary ? "/sdcard/temp/reader-s2" : "/sdcard/temp/reader");
     const bool render_ok = clear_cache_children(secondary ? "/sdcard/temp/temp/reader-s2" : "/sdcard/temp/temp/reader");
-    return main_ok && render_ok;
+    const bool inline_ok = clear_cache_children(secondary ? "/sdcard/temp/epub-inline/temp/reader-s2"
+                                                          : "/sdcard/temp/epub-inline/temp/reader");
+    return main_ok && render_ok && inline_ok;
 }
 bool reader_storage_clear_all_caches() {
     const bool primary = reader_storage_clear_caches(false);
     return reader_storage_clear_caches(true) && primary;
+}
+bool reader_storage_clear_generated_caches() {
+    return clear_cache_children("/sdcard/temp");
+}
+bool reader_storage_clear_s2_contents() {
+    const bool inbox = clear_secondary_books("/sdcard/Books2/Inbox");
+    const bool shelf = clear_secondary_books("/sdcard/Books2/Shelf");
+    const bool finished = clear_secondary_books("/sdcard/Books2/Finished");
+    const bool caches = reader_storage_clear_caches(true);
+    return inbox && shelf && finished && caches;
 }
 bool reader_storage_clear_reading_data(bool secondary) {
     // Explicit allowlist: preserve card identity, credentials, config and caches.

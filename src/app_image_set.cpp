@@ -478,6 +478,10 @@ void image_set_init(FASTEPD& disp, int x, int y, int right, int line_height) {
     g_prefs_ready = g_prefs.begin("image-set", false);
 }
 
+bool image_set_clear_overrides() {
+    return g_prefs_ready && g_prefs.clear();
+}
+
 void image_set_apply(const char* path, int default_angle,
                      bool default_linear_gray, bool default_fullscreen,
                      bool floyd_steinberg) {

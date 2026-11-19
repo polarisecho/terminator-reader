@@ -4,6 +4,9 @@
 
 // All entry points run on the app task. Only bounded HTTPS work runs off-task.
 void reader_cloud_init();
+bool reader_cloud_offline();
+// Apply only when a previous VP request has finished.
+bool reader_cloud_set_offline(bool enabled);
 void reader_cloud_poll();
 void reader_cloud_check_account();
 bool reader_cloud_start_binding();

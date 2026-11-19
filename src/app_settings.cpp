@@ -228,7 +228,7 @@ int item_count() {
         case VIEW_SYNC_ADVANCED: return 5;
         case VIEW_ROOT: return 9;
         case VIEW_NETWORK: return 5;
-        case VIEW_CONNECTION:return 3;
+        case VIEW_CONNECTION:return 4;
         case VIEW_DEVICE_CLOUD:return 4;
         case VIEW_COVER_SYNC: return 2;
         case VIEW_TIMING: return 4+reader_alarm_config().count;
@@ -290,7 +290,12 @@ const char* item_text(int index, char* out, size_t out_size) {
             static const char* const v[] = {"返回", "本地连接", "立即同步云端", "阅读同步选项", "最近同步结果"};
             return v[index];
         }
-        case VIEW_CONNECTION:return index==0?"返回":index==1?"本地连接":"账号绑定与状态";
+        case VIEW_CONNECTION:
+            if (index == 0) return "返回";
+            if (index == 1) return "本地连接";
+            if (index == 2) return "账号绑定与状态";
+            snprintf(out, out_size, "离线模式  [%s]", reader_cloud_offline() ? "开" : "关");
+            return out;
         case VIEW_DEVICE_CLOUD:
             if (index == 0) return "返回";
             if (index == 1) return "同步开机封面";
@@ -804,7 +809,7 @@ void render() {
     if(g_view==VIEW_SYNC_FULL_CONFIRM){int y=row_y(item_count())+g_line_h/2;draw_wrapped_row("覆盖待看、书架、完成对应的云端书籍快照。每日时长按原规则合并。保留云端其他书籍，S2不参与。",g_x,g_right,5,&y,g_line_h,buf,w,h);}
     if(g_view==VIEW_NETWORK){
         int info_y=row_y(min(item_count(),(g_page+1)*rows_per_page()))+g_line_h/2;
-        const char* status=!reader_cloud_bound()?"尚未绑定账号":g_has_uploads?"书架有未上传的记录或进度":"书架记录已上传（按本地确认回执）";
+        const char* status=reader_cloud_offline()?"离线模式已开启":!reader_cloud_bound()?"尚未绑定账号":g_has_uploads?"书架有未上传的记录或进度":"书架记录已上传（按本地确认回执）";
         draw_wrapped_row(status,g_x,g_right,2,&info_y,g_line_h,buf,w,h);
     }
     if(g_view==VIEW_BOOK_SYNC_DETAIL&&g_compare_books&&g_compare_index<(int)g_compare_count){
@@ -1191,8 +1196,14 @@ void close_choice_panel() {
     else refresh_full();
 }
 
-void persist(const char* key, uint8_t value) {
-    if (g_prefs_ready) g_prefs.putUChar(key, value);
+bool persist(const char* key, uint8_t value) {
+    return g_prefs_ready && g_prefs.putUChar(key, value) == 1;
+}
+
+bool save_toggle(const char* key, bool& setting, bool value) {
+    if (!g_prefs_ready || g_prefs.putBool(key, value) != 1) return false;
+    setting = value;
+    return true;
 }
 
 View parent_view() {
@@ -1439,10 +1450,13 @@ bool app_settings_enter() {
             if (g_select == 1) {
                 g_local_connection_parent = VIEW_CONNECTION;
                 start_local_connection(true);
-            } else {
-                local_network::open_station();
+            } else if (g_select == 2) {
+                if (!reader_cloud_offline()) local_network::open_station();
                 reader_cloud_check_account();
                 set_view(VIEW_ACCOUNT);
+            } else {
+                app_settings_set(ReaderSetting::Offline, !reader_cloud_offline());
+                refresh_item_line(3);
             }
             break;
         case VIEW_DEVICE_CLOUD:
@@ -1453,7 +1467,7 @@ bool app_settings_enter() {
                 g_cover_alarm = false;
                 set_view(VIEW_COVER_IMAGES);
             } else if (g_select == 3) {
-                sysmode_set_keep_boot_cover(!sysmode_keep_boot_cover());
+                app_settings_set(ReaderSetting::KeepBootCover, !sysmode_keep_boot_cover());
                 refresh_item_line(3);
             }
             break;
@@ -1465,7 +1479,7 @@ bool app_settings_enter() {
             }
             break;
         case VIEW_TIMING:
-            if(g_select==1){reader_alarm_set_local_enabled(!reader_alarm_local_enabled());sysmode_alarm_reconfigure();refresh_partial_page();}
+            if(g_select==1){app_settings_set(ReaderSetting::AlarmEnabled,!reader_alarm_local_enabled());refresh_partial_page();}
             else if(g_select==2){g_network_job=4;reader_cloud_sync_alarm(g_disp->width(),g_disp->height());set_view(VIEW_NETWORK_LOG);}
             else if (g_select == 3) { g_cover_alarm = true; set_view(VIEW_COVER_IMAGES); }
             break;
@@ -1524,9 +1538,8 @@ bool app_settings_enter() {
             if (g_select == 1) set_view(VIEW_READING_STATS);
             else if (g_select == 4) { g_sync_parent = VIEW_PRIVACY; set_view(VIEW_SYNC); }
             else {
-                bool& value = g_select == 2 ? g_daily_stats_enabled : g_hide_short_records;
-                value = !value;
-                if (g_prefs_ready) g_prefs.putBool(g_select == 2 ? "daily_stats" : "hide_short", value);
+                const auto setting = g_select == 2 ? ReaderSetting::DailyStats : ReaderSetting::HideShortRecords;
+                app_settings_set(setting, !app_settings_value(setting));
                 refresh_item_line(g_select);
             }
             break;
@@ -1536,8 +1549,7 @@ bool app_settings_enter() {
                 reader_cloud_sync_incremental();
                 set_view(VIEW_NETWORK_LOG);
             } else if (g_select == 2) {
-                g_sync_enabled = !g_sync_enabled;
-                if (g_prefs_ready) g_prefs.putBool("sync_reading", g_sync_enabled);
+                app_settings_set(ReaderSetting::AutoSync, !g_sync_enabled);
                 refresh_item_line(2);
             } else set_view(VIEW_SYNC_ADVANCED);
             break;
@@ -1573,8 +1585,7 @@ bool app_settings_enter() {
                 set_view(VIEW_SLEEP_TIMEOUT, selected);
             }
             else {
-                power_set_auto_sleep_enabled(!power_auto_sleep_enabled());
-                if (g_prefs_ready) g_prefs.putBool("auto_sleep", power_auto_sleep_enabled());
+                app_settings_set(ReaderSetting::AutoSleep, !power_auto_sleep_enabled());
                 refresh_item_line(1);
             }
             break;
@@ -1585,8 +1596,7 @@ bool app_settings_enter() {
             break;
         case VIEW_SLEEP_TIMEOUT:
             if (g_select > 0) {
-                power_set_sleep_timeout_minutes(SLEEP_TIMEOUT_MINUTES[g_select - 1]);
-                persist("sleep_minutes", power_sleep_timeout_minutes());
+                app_settings_set(ReaderSetting::SleepMinutes, SLEEP_TIMEOUT_MINUTES[g_select - 1]);
             }
             set_view(VIEW_SYSTEM, 2);
             break;
@@ -1603,21 +1613,15 @@ bool app_settings_enter() {
             set_view(VIEW_READING_STATS);
             break;
         case VIEW_FOOTER_RIGHT:
-            g_daily_stats_enabled = g_prefs.getBool("daily_stats", true);
-        g_hide_short_records = g_prefs.getBool("hide_short", true);
-        g_sync_enabled = g_prefs.getBool("sync_reading", true);
-        g_footer_right = (ReaderFooterRightMode)g_select;
-            persist("foot_right", g_select);
+            app_settings_set(ReaderSetting::FooterRight, g_select);
             close_choice_panel();
             break;
         case VIEW_FOOTER_CENTER:
-            g_footer_center = (ReaderFooterCenterMode)g_select;
-            persist("foot_center", g_select);
+            app_settings_set(ReaderSetting::FooterCenter, g_select);
             close_choice_panel();
             break;
         case VIEW_FONT:
-            g_font_pair = g_select;
-            persist("font_pair", g_select);
+            app_settings_set(ReaderSetting::Font, g_select);
             close_choice_panel();
             break;
         case VIEW_GALLERY:
@@ -1634,22 +1638,13 @@ bool app_settings_enter() {
                 open_choice_panel(VIEW_GALLERY_SIZE,
                                   g_gallery_fullscreen ? 1 : 0);
             else if (g_select == 4) {
-                g_gallery_show_filename = !g_gallery_show_filename;
-                if (g_prefs_ready)
-                    g_prefs.putBool("gallery_name", g_gallery_show_filename);
+                app_settings_set(ReaderSetting::GalleryNames, !g_gallery_show_filename);
                 refresh_item_line(4);
             } else if (g_select == 5) {
-                g_gallery_fs_dither = !g_gallery_fs_dither;
-                if (g_prefs_ready)
-                    g_prefs.putBool("gallery_fs", g_gallery_fs_dither);
-                img_clear_all_gallery_caches();
+                app_settings_set(ReaderSetting::GalleryDither, !g_gallery_fs_dither);
                 refresh_item_line(5);
             } else if (g_select == 6) {
-                g_gallery_update_thumbnail_on_edit =
-                    !g_gallery_update_thumbnail_on_edit;
-                if (g_prefs_ready)
-                    g_prefs.putBool("gal_thumb_edit",
-                                    g_gallery_update_thumbnail_on_edit);
+                app_settings_set(ReaderSetting::GalleryRefreshThumbnails, !g_gallery_update_thumbnail_on_edit);
                 refresh_item_line(6);
             } else {
                 img_clear_all_gallery_caches();
@@ -1657,21 +1652,15 @@ bool app_settings_enter() {
             }
             break;
         case VIEW_GALLERY_TYPE:
-            g_gallery_type = g_select;
-            persist("gallery_type", g_select);
+            app_settings_set(ReaderSetting::GalleryLayout, g_select);
             close_choice_panel();
             break;
         case VIEW_GALLERY_GRAY:
-            g_gallery_linear_gray = g_select == 0;
-            if (g_prefs_ready)
-                g_prefs.putBool("gallery_linear", g_gallery_linear_gray);
-            img_clear_all_gallery_caches();
+            app_settings_set(ReaderSetting::GalleryLinear, g_select == 0);
             close_choice_panel();
             break;
         case VIEW_GALLERY_SIZE:
-            g_gallery_fullscreen = g_select == 1;
-            if (g_prefs_ready)
-                g_prefs.putBool("gallery_full", g_gallery_fullscreen);
+            app_settings_set(ReaderSetting::GalleryFullscreen, g_select == 1);
             close_choice_panel();
             break;
         case VIEW_FOLDER:
@@ -1790,3 +1779,104 @@ bool app_settings_apply_reader_fonts() {
 bool app_settings_daily_stats_enabled() { return g_daily_stats_enabled; }
 
 bool app_settings_sync_enabled() { return g_sync_enabled; }
+
+uint8_t app_settings_value(ReaderSetting setting) {
+    switch (setting) {
+        case ReaderSetting::Font: return g_font_pair;
+        case ReaderSetting::FooterRight: return g_footer_right;
+        case ReaderSetting::FooterCenter: return g_footer_center;
+        case ReaderSetting::GalleryLayout: return g_gallery_type;
+        case ReaderSetting::GalleryLinear: return g_gallery_linear_gray;
+        case ReaderSetting::GalleryFullscreen: return g_gallery_fullscreen;
+        case ReaderSetting::GalleryNames: return g_gallery_show_filename;
+        case ReaderSetting::GalleryDither: return g_gallery_fs_dither;
+        case ReaderSetting::GalleryRefreshThumbnails: return g_gallery_update_thumbnail_on_edit;
+        case ReaderSetting::DailyStats: return g_daily_stats_enabled;
+        case ReaderSetting::HideShortRecords: return g_hide_short_records;
+        case ReaderSetting::AutoSync: return g_sync_enabled;
+        case ReaderSetting::AutoSleep: return power_auto_sleep_enabled();
+        case ReaderSetting::SleepMinutes: return power_sleep_timeout_minutes();
+        case ReaderSetting::KeepBootCover: return sysmode_keep_boot_cover();
+        case ReaderSetting::AlarmEnabled: return reader_alarm_local_enabled();
+        case ReaderSetting::Offline: return reader_cloud_offline();
+    }
+    return 0;
+}
+
+ReaderSettingResult app_settings_set(ReaderSetting setting, uint8_t value) {
+    using Result = ReaderSettingResult;
+    uint8_t maximum = 1;
+    switch (setting) {
+        case ReaderSetting::Font:
+        case ReaderSetting::FooterRight:
+        case ReaderSetting::GalleryLayout: maximum = 2; break;
+        case ReaderSetting::FooterCenter: maximum = 3; break;
+        case ReaderSetting::SleepMinutes:
+            if (normalize_sleep_timeout(value) != value) return Result::Invalid;
+            maximum = value;
+            break;
+        default: break;
+    }
+    if (value > maximum) return Result::Invalid;
+    if (app_settings_value(setting) == value) return Result::Saved;
+    bool saved = false;
+    switch (setting) {
+        case ReaderSetting::Font:
+            if ((saved = persist("font_pair", value))) g_font_pair = value;
+            break;
+        case ReaderSetting::FooterRight:
+            if ((saved = persist("foot_right", value))) g_footer_right = static_cast<ReaderFooterRightMode>(value);
+            break;
+        case ReaderSetting::FooterCenter:
+            if ((saved = persist("foot_center", value))) g_footer_center = static_cast<ReaderFooterCenterMode>(value);
+            break;
+        case ReaderSetting::GalleryLayout:
+            if ((saved = persist("gallery_type", value))) g_gallery_type = value;
+            break;
+        case ReaderSetting::GalleryLinear:
+            saved = save_toggle("gallery_linear", g_gallery_linear_gray, value);
+            if (saved) img_clear_all_gallery_caches();
+            break;
+        case ReaderSetting::GalleryFullscreen:
+            saved = save_toggle("gallery_full", g_gallery_fullscreen, value);
+            break;
+        case ReaderSetting::GalleryNames:
+            saved = save_toggle("gallery_name", g_gallery_show_filename, value);
+            break;
+        case ReaderSetting::GalleryDither:
+            saved = save_toggle("gallery_fs", g_gallery_fs_dither, value);
+            if (saved) img_clear_all_gallery_caches();
+            break;
+        case ReaderSetting::GalleryRefreshThumbnails:
+            saved = save_toggle("gal_thumb_edit", g_gallery_update_thumbnail_on_edit, value);
+            break;
+        case ReaderSetting::DailyStats:
+            saved = save_toggle("daily_stats", g_daily_stats_enabled, value);
+            break;
+        case ReaderSetting::HideShortRecords:
+            saved = save_toggle("hide_short", g_hide_short_records, value);
+            break;
+        case ReaderSetting::AutoSync:
+            saved = save_toggle("sync_reading", g_sync_enabled, value);
+            break;
+        case ReaderSetting::AutoSleep:
+            saved = g_prefs_ready && g_prefs.putBool("auto_sleep", value) == 1;
+            if (saved) power_set_auto_sleep_enabled(value);
+            break;
+        case ReaderSetting::SleepMinutes:
+            if ((saved = persist("sleep_minutes", value))) power_set_sleep_timeout_minutes(value);
+            break;
+        case ReaderSetting::KeepBootCover:
+            saved = sysmode_set_keep_boot_cover(value);
+            break;
+        case ReaderSetting::AlarmEnabled:
+            saved = reader_alarm_set_local_enabled(value);
+            if (saved) sysmode_alarm_reconfigure();
+            break;
+        case ReaderSetting::Offline:
+            if (value && reader_cloud_busy()) return Result::Busy;
+            saved = reader_cloud_set_offline(value);
+            break;
+    }
+    return saved ? Result::Saved : Result::StorageError;
+}

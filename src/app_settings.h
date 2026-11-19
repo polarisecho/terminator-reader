@@ -70,3 +70,14 @@ bool app_settings_daily_stats_enabled();
 bool app_settings_daily_stats_enabled();
 
 bool app_settings_sync_enabled();
+
+enum class ReaderSetting : uint8_t {
+    Font, FooterRight, FooterCenter,
+    GalleryLayout, GalleryLinear, GalleryFullscreen, GalleryNames, GalleryDither, GalleryRefreshThumbnails,
+    DailyStats, HideShortRecords, AutoSync, AutoSleep, SleepMinutes, KeepBootCover, AlarmEnabled,
+    Offline,
+};
+
+enum class ReaderSettingResult { Saved, Invalid, Busy, StorageError };
+uint8_t app_settings_value(ReaderSetting setting);
+ReaderSettingResult app_settings_set(ReaderSetting setting, uint8_t value);

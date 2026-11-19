@@ -14,7 +14,11 @@ code=r'''#include <cassert>
 #include <cstdio>
 #include <cstdlib>
 #include "reader_cloud.h"
+#include "reader_cover_log.h"
 bool conflict_pending=false,busy=false,opened=false,automatic_pending=false,take_cloud=false,force_upload=false,download_only=false,enabled=true,sync_succeeded=false;
+bool offline=false,ready=true;
+ReaderCoverLog cover_log;
+struct { bool stored=false, fail=false; size_t putBool(const char*,bool value){if(fail)return 0;stored=value;return 1;} } prefs;
 bool manual_sync=false,incremental_mode=false;int all_sync_stage=0,paused_stage=0,begin_count=0,done_count=0;
 uint32_t allowed_version=0,remote_version=7,due=0;char book_cursor[17]="oldcursor";
 struct Book{char book_id[17];};Book book;Book* book_batch=&book;
@@ -23,12 +27,20 @@ void* ps_malloc(size_t n){return malloc(n);}uint32_t millis(){return 10;}
 bool reader_cloud_busy(){return busy;}bool reader_document_is_open(){return opened;}bool app_settings_sync_enabled(){return enabled;}
 void say(const char*){}void finish(const char*){mode=IDLE;all_sync_stage=0;}bool begin(Mode next){mode=next;++begin_count;return true;}
 void step_done(const char*){++done_count;}
-'''+s[s.index('struct CheckedBook'):s.index('void step_done(const char* text);')]+function('reader_cloud_book_closed')+'\n'+function('reader_cloud_resolve_conflict')+'\n'+function('complete_book_scan')+r'''
+'''+s[s.index('struct CheckedBook'):s.index('void step_done(const char* text);')]+'\n'.join(
+    function(name) for name in ('offline_blocks_request','reader_cloud_set_offline','reader_cloud_book_closed',
+                               'reader_cloud_resolve_conflict','complete_book_scan'))+r'''
 int main(){
  reader_cloud_book_closed(false);assert(!automatic_pending);
  enabled=false;reader_cloud_book_closed(true);assert(!automatic_pending);
  enabled=true;reader_cloud_book_closed(true);assert(automatic_pending);
  busy=true;reader_cloud_book_closed(true);assert(automatic_pending);busy=false;
+ busy=true;assert(!reader_cloud_set_offline(true)&&!offline);busy=false;
+ prefs.fail=true;assert(!reader_cloud_set_offline(true)&&!offline);prefs.fail=false;
+ conflict_pending=true;
+ assert(reader_cloud_set_offline(true)&&offline&&prefs.stored&&!automatic_pending&&!conflict_pending);
+ reader_cloud_book_closed(true);assert(!automatic_pending);
+ assert(reader_cloud_set_offline(false)&&!offline&&!prefs.stored);
  conflict_pending=true;opened=true;reader_cloud_resolve_conflict(2);assert(conflict_pending&&begin_count==0);opened=false;
  manual_sync=true;incremental_mode=false;paused_stage=1;reader_cloud_resolve_conflict(2);
  assert(!conflict_pending&&take_cloud&&!force_upload&&allowed_version==7&&all_sync_stage==1&&begin_count==1);

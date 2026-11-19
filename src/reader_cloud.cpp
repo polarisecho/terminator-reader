@@ -49,6 +49,7 @@ struct Job {
 };
 Preferences prefs;
 bool ready = false, bound = false, blocked = false, leased = false;
+bool offline = false;
 bool cancelled = false, automatic_pending = false, manual_sync = false;
 bool sync_succeeded = false;
 char token[65] = {}, device_id[13] = {}, account[128] = "未登录";
@@ -140,6 +141,11 @@ void say(const char* text) {
     snprintf(message, sizeof(message), "%s", text);
     ++revision;
 }
+bool offline_blocks_request() {
+    if (!offline) return false;
+    say("离线模式已开启，VP 连接已暂停");
+    return true;
+}
 void finish(const char* text) {
     mode = IDLE;
     if (reading_flow && !conflict_pending) {
@@ -180,6 +186,7 @@ bool ensure_token() {
     return true;
 }
 bool begin(Mode next) {
+    if (offline_blocks_request()) return false;
     if (mode != IDLE || inflight) return false;
     if (!ready || !results) { say("网络任务初始化失败"); return false; }
     cover_log.clear();cover_logging=true;calibration_logged=false;
@@ -687,6 +694,7 @@ void reader_cloud_init() {
     ready = prefs.begin("reader_cloud", false);
     results = xQueueCreate(1, sizeof(Job*));
     if (ready) {
+        offline = prefs.getBool("offline", false);
         prefs.getString("token", token, sizeof(token));
         user_id = prefs.getUInt("user", 0);
         bound = user_id && strlen(token) == 64;
@@ -695,7 +703,26 @@ void reader_cloud_init() {
     }
     if (!bound) snprintf(account, sizeof(account), "未登录（扫码绑定）");
 }
+bool reader_cloud_offline() { return offline; }
+bool reader_cloud_set_offline(bool enabled) {
+    if (enabled == offline) return true;
+    if (enabled && reader_cloud_busy()) return false;
+    if (!ready || prefs.putBool("offline", enabled) != 1) return false;
+    offline = enabled;
+    if (offline) {
+        automatic_pending = false;
+        conflict_pending = batch_conflict = false;
+        report_ready = false;
+        cover_log.clear();
+        offline_blocks_request();
+    } else {
+        cover_log.clear();
+        say("离线模式已关闭");
+    }
+    return true;
+}
 void reader_cloud_poll() {
+    if (offline) return;
     Job* done = nullptr;
     if (results && xQueueReceive(results, &done, 0) == pdTRUE) {
         inflight = nullptr;
@@ -767,15 +794,17 @@ void reader_cloud_poll() {
     } else {say("检查账号与设备授权…");launch("device", nullptr);}
 }
 void reader_cloud_check_account() {
-    if (bound) begin(ACCOUNT);
+    if (!offline_blocks_request() && bound) begin(ACCOUNT);
 }
 bool reader_cloud_unbind() {
+    if (offline_blocks_request()) return false;
     if (!bound) { say("当前未绑定账号"); return false; }
     if (mode != IDLE || inflight) { say("正在联网，请稍候再试"); return false; }
     automatic_pending = false;
     return begin(UNBIND);
 }
 bool reader_cloud_start_binding() {
+    if (offline_blocks_request()) return false;
     if (mode != IDLE || inflight) return false;
     return ensure_token() && begin(START);
 }
@@ -786,6 +815,10 @@ void reader_cloud_cancel_binding() {
     }
 }
 bool reader_cloud_sync(bool manual,bool full) {
+    if (offline) {
+        if (manual) offline_blocks_request();
+        return false;
+    }
     if (!bound) { if (manual) say("请先在账号页扫码绑定"); return false; }
     if (blocked) { if (manual) say("授权已暂停，请在账号页检查或到网站处理"); return false; }
     if (mode != IDLE || inflight) {
@@ -804,6 +837,7 @@ bool reader_cloud_sync(bool manual,bool full) {
     return begin(SYNC_CHECK);
 }
 bool reader_cloud_sync_cover(int width, int height) {
+    if (offline_blocks_request()) return false;
     if (mode != IDLE || inflight) {
         if(!cover_logging){cover_log.clear();cover_log.append("其他网络任务进行中，请稍后重新同步");++revision;}
         return false;
@@ -819,7 +853,7 @@ bool reader_cloud_sync_cover(int width, int height) {
 ReaderCoverLog& reader_cloud_cover_log() { return cover_log; }
 
 void reader_cloud_book_closed(bool primary) {
-    if(primary && app_settings_sync_enabled()) automatic_pending = true;
+    if(!offline && primary && app_settings_sync_enabled()) automatic_pending = true;
 }
 bool reader_cloud_pending() { return reader_cloud_busy() || automatic_pending; }
 bool reader_cloud_busy() { return mode != IDLE || inflight; }
@@ -833,10 +867,12 @@ const char* reader_cloud_qr_url() { return qr_url; }
 bool reader_cloud_sync_succeeded() { return sync_succeeded; }
 
 bool reader_cloud_sync_alarm(int width,int height){
+    if (offline_blocks_request()) return false;
     cover_width=width;cover_height=height;
     if(!bound){say("请先扫码绑定账号");return false;}return begin(ALARM_SYNC);
 }
 bool reader_cloud_reset_card(){
+    if (bound && offline_blocks_request()) return false;
     if(reader_cloud_busy()){say("请等待网络任务结束后重试清理");return false;}
     if(reader_document_is_open()){say("请先退出当前书籍");return false;}
     automatic_pending=false;
@@ -874,6 +910,7 @@ const char* reader_cloud_conflict_title(){
  if(batch_conflict){static char summary[96];snprintf(summary,sizeof(summary),"本次共 %u 本，其中 %u 本云端版本有变化",(unsigned)checked_count,(unsigned)changed_count);return summary;}
  return book_batch?(book_batch[0].title[0]?book_batch[0].title:book_batch[0].book_id):"";}
 void reader_cloud_resolve_conflict(int choice){
+ if(offline_blocks_request())return;
  if(!conflict_pending||reader_cloud_busy())return;
  if(!choice){conflict_pending=false;automatic_pending=false;finish("已暂缓，本地和云端记录保留");return;}
  if(reader_document_is_open()){say("请先退出书籍再处理云端变化");return;}
