@@ -14,6 +14,7 @@
 #include "reader_storage.h"
 #include "reader_cloud.h"
 #include "reader_alarm.h"
+#include "reader_weather.h"
 #include "network_time.h"
 #include "reader_cloud_protocol.h"
 #include "sysmode.h"
@@ -70,6 +71,7 @@ enum View : uint8_t {
     VIEW_BOOK_SYNC_LIST,
     VIEW_BOOK_SYNC_DETAIL,
     VIEW_SYNC_ADVANCED,
+    VIEW_ALARM_PREVIEW,
 };
 
 bool g_cover_alarm=false;
@@ -81,6 +83,8 @@ FASTEPD* g_disp = nullptr;
 Preferences g_prefs;
 bool g_prefs_ready = false;
 View g_local_connection_parent = VIEW_NETWORK;
+View g_account_parent = VIEW_CONNECTION;
+int g_account_parent_selection = 2;
 bool g_transfer_prefer_hotspot = false;
 ReaderCoverLog g_portal_log;
 local_network::Status g_portal_previous = {};
@@ -186,6 +190,7 @@ const char* title() {
         case VIEW_COVER_IMAGES:return g_cover_alarm?"闹钟图片（本地本版本）":"开机图片（本地本版本）";
         case VIEW_COVER_SYNC: return "同步开机封面";
         case VIEW_TIMING: return "闹钟";
+        case VIEW_ALARM_PREVIEW: return "本机闹钟预览";
         case VIEW_SYNC_DOWNLOAD_CONFIRM:return "从云端恢复到本机";
         case VIEW_SYNC_CONFLICT:return "云端记录有变化";
         case VIEW_SYNC_FULL_CONFIRM:return "用本机覆盖云端";
@@ -227,11 +232,12 @@ int item_count() {
         case VIEW_SYNC: return 4;
         case VIEW_SYNC_ADVANCED: return 5;
         case VIEW_ROOT: return 9;
-        case VIEW_NETWORK: return 5;
+        case VIEW_NETWORK: return 6;
         case VIEW_CONNECTION:return 4;
         case VIEW_DEVICE_CLOUD:return 4;
         case VIEW_COVER_SYNC: return 2;
-        case VIEW_TIMING: return 4+reader_alarm_config().count;
+        case VIEW_TIMING: return 5+reader_alarm_config().count;
+        case VIEW_ALARM_PREVIEW: return 1;
         case VIEW_SYNC_DOWNLOAD_CONFIRM:return 2;
         case VIEW_SYNC_CONFLICT:return 3;
         case VIEW_SYNC_FULL_CONFIRM:return 2;
@@ -259,7 +265,7 @@ int item_count() {
         case VIEW_GALLERY_SIZE: return 2;
         case VIEW_FOLDER:
         case VIEW_MISC: return 1;
-        case VIEW_DEBUG: return 3;
+        case VIEW_DEBUG: return 4;
         case VIEW_DEBUG_GRAYSCALE: return 1;
     }
     return 1;
@@ -288,7 +294,11 @@ const char* item_text(int index, char* out, size_t out_size) {
             return out;
         case VIEW_NETWORK: {
             static const char* const v[] = {"返回", "本地连接", "立即同步云端", "阅读同步选项", "最近同步结果"};
-            return v[index];
+            if (index < 5) return v[index];
+            char status[160];
+            snprintf(status, sizeof(status), "登录状态 · %s", reader_cloud_account());
+            ui_fit_text(status, out, out_size, g_right - g_x);
+            return out;
         }
         case VIEW_CONNECTION:
             if (index == 0) return "返回";
@@ -309,11 +319,13 @@ const char* item_text(int index, char* out, size_t out_size) {
             if(index==1){snprintf(out,out_size,"本机闹钟开关  [%s]",reader_alarm_local_enabled()?"开":"关");return out;}
             if(index==2)return "同步网站闹钟";
             if(index==3)return "闹钟背景图片";
-            auto c=reader_alarm_config();const auto& a=c.alarms[index-4];char repeat[40]={};
+            if(index==4)return "预览本机闹钟画面";
+            auto c=reader_alarm_config();const auto& a=c.alarms[index-5];char repeat[40]={};
             if(a.once_day)snprintf(repeat,sizeof(repeat),"一次性%s",a.once_day*86400ULL+a.minutes*60<=sysmode_rtc_timestamp()?"·已到期":"");
             else if(a.weekdays==127)strcpy(repeat,"每天");else{strcpy(repeat,"周");const char* day[]={"一","二","三","四","五","六","日"};for(int i=0;i<7;++i)if(a.weekdays&(1<<i))strcat(repeat,day[i]);}
-            snprintf(out,out_size,"闹钟 %d %02u:%02u %s [%s]",index-3,a.minutes/60,a.minutes%60,repeat,a.enabled&&c.enabled?"开":"关");return out;
+            snprintf(out,out_size,"闹钟 %d %02u:%02u %s [%s]",index-4,a.minutes/60,a.minutes%60,repeat,a.enabled&&c.enabled?"开":"关");return out;
         }
+        case VIEW_ALARM_PREVIEW: return "没有可预览的本机闹钟画面，确认返回";
         case VIEW_SYNC_DOWNLOAD_CONFIRM:return index==0?"取消 / 返回":"确认下载覆盖待看、书架、完成";
         case VIEW_SYNC_CONFLICT:return index==0?"暂不处理（保留两边）":index==1?(reader_cloud_conflict_is_batch()?"全部上传本地记录":"上传本地记录"):(reader_cloud_conflict_is_batch()?"全部下载云端记录":"下载云端记录");
         case VIEW_SYNC_FULL_CONFIRM:return index==0?"取消 / 返回":"确认上传待看、书架、完成";
@@ -480,7 +492,9 @@ const char* item_text(int index, char* out, size_t out_size) {
         case VIEW_DEBUG:
             if (index == 0) return "返回";
             if (index == 1) return "灰阶测试";
-            return "存储管理";
+            if (index == 2) return "存储管理";
+            snprintf(out, out_size, "整数5分钟触发闹钟 [%s]", reader_alarm_test_enabled() ? "开" : "关");
+            return out;
         case VIEW_DEBUG_GRAYSCALE:
             return "返回";
     }
@@ -807,9 +821,9 @@ void render() {
         draw_wrapped_row(g_view==VIEW_SYNC_CONFLICT?(reader_cloud_conflict_is_batch()?"本次范围内的书籍统一处理，选择一次即可。上传使用本地进度与书签；下载应用云端进度与书签，时长取较大值。":"云端与本机上次确认的版本不同。上传使用本地进度与书签；下载应用云端进度与书签。时长取较大值，不重复累计。"):"使用云端时长、进度和书签覆盖待看、书架、完成中的现有书籍，不做差异确认。云端无记录的书保留本地。S2不参与，每日记录不导入。",g_x,g_right,6,&y,g_line_h,buf,w,h);
     }
     if(g_view==VIEW_SYNC_FULL_CONFIRM){int y=row_y(item_count())+g_line_h/2;draw_wrapped_row("覆盖待看、书架、完成对应的云端书籍快照。每日时长按原规则合并。保留云端其他书籍，S2不参与。",g_x,g_right,5,&y,g_line_h,buf,w,h);}
-    if(g_view==VIEW_NETWORK){
+    if(g_view==VIEW_NETWORK && (reader_cloud_offline() || reader_cloud_bound())){
         int info_y=row_y(min(item_count(),(g_page+1)*rows_per_page()))+g_line_h/2;
-        const char* status=reader_cloud_offline()?"离线模式已开启":!reader_cloud_bound()?"尚未绑定账号":g_has_uploads?"书架有未上传的记录或进度":"书架记录已上传（按本地确认回执）";
+        const char* status=reader_cloud_offline()?"离线模式已开启":g_has_uploads?"书架有未上传的记录或进度":"书架记录已上传（按本地确认回执）";
         draw_wrapped_row(status,g_x,g_right,2,&info_y,g_line_h,buf,w,h);
     }
     if(g_view==VIEW_BOOK_SYNC_DETAIL&&g_compare_books&&g_compare_index<(int)g_compare_count){
@@ -939,6 +953,16 @@ void render() {
 
 void refresh_full() {
     if (!g_disp) return;
+    if (g_view == VIEW_ALARM_PREVIEW) {
+        t2_btn_capture_begin();
+        if (boot_cover_preview_local_alarm(*g_disp)) {
+            g_disp->fullUpdate(CLEAR_NONE, false);
+            g_disp->backupPlane();
+            t2_btn_capture_end();
+            return;
+        }
+        t2_btn_capture_end();
+    }
     if (g_view == VIEW_DEBUG_GRAYSCALE) {
         t2_btn_capture_begin();
         g_disp->setMode(BB_MODE_4BPP);
@@ -1178,6 +1202,14 @@ void start_local_connection(bool hotspot) {
     if (before != g_portal_log.count) refresh_wifi_area();
 }
 
+void open_account_view() {
+    g_account_parent = g_view;
+    g_account_parent_selection = g_select;
+    if (!reader_cloud_offline()) local_network::open_station();
+    reader_cloud_check_account();
+    set_view(VIEW_ACCOUNT);
+}
+
 void open_choice_panel(View view, int selected) {
     g_parent_select = g_select;
     g_view = view;
@@ -1208,11 +1240,12 @@ bool save_toggle(const char* key, bool& setting, bool value) {
 
 View parent_view() {
     switch (g_view) {
-        case VIEW_ACCOUNT: return VIEW_CONNECTION;
+        case VIEW_ACCOUNT: return g_account_parent;
         case VIEW_PRIVACY: return VIEW_ROOT;
         case VIEW_NETWORK: return VIEW_ROOT;
         case VIEW_COVER_SYNC: return VIEW_DEVICE_CLOUD;
         case VIEW_TIMING: return VIEW_SYSTEM;
+        case VIEW_ALARM_PREVIEW: return VIEW_TIMING;
         case VIEW_SCHEDULE: return VIEW_TIMING;
         case VIEW_STORAGE: return VIEW_DEBUG;
         case VIEW_CARD_RESET: return VIEW_STORAGE;
@@ -1358,9 +1391,10 @@ int parent_selection(){
         case VIEW_CONNECTION:return 6;
         case VIEW_DEVICE_CLOUD:return 7;
         case VIEW_TIMING:return 3;
+        case VIEW_ALARM_PREVIEW:return 4;
         case VIEW_STORAGE:return 2;
         case VIEW_SYNC:return g_sync_parent == VIEW_PRIVACY ? 4 : 3;
-        case VIEW_ACCOUNT:return 2;
+        case VIEW_ACCOUNT:return g_account_parent_selection;
         case VIEW_COVER_SYNC:return 1;
         case VIEW_COVER_IMAGES:return g_cover_alarm ? 3 : 2;
         case VIEW_RECENT_SYNC:return 4;
@@ -1445,15 +1479,14 @@ bool app_settings_enter() {
                 g_sync_parent = VIEW_NETWORK;
                 set_view(VIEW_SYNC);
             } else if (g_select == 4) set_view(VIEW_RECENT_SYNC);
+            else if (g_select == 5) open_account_view();
             break;
         case VIEW_CONNECTION:
             if (g_select == 1) {
                 g_local_connection_parent = VIEW_CONNECTION;
                 start_local_connection(true);
             } else if (g_select == 2) {
-                if (!reader_cloud_offline()) local_network::open_station();
-                reader_cloud_check_account();
-                set_view(VIEW_ACCOUNT);
+                open_account_view();
             } else {
                 app_settings_set(ReaderSetting::Offline, !reader_cloud_offline());
                 refresh_item_line(3);
@@ -1482,7 +1515,9 @@ bool app_settings_enter() {
             if(g_select==1){app_settings_set(ReaderSetting::AlarmEnabled,!reader_alarm_local_enabled());refresh_partial_page();}
             else if(g_select==2){g_network_job=4;reader_cloud_sync_alarm(g_disp->width(),g_disp->height());set_view(VIEW_NETWORK_LOG);}
             else if (g_select == 3) { g_cover_alarm = true; set_view(VIEW_COVER_IMAGES); }
+            else if (g_select == 4) set_view(VIEW_ALARM_PREVIEW);
             break;
+        case VIEW_ALARM_PREVIEW: break;
         case VIEW_NETWORK_LOG:
             if(!reader_cloud_busy()){
                 if(g_network_job==1&&g_disp)reader_cloud_sync_all(g_disp->width(),g_disp->height());
@@ -1519,11 +1554,7 @@ bool app_settings_enter() {
             refresh_item_line(g_select);
             break;
         case VIEW_ACCOUNT:
-            if (g_select == 0) {
-                reader_cloud_cancel_binding();
-                local_network::close_ui();
-                set_view(VIEW_ROOT);
-            } else if (g_select == 1) {
+            if (g_select == 1) {
                 if (reader_cloud_bound()) open_choice_panel(VIEW_UNBIND, 1);
                 else if (!reader_cloud_busy()) reader_cloud_start_binding();
             }
@@ -1671,7 +1702,11 @@ bool app_settings_enter() {
         case VIEW_DEBUG:
             if (g_select == 0) set_view(VIEW_ROOT);
             else if (g_select == 1) set_view(VIEW_DEBUG_GRAYSCALE);
-            else set_view(VIEW_STORAGE);
+            else if (g_select == 2) set_view(VIEW_STORAGE);
+            else if (reader_alarm_set_test_enabled(!reader_alarm_test_enabled())) {
+                sysmode_alarm_reconfigure();
+                refresh_item_line(g_select);
+            }
             break;
         case VIEW_DEBUG_GRAYSCALE:
             set_view(VIEW_DEBUG);
@@ -1683,6 +1718,7 @@ bool app_settings_enter() {
 void app_settings_poll() {
     network_time_poll();
     reader_cloud_poll();
+    reader_weather_poll();
     if (g_track_sync_result && !reader_cloud_busy()) {
         g_track_sync_result = false;
         snprintf(g_last_sync_status, sizeof(g_last_sync_status), "%s", reader_cloud_message());

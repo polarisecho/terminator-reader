@@ -8,7 +8,7 @@
 #include "utf8font.h"
 #include "vectorfont.h"
 using std::max;
-constexpr int BB_MODE_1BPP=1, BB_MODE_4BPP=3, BBEP_WHITE=1, BBEP_BLACK=0, CLEAR_FAST=0, BBEP_SUCCESS=0;
+constexpr int BB_MODE_1BPP=1, BB_MODE_4BPP=3, BBEP_WHITE=1, BBEP_BLACK=0, CLEAR_NONE=0, CLEAR_FAST=1, BBEP_SUCCESS=0;
 constexpr int FONT_12x16=0, BUILTIN_FONT=-1;
 static uint32_t now;
 static bool g_alarm_boot=false,g_alarm_checkpoint_boot=false,keep_cover=false;
@@ -74,8 +74,9 @@ struct FASTEPD {
     void backupPlane(){}
     int width(){return 1404;} int height(){return 1872;}
     uint8_t* currentBuffer(){return &pixel;}
-    int fullUpdate(int,bool){
+    int fullUpdate(int clear_mode,bool){
         assert(capture&&font_closes==1);
+        assert(clear_mode == (g_alarm_boot ? CLEAR_NONE : CLEAR_FAST));
         held=tap;callback(nullptr);held=false;callback(nullptr);
         return update_rc;
     }

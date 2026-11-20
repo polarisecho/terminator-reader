@@ -5,6 +5,7 @@ namespace {
 ReaderAlarmConfig config={};bool loaded=false,local_enabled=true;char bound_token[65]={};
 ReaderAlarmConfig local_config={};
 bool use_local=false;
+bool test_enabled = false;
 struct Stored {ReaderAlarmConfig config;char token[65];};
 struct V2Entry {uint16_t minutes;bool enabled;};
 struct V2Config {uint32_t revision;uint16_t minutes;bool enabled,configured;uint8_t count;V2Entry alarms[READER_ALARM_MAX];};
@@ -25,6 +26,7 @@ void load(){
  if(!p.begin("reader_alarm",true))return;
  local_enabled=p.getBool("local_on",true);Stored stored={};
  use_local=p.getBool("use_local",false);
+ test_enabled = p.getBool("test_five", false);
  if(p.getBytesLength("local_v1")==sizeof(local_config)){
   p.getBytes("local_v1",&local_config,sizeof(local_config));
   if(!local_config.revision||!valid_entries(local_config.alarms,local_config.count))local_config={};
@@ -68,6 +70,18 @@ bool reader_alarm_save_local(uint32_t expected_revision,bool enabled,const Reade
 }
 bool reader_alarm_local_enabled(){load();return local_enabled;}
 bool reader_alarm_set_local_enabled(bool enabled){load();Preferences p;if(!p.begin("reader_alarm",false))return false;bool ok=p.putBool("local_on",enabled)==1;p.end();if(ok)local_enabled=enabled;return ok;}
+bool reader_alarm_test_enabled() {
+ load();
+ return test_enabled;
+}
+bool reader_alarm_set_test_enabled(bool enabled) {
+ load();
+ if (test_enabled == enabled) return true;
+ Preferences prefs;
+ if (!prefs.begin("reader_alarm", false) || prefs.putBool("test_five", enabled) != 1) return false;
+ test_enabled = enabled;
+ return true;
+}
 bool reader_alarm_save_many(uint32_t revision,bool enabled,const ReaderAlarmEntry* entries,size_t count,const char* token){
  if(!count||count>READER_ALARM_MAX||!token||strlen(token)!=64)return false;
  if(!valid_entries(entries,count))return false;
@@ -105,4 +119,5 @@ void reader_alarm_reset(){
  loaded=true;
  local_enabled=true;
  use_local=false;
+ test_enabled = false;
 }

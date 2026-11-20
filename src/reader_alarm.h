@@ -15,6 +15,8 @@ bool reader_alarm_save(uint32_t revision,int minutes,bool enabled,const char* to
 bool reader_alarm_save_many(uint32_t revision,bool enabled,const ReaderAlarmEntry* entries,size_t count,const char* token);
 bool reader_alarm_local_enabled();
 bool reader_alarm_set_local_enabled(bool enabled);
+bool reader_alarm_test_enabled();
+bool reader_alarm_set_test_enabled(bool enabled);
 void reader_alarm_clear();
 void reader_alarm_reset();
 inline bool reader_alarm_matches(const ReaderAlarmConfig& c,unsigned minutes){
@@ -46,4 +48,15 @@ inline uint64_t reader_alarm_next(const ReaderAlarmConfig& c,uint64_t now){
    if(e.once_day)break;
   }
  }return next;
+}
+
+inline uint64_t reader_alarm_next_trigger(const ReaderAlarmConfig& config, uint64_t now, bool test) {
+    const uint64_t scheduled = reader_alarm_next(config, now);
+    if (!test || !now) return scheduled;
+    const uint64_t next_five_minutes = (now / 300 + 1) * 300;
+    return !scheduled || next_five_minutes < scheduled ? next_five_minutes : scheduled;
+}
+
+inline bool reader_alarm_trigger_matches(const ReaderAlarmConfig& config, uint64_t now, bool test) {
+    return reader_alarm_matches_at(config, now) || (test && now && (now / 60) % 5 == 0);
 }

@@ -21,8 +21,27 @@ void raster_test(){
     }
     puts("PASS clipped primitives equal crop of full raster; no out-of-bounds writes");
 }
+void circle_test() {
+    Surface screen(105, 105);
+    CoverElement ring = {};
+    ring.kind = COVER_CIRCLE;
+    ring.x = ring.y = 52;
+    ring.radius = 50;
+    ring.stroke = 24;
+    boot_cover_shape(screen, ring);
+    for (int y = 0; y < screen.height(); ++y) for (int x = 0; x < screen.width(); ++x) {
+        const int dx = x - ring.x, dy = y - ring.y;
+        const int distance = dx * dx + dy * dy;
+        assert(screen.pixels[y * screen.width() + x] == (distance > 26 * 26 && distance <= 50 * 50 ? 0 : 15));
+    }
+    ring.stroke = ring.radius;
+    boot_cover_shape(screen, ring);
+    assert(screen.pixels[ring.y * screen.width() + ring.x] == 0);
+    puts("PASS thick circle ring: continuous outline, transparent center, full radius");
+}
 int main() {
     raster_test();
+    circle_test();
     ReaderCoverLog log;
     auto measure = [](const char* line) { return strchr(line, '\n') ? 2 : 1; };
     log.append("connect");
@@ -50,8 +69,9 @@ int main() {
     assert(boot_cover_geometry_valid(c));
     e.width=INT_MAX;assert(!boot_cover_geometry_valid(c));e.width=825;
     e.x=1;assert(boot_cover_geometry_valid(c));e.x=0;
-    e.kind=COVER_CIRCLE;e.x=100;e.y=100;e.radius=100;e.stroke=16;
+    e.kind=COVER_CIRCLE;e.x=100;e.y=100;e.radius=100;e.stroke=42;
     assert(boot_cover_geometry_valid(c));e.radius=101;assert(boot_cover_geometry_valid(c));
+    e.stroke=e.radius+1;assert(!boot_cover_geometry_valid(c));
     e.kind=COVER_LINE;e.x2=824;e.y2=1279;e.stroke=1;
     assert(boot_cover_geometry_valid(c));e.y2=1280;assert(boot_cover_geometry_valid(c));
     e.kind=COVER_TEXT;e.font_size=64;e.font=3;strcpy(e.text,"晨昏线");
@@ -60,6 +80,23 @@ int main() {
     strcpy(e.text," ");assert(!boot_cover_geometry_valid(c));
     strcpy(e.text,"test");e.font_size=513;assert(!boot_cover_geometry_valid(c));e.font_size=64;
     c.count=33;assert(!boot_cover_geometry_valid(c));c.count=1;
+    e.time_style=1;assert(cover_is_dynamic(e));e.time_style=0;assert(!cover_is_dynamic(e));
+    c.count=3;
+    c.elements[0]={};c.elements[1]={};c.elements[2]={};
+    e.kind=COVER_WEATHER_NOW;e.x=20;e.y=20;e.width=400;e.height=180;
+    auto& hours=c.elements[1];hours.kind=COVER_WEATHER_HOURLY;
+    hours.x=305;hours.y=250;hours.width=520;hours.height=200;
+    auto& days=c.elements[2];days.kind=COVER_WEATHER_DAILY;
+    days.x=50;days.y=1080;days.width=740;days.height=200;
+    assert(boot_cover_geometry_valid(c));
+    for(int i=0;i<c.count;++i)assert(cover_is_dynamic(c.elements[i]));
+    ++hours.x;assert(!boot_cover_geometry_valid(c));--hours.x;
+    --days.height;assert(!boot_cover_geometry_valid(c));++days.height;
+    assert(cover_weather_count(hours)==8&&cover_weather_count(days)==5);
+    hours.forecast_count=24;days.forecast_count=7;assert(boot_cover_geometry_valid(c));
+    ++hours.forecast_count;assert(!boot_cover_geometry_valid(c));--hours.forecast_count;
+    ++days.forecast_count;assert(!boot_cover_geometry_valid(c));--days.forecast_count;
+    e.width=INT_MAX;assert(!boot_cover_geometry_valid(c));e.width=400;
     c.width=1280;c.height=825;assert(!boot_cover_geometry_valid(c));
     puts("PASS cover geometry: inclusive edges, overflow, portrait, UTF-8 and font bounds");
 }

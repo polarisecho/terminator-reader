@@ -89,4 +89,4 @@ void img_draw_error_placeholder(FASTEPD& disp, const char* img_path,
 void img_cache_batch_begin(const uint8_t* stable_framebuffer = nullptr);
 void img_cache_batch_end();
 
-bool img_draw_cover(FASTEPD& disp,const char* path,bool png,int x,int y,int width,int height,bool fs,bool linear);
+bool img_draw_cover(FASTEPD& disp,const char* path,bool png,int x,int y,int width,int height,bool fs,bool linear,int mask_paint);

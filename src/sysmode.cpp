@@ -85,7 +85,8 @@ static bool schedule_refresh_alarm() {
     const uint64_t now = sysmode_rtc_timestamp();
     if (!now) return false;
     const ReaderAlarmConfig config=reader_alarm_config();
-    const uint64_t next=reader_alarm_next(config,now);
+    const bool test = reader_alarm_test_enabled();
+    const uint64_t next = reader_alarm_next_trigger(config, now, test);
     if(!next){
         uint8_t status=0;return rtc_read_register(PCF8563_STATUS2_REG,&status)&&
             rtc_write_register(PCF8563_STATUS2_REG,(status&~(PCF8563_AF|PCF8563_AIE))|PCF8563_TF);
@@ -107,7 +108,7 @@ static bool schedule_refresh_alarm() {
     if (!rtc_read_register(PCF8563_STATUS2_REG, &status) ||
         !rtc_write_register(PCF8563_STATUS2_REG, status | PCF8563_AF | PCF8563_TF | PCF8563_AIE) ||
         !rtc_read_register(PCF8563_STATUS2_REG, &status)) return false;
-    return (status & PCF8563_AIE) != 0;
+    return (status & PCF8563_AIE) && (!test || (status & PCF8563_AF) || sysmode_rtc_timestamp() < next);
 }
 
 bool sysmode_alarm_pending() { return g_alarm_notice_until != 0; }
@@ -144,7 +145,8 @@ void sysmode_alarm_poll() {
         const unsigned m = (minute >> 4) * 10 + (minute & 15);
         const unsigned h = (hour >> 4) * 10 + (hour & 15);
         const ReaderAlarmConfig config=reader_alarm_config();
-        if (reader_alarm_matches_at(config,now)&&(now/60)%1440==h*60+m && !(minute & 0x80) && !(hour & 0x80) && m < 60 && h < 24)
+        if (reader_alarm_trigger_matches(config, now, reader_alarm_test_enabled()) &&
+            (now/60)%1440==h*60+m && !(minute & 0x80) && !(hour & 0x80) && m < 60 && h < 24)
         {
             g_alarm_minutes = h * 60 + m;
             // A delayed flag must not revive a notice from a previous minute.
@@ -613,7 +615,7 @@ bool sysmode_show_deep_sleep_screen() {
         }
     }
     vectorfont_close();
-    const int rc = disp.fullUpdate(CLEAR_FAST, false);
+    const int rc = disp.fullUpdate(g_alarm_boot ? CLEAR_NONE : CLEAR_FAST, false);
     Serial.printf("sleep: shutdown screen fullUpdate rc=%d\n", rc);
     disp.backupPlane();
     const uint32_t started = millis();

@@ -1,5 +1,6 @@
 #pragma once
 #include <stdint.h>
+#include "cover_composite.h"
 
 // Exact replacement for the measured-level linear search, including ties.
 inline void image_build_quantizer(const int16_t* levels, uint8_t* table) {
@@ -28,6 +29,7 @@ inline uint8_t image_fs_quantize(const int16_t* gray_levels,
 // Coordinates are composed once, before entering any per-pixel loops.
 struct ImageNativeWriter {
   uint8_t* buffer = nullptr;
+  int mask_paint = -2; // -2 keeps original grayscale pixels.
   int clip_width = 0, clip_height = 0;
   int pitch = 0, x0 = 0, y0 = 0, dx = 0, dy = 0, row_dx = 0, row_dy = 0;
 
@@ -59,7 +61,12 @@ struct ImageNativeWriter {
       for(int y=0;y<count;++y)for(int x=0;x<width;++x){
         const int nx=x0+x*dx+(first_y+y)*row_dx,ny=y0+x*dy+(first_y+y)*row_dy;
         if(nx<0||ny<0||nx>=clip_width||ny>=clip_height)continue;
-        uint8_t& cell=buffer[ny*pitch+nx/2];const uint8_t c=rows[y*width+x];
+        uint8_t& cell=buffer[ny*pitch+nx/2];uint8_t c=rows[y*width+x];
+        if (mask_paint >= -1) {
+          if (c == 15) continue;
+          const uint8_t previous = (nx&1) ? cell&15 : cell>>4;
+          c = cover_blend(previous, mask_paint, 15 - c);
+        }
         cell=(nx&1)?(uint8_t)((cell&0xf0)|c):(uint8_t)((cell&0x0f)|(c<<4));
       }
       return;

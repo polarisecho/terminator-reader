@@ -44,8 +44,14 @@ void t2_btn_init()
     bbepPCA9535PinMode(12, INPUT); // BTN2
     bbepPCA9535PinMode(13, INPUT); // BTN1      按照电路图B号，顺序待定
     bbepPCA9535PinMode(RTC_INT_PCA_PIN, INPUT); // PCF8563 INT, PCA9535 P1.6
-    // If the CD pull-up is removed, bias P1.7 low on the PCB to prevent false wakeups.
+#if PCB_VERSION == TERMINATOR2_2
+    // 2.2 has its CD pull-up removed. Latch low before enabling the driver,
+    // including when the card-detect contact is already closed to ground.
+    bbepPCA9535DigitalWrite(SD_CD_PCA_PIN, 0);
+    bbepPCA9535PinMode(SD_CD_PCA_PIN, OUTPUT);
+#else
     bbepPCA9535PinMode(SD_CD_PCA_PIN, INPUT);
+#endif
     bbepPCA9535PinMode(9, OUTPUT); //指示灯，低有效
     LED_ON;
 }

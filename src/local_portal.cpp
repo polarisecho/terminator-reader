@@ -10,6 +10,7 @@
 #include "reader_alarm.h"
 #include "reader_cloud.h"
 #include "reader_storage.h"
+#include "reader_weather.h"
 #include "sysmode.h"
 
 #include <Arduino.h>
@@ -129,6 +130,8 @@ void send_state(WebServer& server) {
     cJSON_AddBoolToObject(state.get(), "ntpSynced", network_time_succeeded());
     cJSON_AddBoolToObject(state.get(), "cloudBound", reader_cloud_bound());
     cJSON_AddBoolToObject(state.get(), "cloudBusy", reader_cloud_busy());
+    cJSON_AddStringToObject(state.get(), "cloudAccount", reader_cloud_account());
+    cJSON_AddNumberToObject(state.get(), "cloudRevision", reader_cloud_revision());
     cJSON_AddBoolToObject(state.get(), "offline", reader_cloud_offline());
     cJSON_AddStringToObject(state.get(), "cloudStatus", reader_cloud_message());
     send_json(server, state.get());
@@ -197,6 +200,74 @@ void save_cover(WebServer& server) {
         failure(server, 409, message);
         return;
     }
+    server.send(204);
+}
+
+void send_weather(WebServer& server) {
+    Json response(cJSON_CreateObject(), cJSON_Delete);
+    if (!response) {
+        failure(server, 503, "内存不足");
+        return;
+    }
+    WeatherLocation location;
+    const bool configured = reader_weather_location(location);
+    cJSON_AddBoolToObject(response.get(), "configured", configured);
+    cJSON_AddStringToObject(response.get(), "status", reader_weather_status());
+    if (configured) {
+        cJSON_AddNumberToObject(response.get(), "latitude", location.latitude);
+        cJSON_AddNumberToObject(response.get(), "longitude", location.longitude);
+    }
+    const auto& data = reader_weather_snapshot();
+    const auto& current = data.forecast.current;
+    if (current.time) {
+        cJSON_AddNumberToObject(response.get(), "weather_time", current.time);
+        cJSON_AddNumberToObject(response.get(), "temperature_2m", current.temperature);
+        if (current.code >= 0)
+            cJSON_AddNumberToObject(response.get(), "weather_code", current.code);
+    }
+    if (data.air.time) {
+        cJSON_AddNumberToObject(response.get(), "air_time", data.air.time);
+        cJSON_AddNumberToObject(response.get(), "pm2_5", data.air.pm25);
+    }
+    send_json(server, response.get());
+}
+
+void save_weather(WebServer& server) {
+    const auto body = request_json(server);
+    if (!body) return;
+    const auto* lat = field(body.get(), "latitude");
+    const auto* lon = field(body.get(), "longitude");
+    const auto* enabled = field(body.get(), "enabled");
+    const bool refresh = cJSON_IsTrue(field(body.get(), "refresh"));
+    if (refresh && !lat && !lon && !enabled) {
+        WeatherLocation location;
+        if (!reader_weather_location(location)) {
+            failure(server, 409, "请先配置天气地点");
+            return;
+        }
+        reader_weather_request_refresh();
+        server.send(202);
+        return;
+    }
+    const bool clear = cJSON_IsFalse(enabled) && !lat && !lon;
+    WeatherLocation location{};
+    if (!clear && (!cJSON_IsNumber(lat) || !cJSON_IsNumber(lon) ||
+                   (enabled && !cJSON_IsTrue(enabled)))) {
+        failure(server, 400, "经纬度无效");
+        return;
+    }
+    if (!clear) {
+        location = {lat->valuedouble, lon->valuedouble};
+        if (!weather_location_valid(location)) {
+            failure(server, 400, "经纬度无效");
+            return;
+        }
+    }
+    if (!reader_weather_set_location(clear ? nullptr : &location)) {
+        failure(server, 503, "天气地点保存失败");
+        return;
+    }
+    if (!clear && refresh) reader_weather_request_refresh();
     server.send(204);
 }
 
@@ -313,6 +384,38 @@ void sync_cloud(WebServer& server) {
         ? reader_cloud_sync_alarm(width, height) : reader_cloud_sync_cover(width, height);
     if (started) server.send(202);
     else failure(server, 503, reader_cloud_message());
+}
+
+void unbind_account(WebServer& server) {
+    const auto body = request_json(server);
+    if (!body) return;
+    if (!cJSON_IsTrue(field(body.get(), "confirm"))) {
+        failure(server, 400, "请确认退出 VP 绑定");
+        return;
+    }
+    if (!reader_cloud_bound()) {
+        server.send(204);
+        return;
+    }
+    if (reader_cloud_offline()) {
+        failure(server, 409, "请先关闭离线模式");
+        return;
+    }
+    if (!local_network::status().connected) {
+        failure(server, 409, "请先让阅读器连接可上网的 Wi-Fi");
+        return;
+    }
+    if (reader_cloud_busy()) {
+        failure(server, 409, "阅读器正在处理 VP 任务，请稍后再试");
+        return;
+    }
+    if (!reader_cloud_unbind()) {
+        failure(server, 503, reader_cloud_message());
+        return;
+    }
+    Json result(cJSON_CreateObject(), cJSON_Delete);
+    cJSON_AddNumberToObject(result.get(), "revision", reader_cloud_revision());
+    send_json(server, result.get(), 202);
 }
 
 void send_settings(WebServer& server) {
@@ -477,9 +580,11 @@ size_t local_portal_body_limit(const String& uri) {
     if (uri == "/portal/image") return image_limit;
     if (uri == "/portal/cover") return 8600;
     if (uri == "/portal/alarm") return 2048;
+    if (uri == "/portal/weather") return 256;
     if (uri == "/portal/time") return 96;
     if (uri == "/portal/source" || uri == "/portal/cloud" ||
-        uri == "/portal/settings" || uri == "/portal/maintenance") return 128;
+        uri == "/portal/settings" || uri == "/portal/maintenance" ||
+        uri == "/portal/account/unbind") return 128;
     return 0;
 }
 
@@ -490,8 +595,11 @@ void register_local_portal_routes(WebServer& server) {
     server.on("/portal/cover", HTTP_POST, [&] { save_cover(server); });
     server.on("/portal/alarm", HTTP_GET, [&] { send_alarm(server); });
     server.on("/portal/alarm", HTTP_POST, [&] { save_alarm(server); });
+    server.on("/portal/weather", HTTP_GET, [&] { send_weather(server); });
+    server.on("/portal/weather", HTTP_POST, [&] { save_weather(server); });
     server.on("/portal/source", HTTP_POST, [&] { select_source(server); });
     server.on("/portal/cloud", HTTP_POST, [&] { sync_cloud(server); });
+    server.on("/portal/account/unbind", HTTP_POST, [&] { unbind_account(server); });
     server.on("/portal/settings", HTTP_GET, [&] { send_settings(server); });
     server.on("/portal/settings", HTTP_POST, [&] { save_setting(server); });
     server.on("/portal/maintenance", HTTP_POST, [&] { run_maintenance(server); });

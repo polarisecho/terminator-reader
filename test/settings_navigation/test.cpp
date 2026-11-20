@@ -4,13 +4,17 @@
 #include <initializer_list>
 #include "views.inc"
 View g_view=VIEW_ROOT,g_sync_parent=VIEW_NETWORK,g_local_connection_parent=VIEW_NETWORK;
+View g_account_parent=VIEW_CONNECTION;
+int g_account_parent_selection=2,g_select=0;
 bool g_cover_alarm=false;
-bool g_direct_section=false, radio=false;
+bool g_direct_section=false, radio=false, offline=false;
 int selected=0, cancelled=0,g_network_job=1,g_compare_index=0;
 void end_sync_loading(){}
 int conflict_choice=-1;void reader_cloud_resolve_conflict(int choice){conflict_choice=choice;}
 void reader_cloud_cancel_binding(){++cancelled;}
-namespace local_network { void close_ui(){radio=false;} }
+bool reader_cloud_offline(){return offline;}
+void reader_cloud_check_account(){}
+namespace local_network { void close_ui(){radio=false;} void open_station(){radio=true;} }
 void set_view(View v,int sel=0){g_view=v;selected=sel;}
 void close_choice_panel(){g_view=VIEW_READER;}
 #include "navigation.inc"
@@ -25,6 +29,15 @@ int main(){
     g_view=VIEW_NETWORK_TRANSFER;g_local_connection_parent=VIEW_CONNECTION;radio=true;
     assert(!app_settings_back()&&g_view==VIEW_CONNECTION&&selected==1&&!radio);
     assert(cancelled==1);
+    g_view=VIEW_NETWORK;g_select=5;
+    open_account_view();
+    assert(g_view==VIEW_ACCOUNT&&radio);
+    assert(!app_settings_back()&&g_view==VIEW_NETWORK&&selected==5&&!radio);
+    g_view=VIEW_CONNECTION;g_select=2;offline=true;
+    open_account_view();
+    assert(g_view==VIEW_ACCOUNT&&!radio);
+    assert(!app_settings_back()&&g_view==VIEW_CONNECTION&&selected==2&&!radio);
+    offline=false;
     g_view=VIEW_SLEEP_TIMEOUT;assert(!app_settings_back());
     assert(g_view==VIEW_SYSTEM&&selected==2);
     assert(app_settings_back());

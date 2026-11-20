@@ -15,6 +15,10 @@ void bbepI2CWrite(int addr,const uint8_t* data,int n){
     assert(addr==0x20&&n==2);regs[data[0]]=data[1];
     // TPS controls must never be briefly driven high during initialization.
     assert((regs[2]&~regs[6]&0x0e)==0);
+#if PCB_VERSION == TERMINATOR2_2
+    // A card may ground CD throughout startup. Never enable a high output.
+    assert((regs[3]&~regs[7]&0x80)==0);
+#endif
 }
 int bbepI2CInit(uint8_t,uint8_t,int){return 0;}
 void bbepPinMode(int,int){}
@@ -28,9 +32,13 @@ int main(){
     // Configuring a button alone must not silently enable SD or drive LED.
     bbepPCA9535PinMode(10,INPUT);assert(regs[7]==255&&regs[3]==255);
     t2_btn_init();
-    const uint8_t expected_config=READER_HAS_SD_POWER_SWITCH ? 0xfc : 0xfd;
+    const uint8_t expected_config=PCB_VERSION==TERMINATOR2_2 ? 0x7c :
+                                  READER_HAS_SD_POWER_SWITCH ? 0xfc : 0xfd;
     const uint8_t expected_sd_latch=!READER_HAS_SD_POWER_SWITCH || READER_TEST_SD_POWER_OFF;
     assert(regs[7]==expected_config&&(regs[3]&3)==expected_sd_latch);
+#if PCB_VERSION == TERMINATOR2_2
+    assert((regs[3]&0x80)==0);
+#endif
     const uint8_t port1_out=regs[3], port1_config=regs[7];
     FASTEPDSTATE state;assert(EPDiyV7IOInit(&state)==0);
     assert(regs[3]==port1_out&&regs[7]==port1_config);

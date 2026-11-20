@@ -10,6 +10,8 @@
 #include "cover_clock.h"
 #include "reader_firmware.h"
 #include "reader_alarm.h"
+#include "reader_weather.h"
+#include "weather_cover.h"
 #include <Arduino.h>
 #include <Preferences.h>
 #include <cJSON.h>
@@ -73,10 +75,19 @@ bool decode(const char* text,BootCover& out,bool alarm) {
             else if(!strcmp(color,"gray"))ok=ok&&number(row,"gray",e.paint)&&e.paint>=0;
             else if(strcmp(color,"black"))ok=false;
         }
+        if (member(row, "background")) {
+            const char* background = str(row, "background");
+            if (!strcmp(background, "black")) e.background = COVER_BLACK_BACKGROUND;
+            else if (!strcmp(background, "white")) e.background = COVER_WHITE_BACKGROUND;
+            else if (strcmp(background, "none")) ok = false;
+        }
         if(!strcmp(kind,"image")){e.kind=COVER_IMAGE;ok=ok&&number(row,"width",e.width)&&number(row,"height",e.height)&&strlen(str(row,"asset"))==64;if(ok)strcpy(e.asset,str(row,"asset"));if(member(row,"floyd_steinberg"))ok=ok&&boolean(row,"floyd_steinberg",e.floyd_steinberg);if(member(row,"linear_gray"))ok=ok&&boolean(row,"linear_gray",e.linear_gray);}
         else if(!strcmp(kind,"line")){e.kind=COVER_LINE;ok=ok&&number(row,"x2",e.x2)&&number(row,"y2",e.y2)&&number(row,"stroke",e.stroke);}
         else if(!strcmp(kind,"rect")){e.kind=COVER_RECT;ok=ok&&number(row,"width",e.width)&&number(row,"height",e.height)&&number(row,"stroke",e.stroke)&&boolean(row,"fill",e.fill);}
         else if(!strcmp(kind,"circle")){e.kind=COVER_CIRCLE;ok=ok&&number(row,"radius",e.radius)&&number(row,"stroke",e.stroke)&&boolean(row,"fill",e.fill);}
+        else if (alarm && !strcmp(kind, "weather_now")) e.kind = COVER_WEATHER_NOW;
+        else if (alarm && !strcmp(kind, "weather_hourly")) e.kind = COVER_WEATHER_HOURLY;
+        else if (alarm && !strcmp(kind, "weather_daily")) e.kind = COVER_WEATHER_DAILY;
         else if(!strcmp(kind,"text")||(alarm&&!strcmp(kind,"time"))){
             e.kind=COVER_TEXT;ok=ok&&number(row,"font_size",e.font_size);
             const char* font=str(row,"font");e.font=!strcmp(font,"auto")?3:!strcmp(font,"chinese1")?0:!strcmp(font,"chinese2")?1:!strcmp(font,"english")?2:-1;
@@ -87,6 +98,13 @@ bool decode(const char* text,BootCover& out,bool alarm) {
             if(!strcmp(kind,"time")){const char* style=str(row,"style");e.time_style=!strcmp(style,"digits")?1:!strcmp(style,"chinese")?2:0;if(!e.time_style)ok=false;}
             const char* value=e.time_style?(e.time_style==1?"08:08":"零八:零八"):str(row,"text");if(strlen(value)>192)ok=false;else strcpy(e.text,value);
         }else ok=false;
+        if (e.kind == COVER_IMAGE && member(row, "image_mask"))
+            ok = ok && boolean(row, "image_mask", e.image_mask);
+        if (cover_is_weather(e.kind)) {
+            ok = ok && number(row, "width", e.width) && number(row, "height", e.height);
+            if (member(row, "forecast_count"))
+                ok = ok && number(row, "forecast_count", e.forecast_count) && e.forecast_count >= 2;
+        }
     }
     cJSON_Delete(root);return ok&&boot_cover_geometry_valid(out);
 }
@@ -158,8 +176,7 @@ cJSON* settings_base(BootCover& cover,bool alarm,bool local){
  prefs.getString("token",token,sizeof(token));const bool bound=prefs.getUInt("user",0)>0;prefs.end();
  cJSON* root=bound&&strlen(token)==64?latest(token,cover,slot,revision,alarm):nullptr;memset(token,0,sizeof(token));return root;
 }
-// Cache the static prefix, including all elements on a boot cover. Dynamic time
-// and layers above it retain their original composition order.
+// Cache the static prefix below the first time or weather layer.
 struct RasterHeader {uint32_t magic,width,height,rotation,length,crc;char key[65];};
 void raster_key(const BootCover& cover,const char* binding,int rotation,char key[65]){
  unsigned char digest[32];mbedtls_sha256_context ctx;mbedtls_sha256_init(&ctx);mbedtls_sha256_starts_ret(&ctx,0);
@@ -167,7 +184,7 @@ void raster_key(const BootCover& cover,const char* binding,int rotation,char key
  mbedtls_sha256_update_ret(&ctx,(const unsigned char*)binding,strlen(binding));
  mbedtls_sha256_update_ret(&ctx,(const unsigned char*)&rotation,sizeof(rotation));
  const char* firmware=reader_firmware_tag();mbedtls_sha256_update_ret(&ctx,(const unsigned char*)firmware,strlen(firmware));
- const char version[]="cover-raster-v3-logical-image";mbedtls_sha256_update_ret(&ctx,(const unsigned char*)version,sizeof(version));
+ const char version[]="cover-raster-v4";mbedtls_sha256_update_ret(&ctx,(const unsigned char*)version,sizeof(version));
  mbedtls_sha256_finish_ret(&ctx,digest);mbedtls_sha256_free(&ctx);for(int i=0;i<32;++i)snprintf(key+2*i,3,"%02x",digest[i]);
 }
 const char* raster_path(bool alarm){return alarm?"/sdcard/temp/cover/alarm.raster":"/sdcard/temp/cover/boot.raster";}
@@ -283,14 +300,15 @@ bool boot_cover_save_local(const cJSON* document,int expected_revision,int width
     return saved;
 }
 
-bool boot_cover_draw(FASTEPD& display,bool alarm) {
+namespace {
+bool draw_cover(FASTEPD& display, bool alarm, bool local) {
     BootCover* cover=(BootCover*)ps_malloc(sizeof(BootCover));if(!cover)return false;
-    cJSON* root=settings_base(*cover,alarm,boot_cover_uses_local(alarm));
+    cJSON* root=settings_base(*cover,alarm,local);
     if(root)apply_local(root,*cover,alarm);
     if(!root||!cover->enabled||cover->width!=display.width()||cover->height!=display.height()){
         cJSON_Delete(root);free(cover);return false;
     }
-    int fixed=0;while(fixed<cover->count&&!cover->elements[fixed].time_style)++fixed;
+    int fixed=0;while(fixed<cover->count&&!cover_is_dynamic(cover->elements[fixed]))++fixed;
     char key[65];raster_key(*cover,str(root,"binding_id"),display.getRotation(),key);cJSON_Delete(root);
     display.setMode(BB_MODE_4BPP);bool ok=true;
     if(!read_raster(display,key,alarm)){
@@ -298,11 +316,33 @@ bool boot_cover_draw(FASTEPD& display,bool alarm) {
         for(int i=0;i<fixed&&ok;++i){const auto& e=cover->elements[i];ok=e.kind==COVER_IMAGE?cover_image_draw(display,e):boot_cover_layer(display,e,ps_malloc);}
         if(ok)write_raster(display,key,alarm);
     }
+    uint64_t weather_now = 0;
+    const WeatherSnapshot* weather = nullptr;
+    bool weather_configured = false;
     for(int i=fixed;i<cover->count&&ok;++i){auto& e=cover->elements[i];
         if(e.time_style){char time[16];sysmode_format_rtc_time(time,sizeof(time));cover_clock_text(time,e.time_style==2,e.text,sizeof(e.text));}
+        if (cover_is_weather(e.kind)) {
+            if (!weather) {
+                WeatherLocation location;
+                weather_configured = reader_weather_location(location);
+                weather = &reader_weather_snapshot();
+                weather_now = sysmode_rtc_timestamp();
+            }
+            ok = weather_cover_draw(display, e, *weather, weather_now, weather_configured);
+            continue;
+        }
         ok=e.kind==COVER_IMAGE?cover_image_draw(display,e):boot_cover_layer(display,e,ps_malloc);
     }
     free(cover);vectorfont_close();return ok;
+}
+}
+
+bool boot_cover_draw(FASTEPD& display, bool alarm) {
+    return draw_cover(display, alarm, boot_cover_uses_local(alarm));
+}
+
+bool boot_cover_preview_local_alarm(FASTEPD& display) {
+    return draw_cover(display, true, true);
 }
 
 int boot_cover_cached_revision(const char* token,int width,int height,bool alarm){

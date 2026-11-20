@@ -28,6 +28,7 @@ static bool g_floyd_steinberg = false;
 static bool g_force_fullscreen = true;
 static int g_max_upscale = 0;
 static bool g_cover_exact = false;
+static int g_cover_mask_paint = -2;
 static bool g_target_rect_enabled = false;
 static int g_target_x = 0, g_target_y = 0;
 static int g_target_w = 0, g_target_h = 0;
@@ -418,7 +419,8 @@ static bool resize_init(ResizeDrawContext* ctx, const RenderGeometry& g,
   r.emit = resize_emit; r.user = ctx;
   const int native_w = (g.rotation == 90 || g.rotation == 270) ? g.scr_h : g.scr_w;
   ctx->writer.pitch = (native_w + 1) / 2;
-  if(g_cover_exact){ctx->writer.clip_width=native_w;ctx->writer.clip_height=(g.rotation==90||g.rotation==270)?g.scr_w:g.scr_h;}
+  if(g_cover_exact){ctx->writer.clip_width=native_w;ctx->writer.clip_height=(g.rotation==90||g.rotation==270)?g.scr_w:g.scr_h;
+    ctx->writer.mask_paint = g_cover_mask_paint;}
   native_point(g, 0, 0, r.dw, r.dh, ctx->writer.x0, ctx->writer.y0);
   int nx, ny;
   native_point(g, 1, 0, r.dw, r.dh, nx, ny);
@@ -1693,12 +1695,13 @@ void img_draw_error_placeholder(FASTEPD& disp, const char* img_path,
 }
 
 // Cover composition owns its geometry and restores every image-viewer option.
-bool img_draw_cover(FASTEPD& disp,const char* path,bool png,int x,int y,int width,int height,bool fs,bool linear){
+bool img_draw_cover(FASTEPD& disp,const char* path,bool png,int x,int y,int width,int height,bool fs,bool linear,int mask_paint){
  const int rotation=g_img_rotation,tx=g_target_x,ty=g_target_y,tw=g_target_w,th=g_target_h;
  const bool target=g_target_rect_enabled,exact=g_cover_exact,dither=g_floyd_steinberg,gray=g_force_linear_gray;
- g_cover_exact=true;g_img_rotation=0;g_floyd_steinberg=fs;g_force_linear_gray=linear;
+ const int previous_paint = g_cover_mask_paint;
+ g_cover_exact=true;g_cover_mask_paint=mask_paint;g_img_rotation=0;g_floyd_steinberg=fs;g_force_linear_gray=linear;
  img_set_target_rect(x,y,width,height);
  const bool ok=png?img_draw_png_4bpp_from_sd(disp,path):img_draw_jpeg_4bpp_from_sd(disp,path);
- g_cover_exact=exact;g_img_rotation=rotation;g_floyd_steinberg=dither;g_force_linear_gray=gray;
+ g_cover_exact=exact;g_cover_mask_paint=previous_paint;g_img_rotation=rotation;g_floyd_steinberg=dither;g_force_linear_gray=gray;
  g_target_rect_enabled=target;g_target_x=tx;g_target_y=ty;g_target_w=tw;g_target_h=th;return ok;
 }

@@ -1,5 +1,6 @@
 #include "cover_image.h"
 #include "boot_cover.h"
+#include "boot_cover_layer.h"
 #include "FastEPD.h"
 #include "img.h"
 #include <Arduino.h>
@@ -129,10 +130,13 @@ FILE* cover_image_open(const char* id,const char*& media_type){
 }
 bool cover_image_draw(FASTEPD& d,const CoverElement& e){
  if(!cover_image_valid(e.asset))return false;char path[160];path_for(e.asset,path);FILE* f=fopen(path,"rb");if(!f)return false;
- uint32_t w,h;if(!header(f,w,h)){rewind(f);const bool png=fgetc(f)==137;fclose(f);return img_draw_cover(d,path,png,e.x,e.y,e.width,e.height,e.floyd_steinberg,e.linear_gray);}unsigned char row[2050];int previous=-1;bool ok=true;
+ cover_fill_background(d, e, {e.x, e.y, e.x + e.width, e.y + e.height});
+ uint32_t w,h;if(!header(f,w,h)){rewind(f);const bool png=fgetc(f)==137;fclose(f);return img_draw_cover(d,path,png,e.x,e.y,e.width,e.height,e.floyd_steinberg,e.linear_gray,e.image_mask?e.paint:-2);}unsigned char row[2050];int previous=-1;bool ok=true;
  for(int y=std::max(0,e.y);ok&&y<std::min<int>(d.height(),e.y+e.height);++y){unsigned sy=(uint64_t)(y-e.y)*h/e.height;size_t start=(size_t)sy*w;size_t bytes=((start&1)+w+1)/2;
   if((int)sy!=previous){ok=fseek(f,12+start/2,SEEK_SET)==0&&fread(row,1,bytes,f)==bytes;previous=sy;if(!ok)break;}
-  for(int x=std::max(0,e.x);x<std::min<int>(d.width(),e.x+e.width);++x){size_t sx=(uint64_t)(x-e.x)*w/e.width+(start&1);unsigned gray=(row[sx/2]>>((sx&1)?0:4))&15;d.drawPixel(x,y,gray);}
+  for(int x=std::max(0,e.x);x<std::min<int>(d.width(),e.x+e.width);++x){size_t sx=(uint64_t)(x-e.x)*w/e.width+(start&1);unsigned gray=(row[sx/2]>>((sx&1)?0:4))&15;
+   if(e.image_mask){if(gray==15)continue;gray=cover_blend(cover_read_gray(d,x,y),e.paint,15-gray);}
+   d.drawPixel(x,y,gray);}
  }fclose(f);return ok;
 }
 bool boot_cover_download_assets(const cJSON* envelope,const char* origin,const char* authorization,char* error,size_t error_size){

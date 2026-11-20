@@ -101,8 +101,10 @@ inline bool sysmode_rtc_needs_sync(){return false;}
 inline bool sysmode_keep_boot_cover(){return true;}
 inline ReaderAlarmConfig reader_alarm_config(){return {1,420,true,true,1,{{420,true}}};}
 inline bool reader_alarm_local_enabled(){return true;}
+inline bool reader_alarm_test_enabled(){return false;}
 inline bool reader_cloud_busy(){return false;}
 inline bool reader_cloud_bound(){return true;}
+inline const char* reader_cloud_account(){return "已绑定：测试账号";}
 inline bool reader_cloud_offline(){return false;}
 inline uint32_t reader_cloud_user_id(){return 1;}
 inline const char* reader_cloud_message(){return "同步完成";}

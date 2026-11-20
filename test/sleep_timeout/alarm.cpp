@@ -38,7 +38,9 @@ bool rtc_write_register(uint8_t reg,uint8_t v){
 }
 #include "reader_alarm.h"
 static ReaderAlarmConfig cloud={};
+static bool five_minute_test = false;
 ReaderAlarmConfig reader_alarm_config(){return cloud;}
+bool reader_alarm_test_enabled(){return five_minute_test;}
 #include "alarm.inc"
 int main(){
     wall=7*3600+2*60+30;regs[1]=5;
@@ -92,6 +94,32 @@ int main(){
     // PCF8563 has no month comparator. An early monthly match must re-arm silently.
     clock_ms=1500;wall=monday*86400+420*60;regs[1]=15;regs[9]=0;regs[10]=7;g_alarm_boot=true;g_alarm_checkpoint_boot=false;
     sysmode_alarm_poll();assert(g_alarm_checkpoint_boot&&!g_alarm_boot&&!sysmode_alarm_pending());assert(sysmode_alarm_boot());
+    // The debug switch schedules the next wall-clock multiple of five even
+    // without any configured alarms. A normal alarm can still fire earlier.
+    cloud = {};
+    five_minute_test = true;
+    wall = monday * 86400 + 23 * 3600 + 58 * 60;
+    assert(schedule_refresh_alarm());
+    assert(regs[9] == 0 && regs[10] == 0 && regs[11] == 3);
+    wall = (monday + 1) * 86400 + 10;
+    regs[1] |= PCF8563_AF;
+    g_alarm_boot = true;
+    g_alarm_checkpoint_boot = false;
+    clock_ms += 300;
+    sysmode_alarm_poll();
+    assert(g_alarm_boot && sysmode_alarm_pending() && g_alarm_minutes == 0);
+    assert(regs[9] == 5 && regs[10] == 0 && regs[11] == 3);
+    cloud = {4, 3, true, true};
+    assert(schedule_refresh_alarm() && regs[9] == 3);
+    wall = (monday + 1) * 86400 + 3 * 60;
+    regs[1] |= PCF8563_AF;
+    clock_ms += 300;
+    sysmode_alarm_poll();
+    assert(sysmode_alarm_pending() && g_alarm_minutes == 3 && regs[9] == 5);
+    five_minute_test = false;
+    cloud = {};
+    assert(schedule_refresh_alarm() && !(regs[1] & PCF8563_AIE));
+    puts("five-minute alarm test: aligned wake, midnight, normal alarm priority and disabling passed");
     puts("weekly/once alarms: weekday skip, exact date, expiration, silent monthly checkpoint passed");
     puts("multiple alarms: next enabled time, disabled entries, midnight wrap passed");
     puts("cloud alarm: daily time, next-day schedule, disable clears AF/AIE and preserves TF/TIE passed");

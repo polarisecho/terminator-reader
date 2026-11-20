@@ -1,6 +1,7 @@
 #pragma once
 #include "boot_cover_format.h"
 #include <algorithm>
+#include <cmath>
 #include <stdlib.h>
 // Clip pixels/spans, not the geometry: cropping an outline must not create a new edge.
 template<class Display> void boot_cover_shape(Display& d,const CoverElement& e) {
@@ -23,13 +24,49 @@ template<class Display> void boot_cover_shape(Display& d,const CoverElement& e) 
         }
     } else if(e.kind==COVER_CIRCLE){
         if(e.x+e.radius<0||e.y+e.radius<0||e.x-e.radius>=d.width()||e.y-e.radius>=d.height())return;
-        for(int n=0;n<(e.fill?1:e.stroke);++n){
-            int x=e.radius-n,y=0,err=1-x;
-            while(x>=y){
-                if(e.fill){span(e.x-x,e.y+y,e.x+x);span(e.x-x,e.y-y,e.x+x);span(e.x-y,e.y+x,e.x+y);span(e.x-y,e.y-x,e.x+y);}
-                else {pixel(e.x+x,e.y+y);pixel(e.x-x,e.y+y);pixel(e.x+x,e.y-y);pixel(e.x-x,e.y-y);pixel(e.x+y,e.y+x);pixel(e.x-y,e.y+x);pixel(e.x+y,e.y-x);pixel(e.x-y,e.y-x);}
-                ++y;if(err<0)err+=2*y+1;else{--x;err+=2*(y-x)+1;}
+        const int inner = e.radius - e.stroke;
+        if (e.fill || inner <= 0) {
+            int x = e.radius, y = 0, error = 1 - x;
+            while (x >= y) {
+                span(e.x - x, e.y + y, e.x + x);
+                span(e.x - x, e.y - y, e.x + x);
+                span(e.x - y, e.y + x, e.x + y);
+                span(e.x - y, e.y - x, e.x + y);
+                ++y;
+                if (error < 0) error += 2 * y + 1;
+                else { --x; error += 2 * (y - x) + 1; }
+            }
+        } else {
+            // Fill two spans around the hole so wider rings have no gaps.
+            const int first = std::max(0, e.y - e.radius);
+            const int last = std::min(d.height() - 1, e.y + e.radius);
+            for (int y = first; y <= last; ++y) {
+                const int dy = y - e.y;
+                const int outside = static_cast<int>(std::sqrt(e.radius * e.radius - dy * dy));
+                if (abs(dy) > inner) {
+                    span(e.x - outside, y, e.x + outside);
+                } else {
+                    const int hole = static_cast<int>(std::sqrt(inner * inner - dy * dy));
+                    span(e.x - outside, y, e.x - hole - 1);
+                    span(e.x + hole + 1, y, e.x + outside);
+                }
             }
         }
+    }
+}
+
+// Outline an open elliptical arc in logical screen coordinates.
+template<class Segment>
+void cover_draw_arc(float x, float y, float rx, float ry, float start, float end, Segment segment) {
+    constexpr float radians_per_degree = 0.01745329252f;
+    const int steps = std::max(2, std::min(96, (int)(std::abs(end - start) / 8 + 1)));
+    int previous_x = 0, previous_y = 0;
+    for (int i = 0; i <= steps; ++i) {
+        const float angle = (start + (end - start) * i / steps) * radians_per_degree;
+        const int xx = std::lround(x + rx * std::cos(angle));
+        const int yy = std::lround(y + ry * std::sin(angle));
+        if (i) segment(previous_x, previous_y, xx, yy);
+        previous_x = xx;
+        previous_y = yy;
     }
 }

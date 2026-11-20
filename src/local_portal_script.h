@@ -4,10 +4,23 @@ R"JS(
   const postHeaders = {'X-Reader-Portal': '1', 'Content-Type': 'application/json'};
   const cache = new Map();
   const images = new Map();
+  const weatherKinds = [
+    ['weather_now', '当前天气'],
+    ['weather_hourly', '小时趋势'],
+    ['weather_daily', '逐日趋势'],
+  ];
+  const weatherLabels = Object.fromEntries(weatherKinds);
+  const weatherLimits = {weather_hourly: [8, 24, '小时数'], weather_daily: [5, 7, '天数']};
+  const layerPaints = [
+    ['black', '黑色（无底）'], ['white', '白色（无底）'], ['invert', '反色'],
+    ['black_bg', '黑底（白色内容）'], ['white_bg', '白底（黑色内容）'], ['gray', '灰色（无底）'],
+  ];
   const cloudLink = 'https://editor.example.invalid/';
   let device, phoneSync = '', design = 'boot', activeTab = 'wifi', renderId = 0;
   let wifiSubmitting = false, cloudJob = null;
   let settingsLoading = false;
+  let weatherInfo = null;
+  let unbindSending = false, unbindRevision = null;
 
   function element(tag, value, className) {
     const node = document.createElement(tag);
@@ -39,10 +52,51 @@ R"JS(
   }
   function dateString(day) { return new Date(day * 86400000).toISOString().slice(0, 10); }
 
+  function refreshAccount() {
+    const trigger = byId('unbind-account'), hint = byId('account-hint');
+    const message = byId('account-feedback');
+    const bound = device.cloudBound;
+    if (unbindRevision !== null && !device.cloudBusy && ((device.cloudRevision - unbindRevision) | 0) > 0) {
+      unbindRevision = null;
+      feedback(message, bound ? device.cloudStatus || '退出绑定失败，请重试。' : '已退出绑定。', bound);
+    } else if (unbindRevision !== null && device.cloudBusy) {
+      feedback(message, device.cloudStatus || '正在退出绑定…');
+    }
+    byId('account-status').textContent = bound ? device.cloudAccount || '已绑定 VP 账号' : '未绑定 VP 账号';
+    trigger.hidden = !bound;
+    trigger.disabled = unbindSending || unbindRevision !== null || device.offline || !device.connected || device.cloudBusy;
+    hint.textContent = device.offline ? '关闭离线模式后可连接 VP。' :
+      !bound ? '在阅读器上打开「传书与同步 → 登录状态」，即可扫码绑定。' :
+      !device.connected ? '阅读器连接可上网的 Wi-Fi 后即可退出绑定。' :
+      device.cloudBusy && unbindRevision === null ? '正在处理 VP 任务，完成后即可退出绑定。' : '';
+    hint.hidden = !hint.textContent;
+  }
+
+  byId('unbind-account').onclick = async () => {
+    if (!window.confirm('退出此阅读器的 VP 绑定？阅读历史会保留。')) return;
+    const message = byId('account-feedback');
+    unbindSending = true;
+    refreshAccount();
+    feedback(message, '正在退出绑定…');
+    try {
+      const response = await post('/portal/account/unbind', {confirm: true});
+      if (response.status === 202) unbindRevision = (await response.json()).revision;
+      else feedback(message, '已退出绑定。');
+    } catch (error) { feedback(message, error.message, true); }
+    finally {
+      unbindSending = false;
+      await refreshDevice();
+    }
+  };
+
   async function refreshDevice() {
     try {
       const wasOffline = device?.offline;
+      const wasBound = device?.cloudBound;
       device = await get('/portal/state');
+      const bindingChanged = wasBound !== undefined && wasBound !== device.cloudBound;
+      if (bindingChanged) for (const model of cache.values()) model.refresh = true;
+      refreshAccount();
       byId('link-mode').textContent = (device.hotspot ? '设备热点' : '局域网') + (device.offline ? ' · 离线' : '');
       if (device.hotspot && !phoneSync) {
         phoneSync = '正在用手机时间校准';
@@ -77,12 +131,13 @@ R"JS(
           await reloadVersion(finished.page);
           if (activeTab === 'design') await showDesign(device.cloudStatus);
         }
-      } else if (wasOffline !== undefined && wasOffline !== device.offline && activeTab === 'design') {
+      } else if (activeTab === 'design' && (bindingChanged || wasOffline !== undefined && wasOffline !== device.offline)) {
         await showDesign();
       }
     } catch {
       byId('link-mode').textContent = '连接中断';
       byId('clock-status').textContent = '等待重新连接';
+      byId('unbind-account').disabled = true;
       if (wifiSubmitting) feedback(byId('wifi-feedback'), '请连接目标 Wi-Fi，或按阅读器屏幕提示重新打开网页。');
     }
   }
@@ -114,7 +169,7 @@ R"JS(
       node.setAttribute('aria-selected', selected);
       byId(node.getAttribute('aria-controls')).hidden = !selected;
     });
-    if (tab === 'design') showDesign();
+    if (tab === 'design') { weatherInfo = null; showDesign(); }
     if (tab === 'settings') showSettings();
   }
   document.querySelectorAll('[role=tab]').forEach(node => {
@@ -277,11 +332,14 @@ R"JS(
     if (settingsLoading) return;
     settingsLoading = true;
     const target = byId('settings-content');
+    const weather = weatherLocationPanel();
+    target.replaceChildren(weather);
     try {
       const values = await get('/portal/settings');
-      target.replaceChildren(...settingGroups.map(([title,entries]) => settingCard(title, entries, values)), maintenanceCard());
+      target.append(...settingGroups.map(([title,entries]) =>
+        settingCard(title, entries, values)), maintenanceCard());
     } catch (error) {
-      target.replaceChildren(element('p', error.message, 'error'), button('重新读取设置', showSettings));
+      target.append(element('p', error.message, 'error'), button('重新读取设置', showSettings));
     } finally { settingsLoading = false; }
   }
 
@@ -341,14 +399,15 @@ R"JS(
   }
 
   function saveButton(page, model, message, extraValidation) {
-    const save = button('保存本机版', async () => {
+    const viewing = () => design === page || (page === 'background' && design === 'alarm');
+    const save = button(page === 'background' ? '保存闹钟画面' : '保存本机版', async () => {
       try {
         extraValidation?.();
         save.disabled = true;
         const data = page === 'alarm' ? {...model.draft} : {document: model.draft};
         await post(endpoint(page), {revision: model.revision, ...data});
         await reloadVersion(page, true);
-        if (design === page) showDesign('本机版已保存。');
+        if (viewing()) showDesign(page === 'background' ? '本机闹钟画面已保存。' : '本机版已保存。');
       } catch (error) {
         feedback(message, error.message, true);
       } finally { save.disabled = false; }
@@ -357,12 +416,132 @@ R"JS(
       if (model.dirty && !window.confirm('放弃当前未保存的修改？')) return;
       try {
         await reloadVersion(page, true);
-        if (design === page) showDesign();
+        if (viewing()) showDesign();
       } catch (error) { feedback(message, error.message, true); }
     });
     const row = element('div', undefined, 'actions');
     row.append(save, discard);
     return row;
+  }
+
+  function weatherLocationPanel() {
+    const panel = element('details', undefined, 'card editor-row');
+    const status = element('p', '正在读取天气地点…', 'feedback');
+    status.setAttribute('role', 'status');
+    const latitude = inputField('number', '', () => {});
+    const longitude = inputField('number', '', () => {});
+    latitude.step = longitude.step = 'any';
+    latitude.min = -90; latitude.max = 90;
+    longitude.min = -180; longitude.max = 180;
+    const fields = element('div', undefined, 'fields');
+    fields.append(field('纬度', latitude), field('经度', longitude));
+    const actions = element('div', undefined, 'actions');
+    const canLocate = window.isSecureContext && !!navigator.geolocation;
+    const locate = button('使用手机定位', () => {
+      locate.disabled = true;
+      feedback(status, '正在定位…');
+      navigator.geolocation.getCurrentPosition(({coords}) => {
+        latitude.value = coords.latitude.toFixed(5);
+        longitude.value = coords.longitude.toFixed(5);
+        locate.disabled = false;
+        feedback(status, '已填入坐标，请保存地点。');
+      }, () => {
+        locate.disabled = false;
+        feedback(status, '无法获取手机位置，可手动输入经纬度。', true);
+      }, {timeout: 8000});
+    });
+    locate.disabled = !canLocate;
+    const stateLabels = {
+      unset: '尚未配置地点', waiting: '地点已保存，等待阅读器联网取数',
+      fetching: '正在取数', ready: '天气数据已更新', cached: '已有缓存',
+      air_failed: '天气已更新，PM2.5 获取失败', forecast_failed: 'PM2.5 已更新，天气获取失败',
+      fetch_failed: '获取天气失败', cache_failed: '取数成功，写入缓存失败',
+      resource_failed: '暂时无法启动天气请求',
+    };
+    async function readStatus(fill = false) {
+      const result = await get('/portal/weather');
+      weatherInfo = result;
+      if (fill && result.configured) {
+        if (!latitude.value) latitude.value = result.latitude;
+        if (!longitude.value) longitude.value = result.longitude;
+      }
+      const parts = [stateLabels[result.status] || '等待更新'];
+      if (Number.isFinite(result.temperature_2m)) parts.push(result.temperature_2m + '°C');
+      if (Number.isFinite(result.pm2_5)) parts.push('PM2.5 ' + result.pm2_5 + ' µg/m³');
+      feedback(status, parts.join(' · '));
+    }
+    const save = button('保存地点', async () => {
+      const lat = latitude.valueAsNumber, lon = longitude.valueAsNumber;
+      if (!latitude.checkValidity() || !longitude.checkValidity() || !Number.isFinite(lat) || !Number.isFinite(lon)) {
+        feedback(status, '请输入有效的纬度和经度。', true);
+        return;
+      }
+      save.disabled = true;
+      try {
+        await post('/portal/weather', {latitude: lat, longitude: lon, refresh: true});
+        await readStatus();
+      } catch (error) { feedback(status, error.message, true); }
+      finally { save.disabled = false; }
+    });
+    const refresh = button('刷新天气', async () => {
+      refresh.disabled = true;
+      try {
+        await post('/portal/weather', {refresh: true});
+        feedback(status, '已请求刷新。阅读器联网时更新。');
+      } catch (error) { feedback(status, error.message, true); }
+      finally { refresh.disabled = false; }
+    });
+    const clear = button('清除定位', async () => {
+      clear.disabled = true;
+      try {
+        await post('/portal/weather', {enabled: false});
+        latitude.value = longitude.value = '';
+        await readStatus();
+      } catch (error) { feedback(status, error.message, true); }
+      finally { clear.disabled = false; }
+    });
+    actions.append(locate, save, refresh, button('查看状态', () => readStatus().catch(error =>
+      feedback(status, error.message, true))), clear);
+    panel.append(element('summary', '天气地点'), fields, actions, status);
+    panel.append(element('small', '阅读器连上可上网的 Wi-Fi 后会更新天气。'),
+      button('打开 Wi-Fi 配置', () => setTab('wifi')));
+    if (!canLocate) panel.append(element('small', '此连接无法使用浏览器定位，可手动输入经纬度。'));
+    panel.ontoggle = () => {
+      if (panel.open) readStatus(true).catch(error => feedback(status, error.message, true));
+    };
+    return panel;
+  }
+
+  function drawWeatherPreview(context, row) {
+    const {x, y, width, height, type} = row;
+    const inset = Math.min(width, height) * 0.08;
+    context.lineWidth = Math.max(4, height / 65);
+    context.font = '600 ' + Math.round(height / 7) + 'px sans-serif';
+    if (weatherInfo?.configured === false) {
+      context.textAlign = 'center';
+      context.fillText('暂无定位', x + width / 2, y + height * 0.43, width - 2 * inset);
+      context.fillText('请在设备设置中配置', x + width / 2, y + height * 0.68, width - 2 * inset);
+      return;
+    }
+    context.fillText(weatherLabels[type], x + inset, y + inset * 3, width - 2 * inset);
+    if (type === 'weather_now') {
+      context.fillText('气温 · 今日高低温 · PM2.5', x + inset, y + height * 0.65, width - 2 * inset);
+      return;
+    }
+    const count = row.forecast_count || weatherLimits[type][0];
+    context.fillText(count + (type === 'weather_daily' ? ' 天' : ' 小时'),
+      x + width * 0.64, y + inset * 3, width * 0.3);
+    for (const offset of type === 'weather_daily' ? [0, 0.24] : [0]) {
+      if (offset) context.setLineDash([height / 32, height / 38]);
+      context.beginPath();
+      for (let i = 0; i < count; i++) {
+        const value = 0.50 + 0.06 * Math.cos(i * 0.64);
+        const xx = x + inset + i * (width - 2 * inset) / (count - 1);
+        const yy = y + height * (value + offset);
+        if (i) context.lineTo(xx, yy); else context.moveTo(xx, yy);
+      }
+      context.stroke();
+    }
   }
 
   async function coverImage(asset) {
@@ -393,6 +572,66 @@ R"JS(
     return createImageBitmap(blob);
   }
 
+  function paintPreviewBackground(context, row, x, y, width, height) {
+    if (row.background !== 'white' && row.background !== 'black') return;
+    context.save();
+    context.globalCompositeOperation = 'source-over';
+    context.fillStyle = row.background;
+    context.fillRect(x, y, width, height);
+    context.restore();
+  }
+
+  function drawCoverText(context, row) {
+    const lines = (row.type === 'time' ? row.style === 'chinese' ? '零八:零八' : '08:08' : row.text).split('\n');
+    context.translate(row.x, row.y);
+    context.rotate((row.rotation || 0) * Math.PI / 180);
+    context.font = row.font_size + 'px ' + (row.font === 'chinese2' ? 'sans-serif' : 'serif');
+    const box = row.text_width || Math.max(...lines.map(line => row.vertical
+      ? Array.from(line).length * row.font_size : context.measureText(line).width));
+    const offset = size => row.align === 'center' ? (box - size) / 2 : row.align === 'right' ? box - size : 0;
+    const runs = [];
+    lines.forEach((line, i) => {
+      if (row.vertical) {
+        const glyphs = Array.from(line), top = offset(glyphs.length * row.font_size);
+        glyphs.forEach((glyph, j) => runs.push([glyph, -i * row.font_size, top + j * row.font_size]));
+      } else runs.push([line, offset(context.measureText(line).width), i * row.font_size]);
+    });
+    if (row.background) {
+      let left = Infinity, top = Infinity, right = -Infinity, bottom = -Infinity;
+      for (const [text, x, y] of runs) {
+        if (!text.trim()) continue;
+        const m = context.measureText(text);
+        left = Math.min(left, x - m.actualBoundingBoxLeft);
+        right = Math.max(right, x + m.actualBoundingBoxRight);
+        top = Math.min(top, y - m.actualBoundingBoxAscent);
+        bottom = Math.max(bottom, y + m.actualBoundingBoxDescent);
+      }
+      if (left < right && top < bottom)
+        paintPreviewBackground(context, row, left - 1, top - 1, right - left + 2, bottom - top + 2);
+    }
+    for (const [text, x, y] of runs) context.fillText(text, x, y);
+  }
+
+  function imagePreviewMask(record) {
+    if (record.mask) return record.mask;
+    const image = record.image;
+    const scale = Math.min(1, 720 / Math.max(image.width, image.height));
+    const canvas = element('canvas');
+    canvas.width = Math.max(1, Math.round(image.width * scale));
+    canvas.height = Math.max(1, Math.round(image.height * scale));
+    const context = canvas.getContext('2d');
+    context.drawImage(image, 0, 0, canvas.width, canvas.height);
+    const pixels = context.getImageData(0, 0, canvas.width, canvas.height);
+    const data = pixels.data;
+    for (let i = 0; i < data.length; i += 4) {
+      const gray = 0.299 * data[i] + 0.587 * data[i + 1] + 0.114 * data[i + 2];
+      data[i + 3] *= (255 - gray) / 255;
+      data[i] = data[i + 1] = data[i + 2] = 255;
+    }
+    context.putImageData(pixels, 0, 0);
+    return record.mask = canvas;
+  }
+
   function drawCover(canvas, document) {
     const context = canvas.getContext('2d');
     const {width, height} = document;
@@ -403,28 +642,26 @@ R"JS(
     context.fillStyle = 'white';
     context.fillRect(0, 0, width, height);
     for (const row of document.elements) {
-      const gray = row.color === 'gray' ? Math.max(0, Math.min(15, row.gray)) * 17 : row.color === 'white' ? 255 : 0;
+      const inverted = row.color === 'invert' && (row.type !== 'image' || row.image_mask);
+      const gray = row.color === 'gray' ? Math.max(0, Math.min(15, row.gray)) * 17 :
+        row.color === 'white' || inverted ? 255 : 0;
       context.save();
       context.fillStyle = context.strokeStyle = 'rgb(' + [gray, gray, gray].join(',') + ')';
-      if (row.color === 'invert') {
-        context.globalCompositeOperation = 'difference';
-        context.fillStyle = context.strokeStyle = 'white';
-      }
+      if (inverted) context.globalCompositeOperation = 'difference';
       context.lineWidth = row.stroke || 1;
+      if (row.type === 'circle') {
+        paintPreviewBackground(context, row, row.x - row.radius, row.y - row.radius,
+          row.radius * 2 + 1, row.radius * 2 + 1);
+      } else if (row.type === 'line') {
+        paintPreviewBackground(context, row, Math.min(row.x, row.x2), Math.min(row.y, row.y2),
+          Math.abs(row.x2 - row.x) + 1, Math.abs(row.y2 - row.y) + 1);
+      } else if (row.width && row.height) {
+        paintPreviewBackground(context, row, row.x, row.y, row.width, row.height);
+      }
       if (row.type === 'text' || row.type === 'time') {
-        const lines = (row.type === 'time' ? row.style === 'chinese' ? '零八:零八' : '08:08' : row.text).split('\n');
-        context.translate(row.x, row.y);
-        context.rotate((row.rotation || 0) * Math.PI / 180);
-        context.font = row.font_size + 'px ' + (row.font === 'chinese2' ? 'sans-serif' : 'serif');
-        const box = row.text_width || Math.max(...lines.map(line => row.vertical
-          ? Array.from(line).length * row.font_size : context.measureText(line).width));
-        const offset = size => row.align === 'center' ? (box - size) / 2 : row.align === 'right' ? box - size : 0;
-        lines.forEach((line, i) => {
-          if (row.vertical) {
-            const glyphs = Array.from(line), top = offset(glyphs.length * row.font_size);
-            glyphs.forEach((glyph, j) => context.fillText(glyph, -i * row.font_size, top + j * row.font_size));
-          } else context.fillText(line, offset(context.measureText(line).width), i * row.font_size);
-        });
+        drawCoverText(context, row);
+      } else if (Object.hasOwn(weatherLabels, row.type)) {
+        drawWeatherPreview(context, row);
       } else if (row.type === 'image') {
         if (!images.has(row.asset) && row.asset) {
           const record = {image: null, waiting: new Map()};
@@ -439,8 +676,8 @@ R"JS(
         }
         const record = images.get(row.asset);
         if (record?.image) {
-          context.filter = 'grayscale(1)';
-          context.drawImage(record.image, row.x, row.y, row.width, row.height);
+          context.filter = row.image_mask ? 'brightness(' + (gray / 255) + ')' : 'grayscale(1)';
+          context.drawImage(row.image_mask ? imagePreviewMask(record) : record.image, row.x, row.y, row.width, row.height);
         } else record?.waiting?.set(canvas, document);
       } else if (row.type === 'rect') {
         if (row.fill) context.fillRect(row.x, row.y, row.width, row.height);
@@ -448,8 +685,15 @@ R"JS(
       } else if (row.type === 'line') {
         context.beginPath(); context.moveTo(row.x, row.y); context.lineTo(row.x2, row.y2); context.stroke();
       } else if (row.type === 'circle') {
-        context.beginPath(); context.arc(row.x, row.y, Math.max(0, row.radius), 0, Math.PI * 2);
-        if (row.fill) context.fill(); else context.stroke();
+        const radius = Math.max(0, row.radius);
+        context.beginPath();
+        context.arc(row.x, row.y, radius, 0, Math.PI * 2);
+        const inner = radius - Math.max(1, row.stroke);
+        if (!row.fill && inner > 0) {
+          context.moveTo(row.x + inner, row.y);
+          context.arc(row.x, row.y, inner, 0, Math.PI * 2);
+        }
+        context.fill('evenodd');
       }
       context.restore();
     }
@@ -478,80 +722,256 @@ R"JS(
     } finally { URL.revokeObjectURL(url); }
   }
 
+  function newLayerDialog(layout, alarm, append, message) {
+    const dialog = element('dialog', undefined, 'layer-dialog');
+    const heading = element('h2');
+    const options = element('div', undefined, 'options');
+    const notice = element('p', '', 'feedback');
+    heading.id = 'layer-dialog-title';
+    notice.setAttribute('role', 'status');
+    dialog.setAttribute('aria-labelledby', heading.id);
+    const title = element('div', undefined, 'panel-title');
+    title.append(heading, button('关闭', () => dialog.close()));
+    dialog.append(title, options, notice);
+
+    function show(text, entries, back) {
+      heading.textContent = text;
+      feedback(notice, '');
+      options.replaceChildren(...entries);
+      if (back) options.append(button('返回', back));
+    }
+    const x = Math.round(layout.width / 10), y = Math.round(layout.height / 8);
+    const add = row => {
+      if (layout.elements.length >= 32) {
+        feedback(notice, '最多 32 个图层。', true);
+        return;
+      }
+      dialog.close();
+      append(row);
+    };
+    const addText = () => add({type: 'text', x, y, text: '晨昏线', font_size: 96, font: 'auto'});
+    const addTime = () => add({type: 'time', x, y, style: 'digits', font_size: 224, font: 'auto'});
+    function shapes() {
+      show('形状', [
+        button('矩形', () => add({type: 'rect', x, y, width: 480, height: 300, stroke: 1, fill: true})),
+        button('线条', () => add({type: 'line', x, y, x2: layout.width - x, y2: y, stroke: 1})),
+        button('圆形', () => add({type: 'circle', x, y, radius: 150, stroke: 1, fill: false})),
+      ], chooseType);
+    }
+    function picture() {
+      const file = inputField('file', '', async () => {
+        if (!file.files[0]) return;
+        if (layout.elements.length >= 32) {
+          feedback(notice, '最多 32 个图层。', true);
+          return;
+        }
+        file.disabled = true;
+        feedback(notice, '正在上传图片…');
+        try {
+          const image = await uploadImage(file.files[0], layout.width, layout.height);
+          if (dialog.open && file.isConnected)
+            add({type: 'image', x: 0, y: 0, ...image, floyd_steinberg: true});
+        } catch (error) {
+          feedback(dialog.open ? notice : message, error.message, true);
+        } finally { file.disabled = false; file.value = ''; }
+      });
+      file.accept = 'image/jpeg,image/png';
+      show('图片', [field('选择 JPG 或 PNG', file)], chooseType);
+    }
+    function weatherOptions() {
+      const details = element('div', undefined, 'fields');
+      let count, length;
+      const type = selectInput(weatherKinds, 'weather_now', update);
+      type.setAttribute('aria-label', '天气块');
+      function update() {
+        const limits = weatherLimits[type.value];
+        details.replaceChildren();
+        count = undefined;
+        length = undefined;
+        if (!limits) return;
+        count = inputField('number', limits[0], () => {});
+        count.min = 2; count.max = limits[1]; count.step = 1; count.required = true;
+        length = inputField('number', Math.max(520, Math.round(layout.width * .78)), () => {});
+        length.min = 520; length.max = layout.width; length.step = 1; length.required = true;
+        details.append(field(limits[2], count), field('总长度（像素）', length));
+      }
+      show('天气', [field('天气块', type), details, button('添加天气块', () => {
+        if (count && !count.reportValidity()) return;
+        if (length && !length.reportValidity()) return;
+        const overview = type.value === 'weather_now';
+        const width = length ? length.valueAsNumber : Math.max(320, Math.round(layout.width * .44));
+        const height = Math.max(overview ? 150 : 200, Math.round(layout.height * (overview ? .16 : .21)));
+        if (width > layout.width || height > layout.height) {
+          feedback(notice, '画面尺寸不足以放入这个天气块。', true);
+          return;
+        }
+        const below = layout.elements.reduce((bottom, row) =>
+          Object.hasOwn(weatherLabels, row.type) ? Math.max(bottom, row.y + row.height + 24) : bottom, y);
+        const row = {type: type.value, x: Math.min(x, layout.width - width),
+          y: Math.min(below, layout.height - height), width, height};
+        if (count) row.forecast_count = count.valueAsNumber;
+        add(row);
+      }, '')], modules);
+      update();
+    }
+    function modules() {
+      show('特殊模块', [button('实时钟表', addTime), button('天气', weatherOptions)], chooseType);
+    }
+    function chooseType() {
+      const entries = [button('文字', addText), button('图片', picture), button('形状', shapes)];
+      if (alarm) entries.push(button('特殊模块', modules));
+      show('新建图层', entries);
+    }
+    return {dialog, open: () => { chooseType(); dialog.showModal(); }};
+  }
+
+  function bindLayerDrag(list, grip, item, index, reorder) {
+    let drag;
+    const clear = () => {
+      if (!drag) return;
+      clearTimeout(drag.timer);
+      item.classList.remove('dragging');
+      drag.target?.classList.remove('drop-target');
+      drag = undefined;
+    };
+    grip.onpointerdown = event => {
+      if (event.button !== 0) return;
+      clear();
+      const start = {pointer: event.pointerId, x: event.clientX, y: event.clientY};
+      drag = start;
+      grip.setPointerCapture(start.pointer);
+      start.timer = setTimeout(() => {
+        if (drag !== start) return;
+        start.held = true;
+        item.classList.add('dragging');
+      }, 300);
+    };
+    grip.onpointermove = event => {
+      if (drag?.pointer !== event.pointerId) return;
+      if (!drag.held && Math.hypot(event.clientX - drag.x, event.clientY - drag.y) > 10) {
+        clear();
+        return;
+      }
+      if (!drag.held) return;
+      const bounds = list.getBoundingClientRect();
+      if (event.clientY < 64 && bounds.top < 0) window.scrollBy(0, -18);
+      if (event.clientY > innerHeight - 64 && bounds.bottom > innerHeight) window.scrollBy(0, 18);
+      const y = Math.max(bounds.top + 2, Math.min(bounds.bottom - 2, event.clientY));
+      const target = [...list.children].find(row => {
+        const box = row.getBoundingClientRect();
+        return y <= box.bottom + 4;
+      }) || list.lastElementChild;
+      drag.target?.classList.remove('drop-target');
+      drag.target = target;
+      if (target !== item) target.classList.add('drop-target');
+    };
+    grip.onpointerup = event => {
+      if (drag?.pointer !== event.pointerId) return;
+      const target = drag.held ? drag.target : null;
+      clear();
+      if (target && target !== item) reorder(index, Number(target.dataset.layerIndex));
+    };
+    grip.onpointercancel = grip.onlostpointercapture = clear;
+    grip.oncontextmenu = event => event.preventDefault();
+    grip.onkeydown = event => {
+      if (event.key !== 'ArrowUp' && event.key !== 'ArrowDown') return;
+      event.preventDefault();
+      reorder(index, index + (event.key === 'ArrowUp' ? 1 : -1), true);
+    };
+  }
+
   function coverEditor(page, model, message) {
     const editable = model.view === 'local';
     const document = editable ? model.draft : model.data.cloud.document || blankCover();
-    const stage = element('div', undefined, 'stage');
+    const stage = element('div', undefined, 'stack');
     const preview = element('div', undefined, 'preview');
     const canvas = element('canvas');
     canvas.setAttribute('aria-label', '灰阶构图预览');
-    preview.append(canvas, element('small', document.width + ' × ' + document.height + ' · 灰阶预览'));
+    const previewTitle = element('div', undefined, 'row-title');
+    previewTitle.append(element('h3', '预览'), element('span', document.width + ' × ' + document.height, 'muted'));
+    preview.append(previewTitle, canvas);
+    stage.append(preview);
     const panel = element('section', undefined, 'card stack');
-    const layers = element('div', undefined, 'stack');
-    const kinds = {text: '文字', time: '实时钟表', image: '图片', rect: '矩形', line: '线条', circle: '圆形'};
+    const layers = element('div', undefined, 'layer-list');
+    const kinds = {text: '文字', time: '实时钟表', image: '图片', rect: '矩形', line: '线条',
+      circle: '圆形', ...weatherLabels};
+    const alarmCover = page === 'background';
+    const positionInputs = new Map();
+    const layerEditors = new Map();
     const mark = () => { model.dirty = true; drawCover(canvas, document); };
+    function showLayer(row) {
+      model.editedLayer = row;
+      for (const [item, {edit, controls}] of layerEditors) {
+        controls.hidden = item !== row;
+        edit.setAttribute('aria-expanded', item === row);
+      }
+    }
+    function reorder(from, to, focus = false) {
+      if (from === to || to < 0 || to >= document.elements.length) return;
+      const [row] = document.elements.splice(from, 1);
+      document.elements.splice(to, 0, row);
+      if (focus) model.focusLayer = row;
+      mark();
+      showDesign();
+    }
     panel.append(checkbox('启用自定义画面', document.enabled, value => {
       document.enabled = value; mark();
     }, !editable));
     if (editable) {
-      const add = element('div', undefined, 'actions');
-      const options = Object.entries(kinds).filter(([key]) => key !== 'image' && (key !== 'time' || page === 'background'));
-      const choose = selectInput(options, 'text', () => {});
-      choose.setAttribute('aria-label', '新图层类型');
-      const [x, y] = [Math.round(document.width / 10), Math.round(document.height / 8)];
-      const append = row => {
-        if (document.elements.length >= 32) throw new Error('最多 32 个图层。');
+      const newLayer = newLayerDialog(document, alarmCover, row => {
         document.elements.push(row);
         document.enabled = true;
+        model.editedLayer = row;
         mark();
         showDesign();
-      };
-      add.append(choose, button('添加图层', () => {
-        try {
-          const defaults = {
-            text: {text: '晨昏线', font_size: 96, font: 'auto'},
-            time: {style: 'digits', font_size: 224, font: 'auto'},
-            rect: {width: 480, height: 300, stroke: 1, fill: true, color: 'gray', gray: 13},
-            line: {x2: document.width - x, y2: y, stroke: 1},
-            circle: {radius: 150, stroke: 1, fill: false}
-          };
-          append({type: choose.value, x, y, ...defaults[choose.value]});
-        } catch (error) { feedback(message, error.message, true); }
-      }));
-      const file = inputField('file', '', async () => {
-        if (!file.files[0]) return;
-        file.disabled = true;
-        feedback(message, '正在处理并发送图片…');
-        try {
-          if (document.elements.length >= 32) throw new Error('最多 32 个图层。');
-          append({type: 'image', x: 0, y: 0, ...await uploadImage(file.files[0], document.width, document.height)});
-        } catch (error) { feedback(message, error.message, true); }
-        finally { file.disabled = false; file.value = ''; }
-      });
-      file.accept = 'image/jpeg,image/png';
-      panel.append(add, field('添加 JPG 或 PNG 图层', file));
+      }, message);
+      const creation = element('section', undefined, 'card new-layer-card');
+      creation.append(element('h3', '添加图层'), button('新建', newLayer.open, ''), newLayer.dialog);
+      stage.append(creation);
     }
-    for (const [index, row] of document.elements.entries()) {
-      const details = element('details', undefined, 'editor-row');
-      details.open = index === document.elements.length - 1;
-      details.append(element('summary', kinds[row.type] || row.type));
+    panel.prepend(element('h3', '图层列表'));
+    if (editable && document.elements.length > 1)
+      panel.append(element('small', '单击编辑，长按右侧手柄调整顺序。最上方的图层最后绘制。'));
+    for (const [index, row] of [...document.elements.entries()].reverse()) {
+      const weather = Object.hasOwn(weatherLabels, row.type);
+      const item = element('section', undefined, 'layer-item');
+      item.dataset.layerIndex = index;
+      const head = element('div', undefined, 'layer-header');
+      const layerName = kinds[row.type] || row.type;
+      const edit = button('', () => showLayer(model.editedLayer === row ? null : row), 'secondary layer-title');
+      edit.append(element('span', layerName), element('small', '编辑'));
+      edit.setAttribute('aria-label', '编辑' + layerName);
+      const controls = element('div', undefined, 'layer-edit stack');
+      controls.id = 'layer-edit-' + index;
+      edit.setAttribute('aria-controls', controls.id);
+      layerEditors.set(row, {edit, controls});
+      head.append(edit);
+      if (editable && document.elements.length > 1) {
+        const grip = button('⠿', null, 'secondary layer-grip');
+        grip.setAttribute('aria-label', '调整' + layerName + '图层顺序');
+        bindLayerDrag(layers, grip, item, index, reorder);
+        head.append(grip);
+        if (model.focusLayer === row) queueMicrotask(() => {
+          model.focusLayer = null;
+          if (grip.isConnected) grip.focus({preventScroll: true});
+        });
+      }
+      item.append(head, controls);
       const fields = element('div', undefined, 'fields');
       const change = (key, value) => { row[key] = value; mark(); };
       const num = (key, title, minimum, maximum) => {
         const input = inputField('number', row[key] ?? 0, value => change(key, Number(value)), !editable);
         input.min = minimum; input.max = maximum; input.step = 1;
         fields.append(field(title, input));
+        return input;
       };
       const choice = (key, title, options, fallback) => {
-        const input = selectInput(options, row[key] ?? fallback, value => {
-          change(key, value);
-          if (key === 'color') { if (value === 'gray' && row.gray === undefined) row.gray = 8; showDesign(); }
-        });
+        const input = selectInput(options, row[key] ?? fallback, value => change(key, value));
         input.disabled = !editable;
         fields.append(field(title, input));
       };
-      num('x', '横向位置', -16384, 16384);
-      num('y', '纵向位置', -16384, 16384);
+      const xInput = num('x', '横向位置', weather ? 0 : -16384, weather ? document.width - row.width : 16384);
+      const yInput = num('y', '纵向位置', weather ? 0 : -16384, weather ? document.height - row.height : 16384);
       if (row.type === 'text') {
         const text = element('textarea');
         text.value = row.text;
@@ -574,41 +994,137 @@ R"JS(
       if (row.type === 'rect' || row.type === 'image') {
         num('width', '宽度', 1, 8192); num('height', '高度', 1, 8192);
       }
+      if (row.type === 'image')
+        fields.append(checkbox('FS 抖动', row.floyd_steinberg === true, value => change('floyd_steinberg', value), !editable));
+      if (weather) {
+        const limits = weatherLimits[row.type];
+        const width = num('width', limits ? '总长度（像素）' : '宽度', limits ? 520 : 320, document.width - row.x);
+        const height = num('height', '高度', limits ? 200 : 150, document.height - row.y);
+        const updateBounds = () => {
+          xInput.max = document.width - row.width;
+          yInput.max = document.height - row.height;
+          width.max = document.width - row.x;
+          height.max = document.height - row.y;
+        };
+        for (const input of [xInput, yInput, width, height]) input.addEventListener('input', updateBounds);
+        positionInputs.set(row, {xInput, yInput, updateBounds});
+        if (limits) {
+          const input = num('forecast_count', limits[2], 2, limits[1]);
+          input.value = row.forecast_count ?? limits[0];
+        }
+      }
       if (row.type === 'line') { num('x2', '线尾横坐标', -16384, 16384); num('y2', '线尾纵坐标', -16384, 16384); }
-      if (row.type === 'circle') num('radius', '半径', 1, 4096);
-      if (row.type === 'rect' || row.type === 'circle') {
+      if (row.type === 'circle') {
+        const radius = num('radius', '半径', 1, 4096);
+        const stroke = num('stroke', '圈厚度（像素）', 1, row.radius);
+        stroke.disabled = !editable || row.fill;
+        radius.addEventListener('input', () => {
+          if (!Number.isInteger(row.radius) || row.radius < 1 || row.radius > 4096) return;
+          stroke.max = row.radius;
+          if (row.stroke > row.radius) {
+            stroke.value = row.radius;
+            change('stroke', row.radius);
+          }
+        });
+        fields.append(checkbox('实心填充', row.fill, value => {
+          stroke.disabled = value;
+          change('fill', value);
+        }, !editable));
+      }
+      if (row.type === 'rect') {
         num('stroke', '边线宽度', 1, 16);
         fields.append(checkbox('实心填充', row.fill, value => change('fill', value), !editable));
       }
-      if (row.type !== 'image') {
-        choice('color', '颜色', [['black','黑'],['white','白'],['gray','灰'],['invert','反色']], 'black');
-        if (row.color === 'gray') num('gray', '灰阶（0 黑，15 白）', 0, 15);
-      }
-      details.append(fields);
+      const paints = row.type === 'image' ? [['original', '图像原色'], ...layerPaints] : layerPaints;
+      const painting = row.type === 'image' && !row.image_mask ? 'original' :
+        row.background === 'black' ? 'black_bg' : row.background === 'white' ? 'white_bg' : row.color || 'black';
+      const appearance = selectInput(paints, painting, value => {
+        delete row.background;
+        delete row.image_mask;
+        delete row.color;
+        if (row.type === 'image' && value !== 'original') row.image_mask = true;
+        if (value === 'black_bg' || value === 'white_bg') {
+          row.background = value === 'black_bg' ? 'black' : 'white';
+          row.color = value === 'black_bg' ? 'white' : 'black';
+        } else if (value !== 'original') row.color = value;
+        if (value === 'gray' && row.gray === undefined) row.gray = 8;
+        mark();
+        showDesign();
+      });
+      appearance.disabled = !editable;
+      appearance.setAttribute('aria-label', '图层外观');
+      fields.append(field('图层外观', appearance));
+      if (painting === 'gray') num('gray', '灰阶（0 黑，15 白）', 0, 15);
+      controls.append(fields);
       if (editable) {
         const actions = element('div', undefined, 'actions');
-        const move = (delta) => {
-          [document.elements[index], document.elements[index + delta]] = [document.elements[index + delta], row];
+        actions.append(button('删除图层', () => {
+          document.elements.splice(index, 1);
+          model.editedLayer = null;
           mark(); showDesign();
-        };
-        const back = button('下移一层', () => move(-1));
-        const front = button('上移一层', () => move(1));
-        back.disabled = index === 0;
-        front.disabled = index + 1 === document.elements.length;
-        actions.append(back, front, button('删除', () => { document.elements.splice(index, 1); mark(); showDesign(); }));
-        details.append(actions);
+        }));
+        controls.append(actions);
       }
-      layers.append(details);
+      layers.append(item);
     }
+    showLayer(model.editedLayer);
+    if (!document.elements.length) panel.append(element('p', '暂无图层', 'muted'));
     panel.append(layers);
     if (editable) panel.append(saveButton(page, model, message, () => {
       for (const row of document.elements) {
         if (row.type === 'text' && (!row.text.trim() || new TextEncoder().encode(row.text).length > 192))
           throw new Error('每个文字图层须填写 1 至 192 字节。');
+        if (row.type === 'circle' && (![row.radius, row.stroke].every(Number.isInteger) ||
+            row.radius < 1 || row.radius > 4096 || row.stroke < 1 || row.stroke > row.radius))
+          throw new Error('圆形圈厚度须在 1 像素到半径之间。');
+        if (Object.hasOwn(weatherLabels, row.type) &&
+            (![row.x, row.y, row.width, row.height].every(Number.isInteger) ||
+              row.x < 0 || row.y < 0 || row.width < (row.type === 'weather_now' ? 320 : 520) ||
+              row.height < (row.type === 'weather_now' ? 150 : 200) ||
+              row.x + row.width > document.width || row.y + row.height > document.height))
+          throw new Error('请检查「' + weatherLabels[row.type] + '」的尺寸和位置，天气块须完整放在画面内。');
+        const limits = weatherLimits[row.type];
+        if (limits && row.forecast_count !== undefined &&
+            (!Number.isInteger(row.forecast_count) || row.forecast_count < 2 || row.forecast_count > limits[1]))
+          throw new Error(limits[2] + '须为 2–' + limits[1] + ' 的整数。');
       }
     }));
+    if (editable && positionInputs.size) {
+      canvas.style.touchAction = 'none';
+      canvas.style.cursor = 'move';
+      let drag;
+      const position = event => {
+        const bounds = canvas.getBoundingClientRect();
+        return {x: (event.clientX - bounds.left) * document.width / bounds.width,
+          y: (event.clientY - bounds.top) * document.height / bounds.height};
+      };
+      canvas.onpointerdown = event => {
+        if (event.button !== 0 || drag) return;
+        const target = position(event);
+        const row = [...positionInputs.keys()].find(item =>
+          target.x >= item.x && target.x < item.x + item.width &&
+          target.y >= item.y && target.y < item.y + item.height);
+        if (!row || row.width > document.width || row.height > document.height) return;
+        const inputs = positionInputs.get(row);
+        showLayer(row);
+        drag = {row, inputs, pointer: event.pointerId, dx: target.x - row.x, dy: target.y - row.y};
+        canvas.setPointerCapture(event.pointerId);
+      };
+      canvas.onpointermove = event => {
+        if (drag?.pointer !== event.pointerId) return;
+        const {row, inputs} = drag;
+        const target = position(event);
+        row.x = Math.round(Math.max(0, Math.min(document.width - row.width, target.x - drag.dx)));
+        row.y = Math.round(Math.max(0, Math.min(document.height - row.height, target.y - drag.dy)));
+        inputs.xInput.value = row.x;
+        inputs.yInput.value = row.y;
+        inputs.updateBounds();
+        mark();
+      };
+      canvas.onlostpointercapture = () => { drag = undefined; };
+    }
     drawCover(canvas, document);
-    stage.append(preview, panel);
+    stage.append(panel);
     return stage;
   }
 
@@ -679,13 +1195,33 @@ R"JS(
     try {
       if (!device) device = await get('/portal/state');
       if (!device.width || device.height < device.width) throw new Error('无法读取设备尺寸。');
-      const model = cache.get(page) || await reloadVersion(page);
+      const loadModel = key => {
+        const current = cache.get(key);
+        return current && !current.refresh ? current : reloadVersion(key);
+      };
+      const model = await loadModel(page);
+      const background = page === 'alarm' ? await loadModel('background') : null;
+      const editor = background || model;
+      const layout = model.view === 'local' ? editor.draft : editor.data.cloud.document;
+      if (page !== 'boot' && !weatherInfo &&
+          layout?.elements.some(row => Object.hasOwn(weatherLabels, row.type))) {
+        try { weatherInfo = await get('/portal/weather'); }
+        catch { /* The layout editor is still usable while status is unavailable. */ }
+      }
       if (id !== renderId) return;
       const message = element('p', status, 'feedback');
       message.setAttribute('role', 'status');
       if (cloudJob) cloudJob.message = message;
-      target.replaceChildren(versionPanel(page, model, message),
-        page === 'alarm' ? alarmEditor(model, message) : coverEditor(page, model, message));
+      const versions = versionPanel(page, model, message);
+      if (background) {
+        background.view = model.view;
+        const layoutMessage = element('p', '', 'feedback design-feedback');
+        layoutMessage.setAttribute('role', 'status');
+        target.replaceChildren(coverEditor('background', background, layoutMessage), layoutMessage, versions,
+          element('h2', '闹钟时间'), alarmEditor(model, message));
+      } else {
+        target.replaceChildren(coverEditor(page, model, message), versions);
+      }
     } catch (error) {
       if (id !== renderId) return;
       target.replaceChildren(element('p', error.message || '读取失败', 'error'), button('重新读取', () => showDesign()));

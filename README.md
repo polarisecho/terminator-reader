@@ -58,7 +58,7 @@
 ## 构建、资源和验证入口
 
 - [platformio.ini](platformio.ini) 的 `esp32s3-n16r8` 是当前构建环境，配置为 16 MiB Flash、Octal PSRAM。固件默认 `BB_PANEL_TERMINATOR_2_1_2` + `BBEP_DISPLAY_ED115OC1`，原生 2760 × 2070，开机旋转 90° 后为 2070 × 2760。引脚、屏幕参数与构建板定义分别在源码和 PlatformIO 配置里核对。
-- [pcb_version.h](src/pcb_version.h) 默认选晨昏线 2.2（`TERMINATOR2_2`）。可在 `build_flags` 里用 `-DPCB_VERSION=TERMINATOR2_3` 等参数切换。2.0、2.1 的 TF 卡常供电，2.2、2.3 在深睡前关断并校验 TF 电源。只有 2.3 先检查 `SD_CD`，其他版本直接尝试挂载。2.2 拆 R37 后应给 P1.7 固定低电平，避免输入悬空触发共享唤醒中断。
+- [pcb_version.h](src/pcb_version.h) 默认选晨昏线 2.2（`TERMINATOR2_2`）。可在 `build_flags` 里用 `-DPCB_VERSION=TERMINATOR2_3` 等参数切换。2.0、2.1 的 TF 卡常供电，2.2、2.3 在深睡前关断并校验 TF 电源。只有 2.3 先检查 `SD_CD`，其他版本直接尝试挂载。2.2 的 SD_CD 上拉已拆除，初始化先写低电平，再把 P1.7 配成输出，避免悬空触发共享唤醒中断。
 - [lib/](lib/) 保存本地 FastEPD、JPEGDEC、WebServer、FreeType。目录 `FastEPD-1.5.2` 的 `library.properties` 仍声明 1.4.6，构建日志沿用这个元数据。替换本地库前核对 [JPEGDEC 补丁](lib/JPEGDEC/LOCAL_PATCHES.md)、[WebServer 补丁](lib/WebServer/README.reader.md)、[FreeType 裁剪说明](lib/FreeType/README.reader.md) 及 FastEPD 本地板型和驱动改动。PCF8563、PNGdec、QRCode 由 PlatformIO 管理。
 - 点阵字库用 [utf8idxfontconverter.py](tool/utf8idxfontconverter.py) 生成，矢量源文件用 [prepare_vector_fonts.py](tool/prepare_vector_fonts.py) 复制到 `tool/SD_MIN/font`。该目录被 Git 忽略，新环境需要生成或从已有 SD 卡拷贝。Flash ASCII 资源用 [build_ui_assets.py](tool/build_ui_assets.py) 打包，详见 [资源写入流程](docs/ui-assets.md)。
 - [hadrware/](hadrware/) 是嘉立创工程目录，沿用仓库原拼写。[3dmodel/](3dmodel/) 是 SolidWorks 装配和零件。[灰阶校准](tools/gray_scan_calibrator.md) 和 [双屏电源清单](tool/TPS651851_双屏电源软件控制清单.md) 用于硬件联调。[tool/epub_font_test/](tool/epub_font_test/) 生成阅读测试样书。

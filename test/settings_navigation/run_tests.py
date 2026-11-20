@@ -10,7 +10,8 @@ spec.loader.exec_module(extract)
 s = (ROOT / 'src/app_settings.cpp').read_text(encoding='utf-8')
 enum = s[s.index('enum View'):s.index('};', s.index('enum View'))+2]
 functions = '\n'.join(extract.function(s, name) for name in
-    ('choice_panel', 'network_log_parent', 'parent_view', 'parent_selection', 'app_settings_back', 'app_network_transfer_open'))
+    ('choice_panel', 'network_log_parent', 'parent_view', 'parent_selection',
+     'open_account_view', 'app_settings_back', 'app_network_transfer_open'))
 with tempfile.TemporaryDirectory(prefix='settings-nav-') as folder:
     folder = Path(folder)
     (folder / 'views.inc').write_text(enum, encoding='utf-8')

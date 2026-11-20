@@ -31,14 +31,27 @@ label.field{display:grid;gap:4px;color:var(--muted);font-size:13px}.dest{display
 .panel-title{display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;margin-bottom:12px}
 .subnav{display:flex;flex-wrap:wrap;gap:6px;margin-bottom:12px}.subnav button{padding-inline:11px}
 .subnav button[aria-pressed=true]{background:var(--sage);border-color:#acbfae;color:var(--accent)}.feedback{min-height:1.5em;color:var(--accent);overflow-wrap:anywhere}
-.error{color:#8c3627}.stage{display:grid;grid-template-columns:minmax(190px,.82fr) minmax(0,1.18fr);gap:14px;align-items:start}
+.error{color:#8c3627}
 .preview{padding:16px;background:#e8e6dd;border-radius:14px;display:grid;justify-items:center;gap:8px}
-.preview canvas{display:block;width:100%;max-width:325px;height:auto;background:white;box-shadow:0 2px 13px #2a26202b}
+.preview .row-title{width:100%}.preview canvas{display:block;width:100%;max-width:360px;height:auto;background:white;box-shadow:0 2px 13px #2a26202b}
+.new-layer-card{display:flex;gap:10px;justify-content:space-between;align-items:center}
+.layer-list{display:grid;gap:7px}.layer-item{border:1px solid var(--line);background:var(--card);border-radius:10px}
+.layer-header{display:flex;align-items:stretch;gap:6px;padding:3px}
+.layer-title{flex:1;display:flex;align-items:center;justify-content:space-between;gap:8px;text-align:left;min-width:0}
+.layer-title[aria-expanded=true]{background:var(--sage);border-color:#acbfae}
+.layer-title small{margin:0;white-space:nowrap}.layer-edit{padding:8px 12px 12px}
+.design-feedback:empty{display:none}
+.layer-grip{width:42px;padding:4px;font-size:23px;line-height:1;touch-action:none;cursor:grab;user-select:none;-webkit-touch-callout:none}
+.layer-grip:active{cursor:grabbing}.layer-item.dragging{opacity:.65}.layer-item.drop-target{outline:2px solid var(--accent);outline-offset:2px}
+.layer-dialog{width:min(440px,calc(100% - 28px));max-height:calc(100% - 32px);border:1px solid var(--line);border-radius:15px;background:var(--card);color:var(--ink);padding:18px}
+.layer-dialog::backdrop{background:#20282085}.layer-dialog .panel-title{margin-bottom:12px}
+.layer-dialog .options{display:grid;gap:8px}.layer-dialog .options button{text-align:left}
 .version{display:grid;gap:7px}.version label{font-weight:680}.version select{max-width:280px}
 .fields{display:grid;grid-template-columns:1fr 1fr;gap:8px}.wide{grid-column:1 / -1}
 .setting-controls{display:grid;gap:8px}.settings-grid{align-items:start}
 .maintenance-row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding-block:12px;border-top:1px solid var(--line)}
 .maintenance-row small{margin-top:3px}.maintenance-row button{flex:none}.danger button{color:#8c3627}
+#account-feedback:empty{display:none}
 .editor-row,.alarm-row{padding:11px;border:1px solid var(--line);border-radius:10px;display:grid;gap:8px}
 .row-title{display:flex;justify-content:space-between;align-items:center;gap:8px}.row-title button{min-height:32px;padding-block:3px}
 .weekday{display:flex;flex-wrap:wrap;gap:6px 12px}
@@ -51,7 +64,7 @@ label.field{display:grid;gap:4px;color:var(--muted);font-size:13px}.dest{display
 .shot,a{color:var(--accent);overflow-wrap:anywhere}.empty,.shot-date{color:var(--muted)}.shot-date{margin-top:8px;font-weight:680}
 footer{border-top:1px solid var(--line);margin-top:24px;padding-top:13px;display:flex;justify-content:space-between;gap:10px;font-size:13px;color:var(--muted)}
 [hidden]{display:none!important}
-@media(max-width:640px){main{padding:24px 14px}.grid,.stage{grid-template-columns:1fr}.card,.status{padding:15px}.preview canvas{max-width:225px}
+@media(max-width:640px){main{padding:24px 14px}.grid{grid-template-columns:1fr}.card,.status{padding:15px}.preview canvas{max-width:245px}
 nav{gap:3px}nav button{padding-inline:2px;font-size:clamp(11px,3.45vw,15px);white-space:normal;line-height:1.25}}
 </style>
 </head>
@@ -101,6 +114,12 @@ nav{gap:3px}nav button{padding-inline:2px;font-size:clamp(11px,3.45vw,15px);whit
 <div id="design-content" class="stack"></div>
 </section>
 <section id="settings" role="tabpanel" aria-labelledby="tab-settings" class="stack" hidden>
+<section class="card stack">
+<div class="row-title"><h2>VP 账号</h2><button id="unbind-account" class="secondary" type="button" hidden>退出绑定</button></div>
+<p id="account-status" role="status">正在读取绑定状态…</p>
+<p id="account-hint" class="muted" hidden></p>
+<p id="account-feedback" class="feedback" role="status"></p>
+</section>
 <div id="settings-content" class="grid settings-grid"></div>
 </section>
 <footer><span>Terminator</span></footer>

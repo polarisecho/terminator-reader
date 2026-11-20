@@ -61,6 +61,7 @@ static const int16_t kED115OC1OutputLevelFP[] = {
 };
 static const bool kUseED115OC1ScanCalibration = true;
 static bool g_cover_exact = false;
+static int g_cover_mask_paint = -2;
 static bool fs_enabled = true;
 static bool img_path_uses_fs_dither(const char*) { return fs_enabled; }
 static bool img_path_uses_linear_gray(const char*) { return true; }

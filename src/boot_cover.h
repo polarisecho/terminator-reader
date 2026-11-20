@@ -9,6 +9,7 @@ bool boot_cover_accept(const cJSON* envelope, const char* token, int width, int 
                        char* error, size_t error_size, bool alarm = false);
 // Paint only; caller owns the full EPD update. False falls back to built-in cover.
 bool boot_cover_draw(FASTEPD& display, bool alarm = false);
+bool boot_cover_preview_local_alarm(FASTEPD& display);
 
 int boot_cover_cached_revision(const char* token,int width,int height,bool alarm = false);
 

@@ -117,6 +117,46 @@ JSON image layer: `{"type":"image","asset":"<64 hex SHA-256>","x":0,"y":0,"width
 
 Alarm designs use the same editor with `purpose: "alarm"`, independent revision/binding and `reader_alarm_covers`. All alarms on the selected device share this background. A design may contain no clock. Optional clock: `{"type":"time","x":100,"y":300,"font_size":200,"font":"auto","style":"digits"}`; `style: "chinese"` displays digit-for-digit Chinese HH:MM. The stored JSON has no fixed time. The reader fills it from local RTC when drawing. Existing rotation, alignment, vertical text and layer color apply to clock text.
 
+### 本机闹钟天气测试
+
+在手机本地连接页打开「封面与闹钟 → 闹钟 → 新建 → 特殊模块 → 天气」，选择天气块和显示的小时数或天数。拖动预览中的天气块可移动位置。单击图层可编辑，长按右侧手柄可调整顺序，列表顶层最后绘制。完成后点「保存闹钟画面」。在「设备设置 → 天气地点」保存经纬度。新上传的图片默认开启 FS 抖动，可在图片图层内切换。在阅读器的「设置 → 高级」打开「整数5分钟触发闹钟」，可以用下一个整 5 分钟时刻测试生效版本的关机闹钟画面。
+
+在阅读器上打开「本地连接」。同一 Wi-Fi 下可以保存和刷新天气，直连设备热点时也可以离线保存配置。设备使用自己保存的 WGS84 经纬度访问 Open-Meteo，地点和天气缓存都在本机保存。闹钟关机唤醒时用缓存，天气预报到期的时段留空。天气布局和闹钟时间分别保存，可在「闹钟 → 预览本机闹钟画面」查看布局。
+
+下面用 PowerShell 保存示例。若本机已有闹钟布局，将三个天气元素合并到原有 `elements`，可以保留已有的时间块和背景。
+
+```powershell
+$reader = 'http://阅读器显示的IP'
+$headers = @{ 'X-Reader-Portal' = '1' }
+$layoutUrl = "$reader/portal/cover?purpose=alarm"
+Invoke-RestMethod "$reader/portal/weather" -Method Post -Headers $headers -ContentType 'application/json' -Body '{"latitude":31.23,"longitude":121.47}'
+$screen = Invoke-RestMethod "$reader/portal/state"
+$layout = Invoke-RestMethod $layoutUrl
+$document = $layout.local.document
+if ($null -eq $document) {
+    $document = @{
+        schema_version = 1
+        enabled = $true
+        width = $screen.width
+        height = $screen.height
+        elements = @(@{type='time'; x=80; y=235; font_size=156; font='auto'; style='digits'})
+    }
+}
+$document.elements = @($document.elements | Where-Object { $_.type -notlike 'weather_*' }) + @(
+    @{type='weather_now';    x=80;  y=320;  width=540; height=290}
+    @{type='weather_hourly'; x=80;  y=645;  width=1100; height=360}
+    @{type='weather_daily';  x=160; y=1060; width=1040; height=400}
+)
+$document.enabled = $true
+$body = @{revision=$layout.local.revision; document=$document} | ConvertTo-Json -Depth 12 -Compress
+Invoke-RestMethod $layoutUrl -Method Post -Headers $headers -ContentType 'application/json' -Body $body
+Invoke-RestMethod "$reader/portal/weather"
+```
+
+每块独立设置 `x`、`y`、`width`、`height`。当前天气最小 320×150，趋势最小 520×200，模块必须落在屏幕内。趋势的「总长度」对应 `width`，小时数和天数用 `forecast_count` 单独设置，默认分别为 8 小时和 5 天。空心圆的 `stroke` 是圈厚度，可从 1 像素设置到半径。若只预览，无需切换生效版本。让定时触发使用本机闹钟时，用现有 `POST /portal/alarm` 保存定时，再以 `{"section":"alarm","local":true}` 提交到 `POST /portal/source`。
+
+`GET /portal/weather` 返回取数状态、已有气温、PM2.5 及其数据时间。用 `POST /portal/weather` 提交 `{"refresh":true}` 可请求再次刷新，提交 `{"enabled":false}` 可清除已选地点。所有 POST 使用示例中的请求头。
+
 Alarm sync downloads the default design and referenced pictures, then acknowledges the background separately. Images are verified before activation and cached under `/t2/config/images`; cover slots and alarm slots are separate. Failed image download/verification leaves the previous usable design. Off-state alarm rendering refreshes once, then follows the existing immediate deep sleep path with the image retained on e-paper. Ordinary in-use reading still uses the existing noninterrupting footer notice.
 
 
