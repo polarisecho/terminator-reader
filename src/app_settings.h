@@ -44,6 +44,7 @@ void app_settings_poll();
 // Network-transfer and debug pages deliberately do not arm the deep-sleep
 // inactivity timer. Normal settings pages return false.
 bool app_settings_blocks_deep_sleep_timeout();
+bool app_settings_log_refresh_active();
 
 ReaderFooterRightMode app_settings_footer_right_mode();
 ReaderFooterCenterMode app_settings_footer_center_mode();

@@ -74,14 +74,15 @@ struct FASTEPD {
     void backupPlane(){}
     int width(){return 1404;} int height(){return 1872;}
     uint8_t* currentBuffer(){return &pixel;}
-    int fullUpdate(int clear_mode,bool){
+    int fullUpdate(int clear_mode,bool keep_power){
+        assert(keep_power);
         assert(capture&&font_closes==1);
         assert(clear_mode == (g_alarm_boot ? CLEAR_NONE : CLEAR_FAST));
         held=tap;callback(nullptr);held=false;callback(nullptr);
         return update_rc;
     }
     bool servicePower(){return busy_forever||now<15;}
-    bool powerDownFailed() const {return power_fault;}
+    bool powerOffVerified() {return !power_fault && !servicePower();}
 };
 static FASTEPD display;
 static FASTEPD* g_sys_epd=&display;
@@ -102,7 +103,7 @@ void reset(){
 }
 int main(){
     reset();mode=SYSMODE_INIT;keep_cover=true;assert(sysmode_show_deep_sleep_screen()&&display.power_down_calls==1&&font_closes==0);
-    reset();mode=SYSMODE_INIT;keep_cover=false;assert(sysmode_show_deep_sleep_screen()&&display.power_down_calls==0&&font_closes==1);
+    reset();mode=SYSMODE_INIT;keep_cover=false;assert(sysmode_show_deep_sleep_screen()&&display.power_down_calls==1&&font_closes==1);
     reset();g_alarm_checkpoint_boot=true;assert(sysmode_show_deep_sleep_screen()&&display.power_down_calls==1&&font_closes==0);
     reset();mode=SYSMODE_INIT;keep_cover=true;busy_forever=true;assert(!sysmode_show_deep_sleep_screen());
     reset();mode=SYSMODE_INIT;keep_cover=true;power_fault=true;assert(!sysmode_show_deep_sleep_screen());

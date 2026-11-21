@@ -11,6 +11,9 @@
 #include <driver/gpio.h>
 #include <esp_sleep.h>
 #include <esp_system.h>
+#if PCB_VERSION == TERMINATOR2_2 && defined(CONFIG_IDF_TARGET_ESP32S3)
+#include <hal/usb_serial_jtag_ll.h>
+#endif
 
 namespace {
 
@@ -23,8 +26,13 @@ bool g_shutdown_requested = false;
 bool g_auto_sleep_enabled = true;
 uint8_t g_sleep_timeout_minutes = DEFAULT_SLEEP_TIMEOUT_MINUTES;
 uint32_t g_last_activity_ms = 0;
+uint32_t g_last_display_activity_ms = 0;
 bool g_deep_timer_armed = false;
 bool g_reader_paused_for_sleep = false;
+
+bool immediate_reader_sleep_due() {
+    return g_immediate_sleep && app_is_reader_mode() && !app_is_shift();
+}
 
 void resume_reader_after_sleep() {
     if (!g_reader_paused_for_sleep) return;
@@ -71,6 +79,22 @@ bool settle_wake_inputs(uint8_t& port0, uint8_t& port1,
             (uint32_t)(millis() - stable_since) >= 100) return true;
     }
     return false;
+}
+
+void disconnect_usb_for_deep_sleep() {
+#if PCB_VERSION == TERMINATOR2_2 && defined(CONFIG_IDF_TARGET_ESP32S3)
+    usb_serial_jtag_ll_disable_intr_mask(USB_SERIAL_JTAG_LL_INTR_MASK);
+    usb_serial_jtag_ll_enable_pad(false);
+#if CONFIG_RTC_CLOCK_BBPLL_POWER_ON_WITH_USB
+    // IDF 4.4 retains BBPLL when the USB TX endpoint is writable. With the
+    // PHY disconnected, a pending packet cannot be acknowledged by the host.
+    if (usb_serial_jtag_ll_txfifo_writable()) {
+        const uint8_t byte = 0;
+        usb_serial_jtag_ll_write_txfifo(&byte, 1);
+        usb_serial_jtag_ll_txfifo_flush();
+    }
+#endif
+#endif
 }
 
 void enter_deep_sleep() {
@@ -169,6 +193,7 @@ void enter_deep_sleep() {
     }
     Serial.println("sleep: entering deep sleep");
     Serial.flush();
+    disconnect_usb_for_deep_sleep();
     esp_deep_sleep_start();
 }
 
@@ -187,10 +212,11 @@ void power_manager_init() {
     sysmode_rtc_timer_cancel();
     t2_pca9535_read_port0();
     t2_pca9535_read_port1();
+    g_last_display_activity_ms = millis();
+    g_immediate_sleep = false;
 #if !READER_ENABLE_LIGHT_SLEEP
     g_initialized = false;
     g_shutdown_requested = false;
-    g_immediate_sleep = false;
     g_last_activity_ms = millis();
     return;
 #endif
@@ -211,7 +237,6 @@ void power_manager_init() {
     g_shutdown_requested = false;
     g_initialized = (wake_err == ESP_OK && ram_err == ESP_OK);
     g_last_activity_ms = millis();
-    g_immediate_sleep = false;
     g_deep_timer_armed = false;
     g_reader_paused_for_sleep = false;
 
@@ -227,16 +252,21 @@ void power_note_activity() {
     resume_reader_after_sleep();
 }
 
+void power_note_display_activity() {
+    g_last_display_activity_ms = millis();
+}
+
+void power_note_user_activity() {
+    power_note_display_activity();
+    power_note_activity();
+}
+
 bool power_display_off_due() {
-    const uint32_t now = millis();
-    return g_immediate_sleep ||
-           (uint32_t)(now - g_last_activity_ms) >= IDLE_SLEEP_MS;
+    return immediate_reader_sleep_due() ||
+           (uint32_t)(millis() - g_last_display_activity_ms) >= IDLE_SLEEP_MS;
 }
 
 void power_request_light_sleep() {
-#if !READER_ENABLE_LIGHT_SLEEP
-    return;
-#endif
     if (g_initialized && g_auto_sleep_enabled) g_immediate_sleep = true;
 }
 
@@ -276,7 +306,12 @@ bool power_manager_poll() {
 
     const uint32_t now = millis();
     const bool idle_due = (uint32_t)(now - g_last_activity_ms) >= IDLE_SLEEP_MS;
-    if (!g_immediate_sleep && !idle_due) return false;
+    if (!immediate_reader_sleep_due() && (!idle_due || !power_display_off_due())) return false;
+    if (!sysmode_panel_power_off_verified()) {
+        Serial.println("sleep: panel power-off unconfirmed; staying awake");
+        power_note_activity();
+        return false;
+    }
 
     if (sysmode_rtc_interrupt_flags() & 0x08) {
         sysmode_alarm_poll();

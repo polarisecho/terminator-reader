@@ -110,17 +110,16 @@ def main():
     panel_scenes = [render_panel(exe, font_dir, panel, size)
                     for panel, size in PANELS.items()]
     assert all(scenes == panel_scenes[0] for scenes in panel_scenes), "Panel scene sets differ"
-    settings = ["设置首页", "本地连接", "系统设置", "联网", "阅读器设置", "阅读统计", "阅读详情",
-                "页脚右侧选项", "页脚中间选项", "字体选择", "图库设置", "图库显示类型",
-                "图库灰阶类型", "图库图片大小", "文件夹设置", "其他设置", "高级", "账号", "取消绑定",
-                "阅读记录与同步", "同步阅读记录", "灰阶测试", "定时息屏", "传书与同步",
-                "Wi-Fi 与账号", "设备与云端", "闹钟与休眠", "封面同步", "封面图片",
-                "手机端定时配置", "存储清理"]
+    settings = ["设置首页", "本地连接", "闹钟与休眠", "阅读器设置", "阅读统计", "阅读详情",
+                "页脚右侧选项", "页脚中间选项", "阅读字号", "图库设置", "图库列表样式",
+                "图片灰阶方案", "图库默认大小", "文件夹设置", "其他设置", "高级", "账号", "取消绑定",
+                "阅读记录", "阅读同步选项", "灰阶测试", "定时息屏", "同步",
+                "开机封面", "闹钟", "同步开机封面", "开机封面图片", "手机端定时配置", "存储管理"]
     titles = {"launcher": "主菜单", "bookshelf": "书架 · 长文字封面", "bounded-name": "长名称边界测试",
               "file-browser-shift": "文件浏览器 · 长路径与 SHIFT", "file-info": "文件信息",
               "file-confirm-6": "清除截图确认", "file-confirm-7": "完全删除确认", "loading": "加载提示 · 长名称",
               "loading-contrast": "加载提示 · 深浅底图反色", "loading-sync": "加载提示 · 阅读同步",
-              "sync-advanced": "高级同步", "transfer-starting": "本地连接启动",
+              "sync-advanced": "高级同步", "transfer-menu": "传书与同步", "transfer-starting": "本地连接启动",
               "transfer-hotspot-ready": "热点网页就绪", "transfer-hotspot-interrupted": "热点传输中断",
               "network-log-full": "同步日志 · 写满一页", "network-log-next": "同步日志 · 清页后继续",
               "transfer-log-full": "本地连接 · 写满一页", "transfer-log-next": "本地连接 · 清页后继续",

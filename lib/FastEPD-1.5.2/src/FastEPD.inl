@@ -762,6 +762,37 @@ static uint32_t bbepPowerMillis(void)
 #endif
 }
 
+static bool bbepEPDiyV7OutputsOff(void)
+{
+    // PWRUP, VCOM_CTRL, WAKEUP, GMOD and OE must all be driven low.
+    constexpr uint8_t mask = 0xae;
+    uint8_t reg = 6;
+    uint8_t value = 0xff;
+    if (!bbepI2CWrite(0x20, &reg, 1) ||
+        bbepI2CRead(0x20, &value, 1) != 1 || (value & mask) != 0)
+        return false;
+    reg = 0;
+    return bbepI2CWrite(0x20, &reg, 1) &&
+           bbepI2CRead(0x20, &value, 1) == 1 && (value & mask) == 0;
+}
+
+static void bbepEPDiyV7StartPowerDown(FASTEPDSTATE *pState)
+{
+    bbepPCA9535DigitalWrite(7, 0); // OE off
+    bbepPCA9535DigitalWrite(5, 0); // GMOD off
+    // Leave a guard after the last row and disable VCOM before the HV rails.
+    delayMicroseconds(100);
+    uint8_t enable[2] = {TPS_REG_ENABLE, 0x2f};
+    bbepI2CWrite(0x68, enable, 2);
+    bbepPCA9535DigitalWrite(2, 0);
+    bbepPCA9535DigitalWrite(1, 0);
+    pState->powerDownLastPG = 0xff;
+    pState->powerDownFault = 0;
+    pState->powerDownStartedMs = bbepPowerMillis();
+    pState->powerDownPhase = EPD_POWER_DOWN_WAIT_RAILS;
+    pState->pwr_on = 0;
+}
+
 bool EPDiyV7EinkPowerService(void *pBBEP)
 {
     FASTEPDSTATE *pState = (FASTEPDSTATE *)pBBEP;
@@ -796,12 +827,12 @@ bool EPDiyV7EinkPowerService(void *pBBEP)
             pState->powerDownFault = 1;
         delayMicroseconds(100);
         bbepPCA9535DigitalWrite(3, 0); // WAKEUP off / SLEEP
-        // Verify the physical PCA9535 pins for PWRUP, VCOM_CTRL and WAKEUP.
-        uint8_t inputReg = 0;
-        uint8_t levels = 0xff;
-        if (!bbepI2CWrite(0x20, &inputReg, 1) ||
-            bbepI2CRead(0x20, &levels, 1) != 1 || (levels & 0x0e) != 0)
+        if (!bbepEPDiyV7OutputsOff()) {
             pState->powerDownFault = 1;
+#ifdef ARDUINO
+            Serial.println("EPD power: shutdown control pin verification failed");
+#endif
+        }
         pState->powerDownPhase = EPD_POWER_DOWN_IDLE;
         return false;
     }
@@ -823,6 +854,14 @@ const bool bSequencedPanel = bED103TC2 || bED115OC1;
 
     if (bOn == pState->pwr_on) return BBEP_SUCCESS;
     if (bOn) {
+        const auto failedAfterPowerUp = [&]() {
+            if (bSequencedPanel) {
+                // PWRUP was asserted even though pwr_on was never set.
+                bbepEPDiyV7StartPowerDown(pState);
+                while (EPDiyV7EinkPowerService(pState)) vTaskDelay(1);
+            }
+            return BBEP_IO_ERROR;
+        };
         const uint32_t u32Attempt = ++u32PowerUpAttempt;
         const uint8_t u8UPSEQ0 = bED103TC2 ? 0xe1 : 0xe4;
         const uint8_t u8UPSEQ1 = bED103TC2 ? 0xaa : 0x55;
@@ -912,6 +951,7 @@ const bool bSequencedPanel = bED103TC2 || bED115OC1;
                 Serial.println("EPD power: sequence programming FAILED; high voltage not started");
 #endif
                 bbepPCA9535DigitalWrite(3, 0); // return TPS to SLEEP
+                pState->powerDownFault = !bbepEPDiyV7OutputsOff();
                 return BBEP_IO_ERROR;
             }
         }
@@ -974,7 +1014,7 @@ const bool bSequencedPanel = bED103TC2 || bED115OC1;
                           (u8INT2 >> 3) & 1, (u8INT2 >> 2) & 1,
                           (u8INT2 >> 1) & 1, u8INT2 & 1);
 #endif
-            return BBEP_IO_ERROR;
+            return failedAfterPowerUp();
         }
         if (bSequencedPanel) {
             // VGG/VGH is now valid. Observe Tgv before VCOM, then enable it at
@@ -1013,36 +1053,16 @@ const bool bSequencedPanel = bED103TC2 || bED115OC1;
                           "value=0x%02X\n",
                           (unsigned long)u32Attempt, u8Value);
 #endif
-            return BBEP_IO_ERROR;
+            return failedAfterPowerUp();
         }
         pState->pwr_on = 1;
     } else { // power off
-        bbepPCA9535DigitalWrite(7, 0); // OE off
-        bbepPCA9535DigitalWrite(5, 0); // GMOD off
         if (bSequencedPanel) {
-            // bbepClear(BB_CLEAR_NEUTRAL) already leaves 230 us after the last
-            // row; retain an explicit guard before VCOM starts discharging.
-            delayMicroseconds(100);
-
-            // VCOM first. OC1: VGG -> VPOS -> VEE -> VNEG (DWNSEQ0=1B).
-            // TC2: VGH -> VPOS -> VNEG -> VGL (DWNSEQ0=1E).
-            // EPD_VDD stays on throughout. Actual discharge slopes, including
-            // TC2 Ted >= 0.5 s, still depend on hardware and need measurement.
-            ucTemp[0] = TPS_REG_ENABLE;
-            ucTemp[1] = 0x2f; // VCOM_EN off; V3P3 and high-voltage rails retained
-            bbepI2CWrite(0x68, ucTemp, 2);
-            bbepPCA9535DigitalWrite(2, 0); // VCOM CTRL off
-            bbepPCA9535DigitalWrite(1, 0); // start high-voltage power-down
-
-            // Finish rail monitoring, the TPS 100-ms active-discharge tail,
-            // and VDD removal from the main loop.  Refresh returns now.
-            pState->powerDownLastPG = 0xff;
-            pState->powerDownFault = 0;
-            pState->powerDownStartedMs = bbepPowerMillis();
-            pState->powerDownPhase = EPD_POWER_DOWN_WAIT_RAILS;
-            pState->pwr_on = 0;
+            bbepEPDiyV7StartPowerDown(pState);
         } else {
             // Other panel types retain their legacy power-down behavior.
+            bbepPCA9535DigitalWrite(7, 0); // OE off
+            bbepPCA9535DigitalWrite(5, 0); // GMOD off
             bbepPCA9535DigitalWrite(1, 0); // PWRUP off
             bbepPCA9535DigitalWrite(2, 0); // VCOM CTRL off
             int iTimeout = 0;

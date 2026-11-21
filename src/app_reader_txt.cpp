@@ -1847,7 +1847,7 @@ static void turn_page(int new_page) {
     loading_ui_take_shown();
     // An uncached body page was already pushed black. Only the white half
     // remains; pre-render hits and external pages retain the complete cycle.
-    if (g_disp->fullUpdate(clear_mode, false) == BBEP_SUCCESS)
+    if (app_refresh_reading_page(*g_disp, clear_mode) == BBEP_SUCCESS)
         reader_document_capture_current_frame();
     g_disp->backupPlane();
     loading_ui_end();
@@ -2017,7 +2017,7 @@ void reader_txt_show_current() {
         render_page_content(g_cur_page);
     }
     loading_ui_take_shown();
-    if (g_disp->fullUpdate(CLEAR_FAST, false) == BBEP_SUCCESS && !restored)
+    if (app_refresh_reading_page(*g_disp, CLEAR_FAST) == BBEP_SUCCESS && !restored)
         reader_document_capture_current_frame();
     g_disp->backupPlane();
     loading_ui_end();

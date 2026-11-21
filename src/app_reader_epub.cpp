@@ -2,6 +2,7 @@
 #include "app_reader_epub.h"
 
 #include "app_reader_txt.h"
+#include "app_reader.h"
 #include "epub_zip.h"
 #include "img.h"
 #include "app_image_set.h"
@@ -3461,7 +3462,7 @@ void show_cover() {
         if (!draw_cover()) { img_cache_batch_end(); loading_ui_end(); return; }
     }
     loading_ui_take_shown();
-    if (g_epub_disp->fullUpdate(CLEAR_FAST, false) == BBEP_SUCCESS && !restored)
+    if (app_refresh_reading_page(*g_epub_disp, CLEAR_FAST) == BBEP_SUCCESS && !restored)
         reader_document_capture_current_frame();
     img_cache_batch_end();
     g_epub_disp->backupPlane();

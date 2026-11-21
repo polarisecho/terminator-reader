@@ -25,7 +25,7 @@ with tempfile.TemporaryDirectory(prefix='sleep-timeout-') as temp:
     (temp / 'production.inc').write_text(body, encoding='utf-8')
     screen = 'static bool g_sleep_screen_interrupted=false;\n'
     screen += '\n'.join(extract.function(rtc, name) for name in (
-        'draw_centered_ascii', 'sleep_screen_update', 'sysmode_show_deep_sleep_screen'))
+        'draw_centered_ascii', 'sleep_screen_update', 'power_down_sleep_screen', 'sysmode_show_deep_sleep_screen'))
     (temp / 'screen.inc').write_text(screen, encoding='utf-8')
     for enabled in (1, 0):
         exe = temp / f'sleep-{enabled}.exe'

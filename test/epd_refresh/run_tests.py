@@ -58,6 +58,7 @@ generated += '\n'.join(body[:body.index('{')] + ';' for body in bodies) + '\n'
 generated += '\n'.join(bodies)
 generated += '\n' + function(wrapper, 'FASTEPD::prepareFastUpdate')
 generated += '\n' + function(wrapper, 'FASTEPD::fullUpdate')
+generated += '\n' + function(wrapper, 'FASTEPD::partialUpdate')
 generated += '\n'.join(function(graphics, name) for name in
     ('bbepSetPixelFast2Clr', 'bbepSetPixelFast2Clr_90', 'bbepSetPixelFast2Clr_180',
      'bbepSetPixelFast2Clr_270', 'bbepRectangle'))
@@ -67,6 +68,7 @@ generated += '\n'.join(function(wrapper, 'FASTEPD::' + name) for name in
      'seed1bppPreviousWhiteFrameMask'))
 generated += '\n#undef malloc\n#undef free\n#undef BBEP_TRY_UPDATE\n'
 reader = (ROOT / 'src/app_reader_txt.cpp').read_text(encoding='utf-8')
+reader_app = (ROOT / 'src/app_reader.cpp').read_text(encoding='utf-8')
 shelf = (ROOT / 'src/app_bookshelf.cpp').read_text(encoding='utf-8')
 focus = '\n'.join(function(shelf, name) for name in
     ('screen_w', 'col_gap', 'card_x', 'card_y', 'tab_strip_right', 'tab_width', 'tab_left',
@@ -75,7 +77,9 @@ focus = '\n'.join(function(shelf, name) for name in
 with tempfile.TemporaryDirectory(prefix='epd-refresh-') as temp:
     temp = Path(temp)
     (temp / 'refresh_under_test.inc').write_text(generated, encoding='utf-8')
-    (temp / 'reader_turn_under_test.inc').write_text(function(reader, 'turn_page'), encoding='utf-8')
+    (temp / 'reader_turn_under_test.inc').write_text(
+        function(reader_app, 'app_refresh_reading_page') + '\n' + function(reader, 'turn_page'),
+        encoding='utf-8')
     (temp / 'focus_under_test.inc').write_text(focus, encoding='utf-8')
     exe = temp / 'refresh.exe'
     subprocess.run(['g++', '-std=c++11', '-O2', '-Wall', '-Wextra',

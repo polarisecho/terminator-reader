@@ -478,6 +478,12 @@ void app_set_mode(AppMode mode) {
 bool app_is_shift()     { return g_shift; }
 void app_toggle_shift() { g_shift = !g_shift; }
 
+int app_refresh_reading_page(FASTEPD& disp, int clear_mode) {
+    const int rc = disp.fullUpdate(clear_mode, false);
+    if (!app_is_shift()) disp.einkPower(0);
+    return rc;
+}
+
 // ── 边沿检测 ──
 static inline bool btn_released(uint8_t mask, uint8_t cur, uint8_t prev) {
     return ((prev & mask) == 0) && ((cur & mask) != 0);
@@ -530,7 +536,7 @@ static void handle_txt_set_action(TxtSetAction act) {
                 g_disp->fillScreen(0x0f);
                 reader_document_render();
                 loading_ui_take_shown();
-                if (g_disp->fullUpdate(CLEAR_FAST, false) == BBEP_SUCCESS)
+                if (app_refresh_reading_page(*g_disp, CLEAR_FAST) == BBEP_SUCCESS)
                     reader_document_capture_current_frame();
                 g_disp->backupPlane();
                 reader_document_set_reading_active(true);
@@ -588,7 +594,7 @@ static bool open_reader_document(const char* full_path,
     g_disp->fillScreen(0x0f);
     reader_document_render();
     loading_ui_take_shown();
-    if (g_disp->fullUpdate(CLEAR_FAST, false) == BBEP_SUCCESS)
+    if (app_refresh_reading_page(*g_disp, CLEAR_FAST) == BBEP_SUCCESS)
         reader_document_capture_current_frame();
     g_disp->backupPlane();
     loading_ui_end();
@@ -999,7 +1005,7 @@ void app_handle_btn(uint8_t btn_state) {
                                 const uint32_t render_ms = millis() - render_start;
                                 const uint32_t update_start = millis();
                                 loading_ui_take_shown();
-                                if (g_disp->fullUpdate(CLEAR_FAST, false) == BBEP_SUCCESS)
+                                if (app_refresh_reading_page(*g_disp, CLEAR_FAST) == BBEP_SUCCESS)
                                     reader_document_capture_current_frame();
                                 const uint32_t update_ms = millis() - update_start;
                                 g_disp->backupPlane();
@@ -1051,7 +1057,7 @@ void app_process_captured_buttons() {
         const int delta = (int)down - (int)up;
         if (delta == 0) break;
 
-        power_note_activity();
+        power_note_user_activity();
         const uint8_t physical = t2_btnReadAll() & 0x0F;
         // This release was already recorded by the slow-update capture path.
         // Synchronize both edge trackers so the main loop cannot replay it.

@@ -38,6 +38,7 @@ AppMode app_get_mode();
 void app_set_mode(AppMode mode);
 bool app_deep_sleep_timeout_allowed();
 bool app_is_reader_mode();
+int app_refresh_reading_page(FASTEPD& disp, int clear_mode);
 // Restore the active view if a shutdown screen was shown but sleep was aborted.
 void app_restore_after_cancelled_sleep();
 

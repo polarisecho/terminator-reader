@@ -273,6 +273,10 @@ class FASTEPD
     bool servicePower(void);
     bool powerDownFailed(void) const;
     bool powerTransitionPending(void) const { return _state.powerDownPhase != 0; }
+    bool powerOffVerified(void) const;
+    // Let the application decide when to switch the panel off after a refresh.
+    void setKeepPowerAfterRefresh(bool keep) { _keepPowerAfterRefresh = keep; }
+    uint32_t refreshSerial(void) const { return _refreshSerial; }
     void deInit(void) {if (_state.pfnIODeInit) (*_state.pfnIODeInit)(&_state);}
     int fullUpdate(int iClearMode = CLEAR_SLOW, bool bKeepOn = false, BB_RECT *pRect = NULL);
     const uint8_t *visibleBuffer(void) const { return _state.pVisibleBW; }
@@ -357,6 +361,14 @@ class FASTEPD
     void seed1bppPreviousFrameMask(int x, int y, int w, int h,
                                     int frameWidth, uint8_t previousColor);
     FASTEPDSTATE _state;
+
+  private:
+    int finishRefresh(int rc) {
+        if (rc == BBEP_SUCCESS) ++_refreshSerial;
+        return rc;
+    }
+    bool _keepPowerAfterRefresh = false;
+    uint32_t _refreshSerial = 0;
 }; // class FASTEPD
 #endif // __cplusplus
 

@@ -532,6 +532,21 @@ static void split_clear_checks() {
     release(s);
 }
 
+static void deferred_power_checks() {
+    TestDisplay display;
+    auto& s = display.state();
+    s = make_state(24, 0);
+    reset_io();
+    assert(display.fullUpdate(CLEAR_NONE, false) == BBEP_SUCCESS && !s.pwr_on);
+    display.setKeepPowerAfterRefresh(true);
+    assert(display.fullUpdate(CLEAR_NONE, false) == BBEP_SUCCESS && s.pwr_on);
+    const uint32_t completed = display.refreshSerial();
+    s.pCurrent[0] ^= 0xff;
+    assert(display.partialUpdate(false, 0, 6) == BBEP_SUCCESS && s.pwr_on);
+    assert(display.refreshSerial() == completed + 1);
+    release(s);
+}
+
 namespace reader_test {
 static std::vector<std::string> events;
 struct Display {
@@ -540,8 +555,10 @@ struct Display {
     int prepareFastUpdate(){events.push_back("black");return prepare_result;}
     void fillScreen(int){events.push_back("canvas");}
     int fullUpdate(int mode,bool){events.push_back("update:"+std::to_string(mode));return BBEP_SUCCESS;}
+    void einkPower(int on){assert(on==0);events.push_back("off");}
     void backupPlane(){}
 } display, *g_disp=&display;
+using FASTEPD = Display;
 static int g_cur_page, g_pre_rendered_page=-1;
 static unsigned long g_last_turn_ms;
 static bool g_footer_show_rtc, g_skip_pre_render_once=true, external;
@@ -549,7 +566,8 @@ struct {template<class... T> void printf(const char*,T...) {}} Serial;
 static void loading_ui_begin(){} static void loading_ui_end(){}
 static void loading_ui_take_shown(){} static void t2_btn_capture_begin(){}
 static void t2_btn_capture_end(){} static bool t2_btn_capture_pending(){return false;}
-static bool app_is_shift(){return false;}
+static bool shift;
+static bool app_is_shift(){return shift;}
 static bool is_external_page(int){return external;}
 static void render_page_content(int){events.push_back("render");}
 static void pre_render_next_page(){}
@@ -557,13 +575,16 @@ static void reader_document_capture_current_frame(){}
 #include "reader_turn_under_test.inc"
 static void check() {
     events.clear(); turn_page(2);
-    assert((events==std::vector<std::string>{"black","canvas","render","update:"+std::to_string(CLEAR_EX_FAST)}));
+    assert((events==std::vector<std::string>{"black","canvas","render","update:"+std::to_string(CLEAR_EX_FAST),"off"}));
     events.clear(); g_pre_rendered_page=3; turn_page(3);
-    assert((events==std::vector<std::string>{"update:"+std::to_string(CLEAR_FAST)}));
+    assert((events==std::vector<std::string>{"update:"+std::to_string(CLEAR_FAST),"off"}));
     events.clear(); external=true; turn_page(4);
-    assert((events==std::vector<std::string>{"canvas","render","update:"+std::to_string(CLEAR_FAST)}));
+    assert((events==std::vector<std::string>{"canvas","render","update:"+std::to_string(CLEAR_FAST),"off"}));
     events.clear(); external=false; display.prepare_result=BBEP_IO_ERROR; turn_page(5);
-    assert((events==std::vector<std::string>{"black","canvas","render","update:"+std::to_string(CLEAR_FAST)}));
+    assert((events==std::vector<std::string>{"black","canvas","render","update:"+std::to_string(CLEAR_FAST),"off"}));
+    events.clear(); shift=true; g_pre_rendered_page=6; turn_page(6);
+    assert((events==std::vector<std::string>{"update:"+std::to_string(CLEAR_FAST)}));
+    shift=false;
 }
 }
 
@@ -577,7 +598,7 @@ int main() {
             smooth_checks(width,flags,mode,base);
     }
     rectangle_checks(); fault_checks(); allocation_checks(); arena_and_skip_checks();
-    split_clear_checks(); reader_test::check(); focus_test::check();
+    split_clear_checks(); deferred_power_checks(); reader_test::check(); focus_test::check();
     puts("PASS: row tails, exact partial bounds, all mirrors, rectangle masks/rotations,");
     puts("      delayed DMA ownership, submission/timeout faults, OOM rollback, split reader clearing");
 }

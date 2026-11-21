@@ -13,7 +13,8 @@ static bool starting, stopping;
 static uint8_t regs[256], pins[16], reg_pointer;
 static int fail_write_reg, short_reads, corrupt_reads, fail_addresses;
 static int remaining_failures;
-static bool fail_pg_read, wake_stuck_high;
+static bool fail_pg_read, wake_stuck_high, pgood_stuck_low, pca_config_fault;
+static uint8_t pca_reg;
 
 static int64_t esp_timer_get_time() { return now_us; }
 static void delayMicroseconds(unsigned us) { now_us += us; }
@@ -57,11 +58,15 @@ static void bbepPCA9535DigitalWrite(uint8_t pin, uint8_t value) {
 }
 
 static uint8_t bbepPCA9535DigitalRead(uint8_t pin) {
-    return pin == 0 ? power_good() == 0xfa : pins[pin];
+    return pin == 0 ? !pgood_stuck_low && power_good() == 0xfa : pins[pin];
 }
 
 static int bbepI2CWrite(uint8_t addr, uint8_t* data, int length) {
-    if (addr == 0x20) { assert(length == 1 && data[0] == 0); return 1; }
+    if (addr == 0x20) {
+        assert(length == 1 && (data[0] == 0 || data[0] == 6));
+        pca_reg = data[0];
+        return 1;
+    }
     assert(addr == 0x68);
     reg_pointer = data[0];
     if (length == 1) {
@@ -82,7 +87,12 @@ static int bbepI2CWrite(uint8_t addr, uint8_t* data, int length) {
 static int bbepI2CRead(uint8_t addr, uint8_t* data, int length) {
     if (addr == 0x20) {
         assert(length == 1);
-        data[0] = (pins[3] << 3) | (pins[2] << 2) | (pins[1] << 1);
+        if (pca_reg == 6) {
+            data[0] = pca_config_fault ? 0x19 : 0x11;
+        } else {
+            data[0] = (pins[7] << 7) | (pins[5] << 5) | (pins[3] << 3) |
+                      (pins[2] << 2) | (pins[1] << 1);
+        }
         return 1;
     }
     assert(addr == 0x68);
@@ -106,7 +116,7 @@ static int bbepI2CReadRegister(uint8_t addr, uint8_t reg, uint8_t* data, int len
 #include "power_under_test.inc"
 
 static FASTEPDSTATE panel(bool tc2, bool legacy = false) {
-    fail_pg_read = wake_stuck_high = false;
+    fail_pg_read = wake_stuck_high = pgood_stuck_low = pca_config_fault = false;
     now_us = ready_us = down_us = discharged_us = 0;
     starting = stopping = false;
     memset(pins, 0, sizeof(pins)); reset_registers(); events.clear();
@@ -240,6 +250,20 @@ static void test_retry() {
     assert(regs[0x0c] == 0xe0 && state.pwr_on);
 }
 
+static void test_oc1_startup_timeout() {
+    auto state = panel(false);
+    pgood_stuck_low = true;
+    assert(EPDiyV7EinkPower(&state, 1) == BBEP_IO_ERROR);
+    assert(!state.pwr_on && state.powerDownPhase == EPD_POWER_DOWN_IDLE);
+    assert(!state.powerDownFault && bbepEPDiyV7OutputsOff() && regs[1] == 0);
+    pgood_stuck_low = false;
+    assert(EPDiyV7EinkPower(&state, 1) == BBEP_SUCCESS);
+    pca_config_fault = true;
+    assert(EPDiyV7EinkPower(&state, 0) == BBEP_SUCCESS);
+    finish_shutdown(state);
+    assert(state.powerDownFault && !bbepEPDiyV7OutputsOff());
+}
+
 static void test_legacy() {
     auto state = panel(false, true);
     assert(EPDiyV7EinkPower(&state, 1) == BBEP_SUCCESS);
@@ -257,5 +281,6 @@ int main() {
         for (int fault = 0; fault < 5; ++fault) test_sequence_failure(tc2, fault);
     }
     test_retry(); test_legacy();
-    puts("TPS power: 22 scenarios passed (control sequencing and shutdown checks)");
+    test_oc1_startup_timeout();
+    puts("TPS power: sequencing, startup timeout recovery and shutdown checks passed");
 }

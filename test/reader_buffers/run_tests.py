@@ -56,7 +56,8 @@ for size in (40, 60, 80, 100):
 with tempfile.TemporaryDirectory(prefix='reader-buffers-') as directory:
     temp = Path(directory)
     (temp / 'page_buffer.inc').write_text(re.sub(r'^#include[^\n]*', '', source('reader_page_buffer'), flags=re.M), encoding='utf-8')
-    bodies = [function(source('app_reader_txt'), n) for n in
+    bodies = [function(source('app_reader'), 'app_refresh_reading_page')]
+    bodies += [function(source('app_reader_txt'), n) for n in
               ('pre_render_should_abort', 'pre_render_next_page', 'turn_page',
                'reader_txt_next_page', 'reader_txt_show_current',
                'reader_txt_pre_render', 'reader_txt_move_pages')]

@@ -37,6 +37,7 @@ public:
     void fillScreen(int c){std::fill(work.begin(),work.end(),uint8_t(c*17));}
     int prepareFastUpdate(){return 0;}
     int fullUpdate(int,bool){++updates;shown=work;return update_result;}
+    void einkPower(int on){assert(on==0);}
     void backupPlane(){}
     void servicePower(){}
 };

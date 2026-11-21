@@ -314,7 +314,7 @@ void sysmode_handle_btn() {
         if (g_button_same >= 2) g_button_stable = raw;
     }
     const uint8_t btn = g_button_stable;
-    if (raw != 0x0F) power_note_activity();
+    if (raw != 0x0F) power_note_user_activity();
     switch (g_sys_mode) {
         case SYSMODE_INIT: {
             // Trigger once on release. Any combination of the four buttons
@@ -542,6 +542,21 @@ void sleep_screen_update(void* user) {
     t2_btn_capture_update(user);
     if ((t2_btnReadAll() & 0x0f) != 0x0f) g_sleep_screen_interrupted = true;
 }
+
+bool power_down_sleep_screen(FASTEPD& disp) {
+    const int rc = disp.einkPower(0);
+    const uint32_t started = millis();
+    while (disp.servicePower() && (uint32_t)(millis() - started) < 1000) {
+        sleep_screen_update(nullptr);
+        delay(5);
+    }
+    sleep_screen_update(nullptr);
+    return rc == BBEP_SUCCESS && disp.powerOffVerified();
+}
+}
+
+bool sysmode_panel_power_off_verified() {
+    return g_sys_epd && g_sys_epd->powerOffVerified();
 }
 
 bool sysmode_keep_boot_cover(){
@@ -554,12 +569,11 @@ bool sysmode_show_deep_sleep_screen() {
     if (!g_sys_epd) return false;
     if(g_alarm_checkpoint_boot||(!g_alarm_boot&&sysmode_get()==SYSMODE_INIT&&sysmode_keep_boot_cover())){
         // Preserve the e-paper image, but still complete electrical power-down.
-        g_sleep_screen_interrupted=false;t2_btn_capture_begin();
-        const int rc=g_sys_epd->einkPower(0);const uint32_t start=millis();
-        while(g_sys_epd->servicePower()&&(uint32_t)(millis()-start)<1000){sleep_screen_update(nullptr);delay(5);}
-        sleep_screen_update(nullptr);t2_btn_capture_end();
-        return rc==BBEP_SUCCESS&&!g_sys_epd->servicePower()&&
-               !g_sys_epd->powerDownFailed()&&!g_sleep_screen_interrupted;
+        g_sleep_screen_interrupted = false;
+        t2_btn_capture_begin();
+        const bool powered_off = power_down_sleep_screen(*g_sys_epd);
+        t2_btn_capture_end();
+        return powered_off && !g_sleep_screen_interrupted;
     }
 
     FASTEPD& disp = *g_sys_epd;
@@ -615,19 +629,13 @@ bool sysmode_show_deep_sleep_screen() {
         }
     }
     vectorfont_close();
-    const int rc = disp.fullUpdate(g_alarm_boot ? CLEAR_NONE : CLEAR_FAST, false);
+    const int rc = disp.fullUpdate(g_alarm_boot ? CLEAR_NONE : CLEAR_FAST, true);
     Serial.printf("sleep: shutdown screen fullUpdate rc=%d\n", rc);
     disp.backupPlane();
-    const uint32_t started = millis();
-    while (disp.servicePower() && (uint32_t)(millis() - started) < 1000) {
-        sleep_screen_update(nullptr);
-        delay(5);
-    }
-    sleep_screen_update(nullptr);
+    const bool powered_off = power_down_sleep_screen(disp);
     t2_btn_capture_end();
     disp.setUpdateCallback(t2_btn_capture_update);
-    return rc == BBEP_SUCCESS && !disp.servicePower() &&
-           !disp.powerDownFailed() && !g_sleep_screen_interrupted;
+    return rc == BBEP_SUCCESS && powered_off && !g_sleep_screen_interrupted;
 }
 
 // ═══════════════════════════════════════════

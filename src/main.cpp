@@ -12,12 +12,16 @@ FASTEPD epaper;
 PCF8563_Class rtc;
 
 void setup() {
+#if PCB_VERSION == TERMINATOR2_2
+    epaper.setKeepPowerAfterRefresh(true);
+#endif
     t2_sys_init(epaper, rtc);
     power_manager_init();
     if (sysmode_alarm_boot()) power_request_deep_sleep();
 }
 
 void loop() {
+    uint32_t refresh_serial = epaper.refreshSerial();
     while (1) {
         sysmode_alarm_poll();
         sysmode_handle_btn();
@@ -25,7 +29,10 @@ void loop() {
         reader_document_poll();
         app_settings_poll();
         sysmode_alarm_update_footer();
-        epaper.servicePower();
+        const uint32_t current = epaper.refreshSerial();
+        if (current != refresh_serial || app_settings_log_refresh_active())
+            power_note_display_activity();
+        refresh_serial = current;
         if (power_display_off_due()) epaper.einkPower(0);
         const bool epd_power_busy = epaper.servicePower();
         if (!epd_power_busy && power_manager_poll()) {

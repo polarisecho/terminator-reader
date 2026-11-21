@@ -476,6 +476,13 @@ bool FASTEPD::powerDownFailed(void) const
     return _state.powerDownFault != 0;
 }
 
+bool FASTEPD::powerOffVerified(void) const
+{
+    return _state.pfnEinkPower && !_state.pwr_on && !powerTransitionPending() &&
+           !powerDownFailed() &&
+           (_state.pfnEinkPower != EPDiyV7EinkPower || bbepEPDiyV7OutputsOff());
+}
+
 int FASTEPD::clearWhite(bool bKeepOn)
 {
     if (!_state.pCurrent || !_state.dma_buf) return BBEP_ERROR_NO_MEMORY;
@@ -488,8 +495,8 @@ int FASTEPD::clearWhite(bool bKeepOn)
     backupPlane(); // previous buffer set to the same color
     if (_state.pVisibleBW)
         memset(_state.pVisibleBW, 0xff, (_state.native_width / 8) * _state.native_height);
-    if (!bKeepOn) bbepEinkPower(&_state, 0);
-    return BBEP_SUCCESS;
+    if (!bKeepOn && !_keepPowerAfterRefresh) bbepEinkPower(&_state, 0);
+    return finishRefresh(BBEP_SUCCESS);
 } /* clearWhite() */
 
 int FASTEPD::clearBlack(bool bKeepOn)
@@ -504,8 +511,8 @@ int FASTEPD::clearBlack(bool bKeepOn)
     backupPlane(); // previous buffer set to the same color
     if (_state.pVisibleBW)
         memset(_state.pVisibleBW, 0, (_state.native_width / 8) * _state.native_height);
-    if (!bKeepOn) bbepEinkPower(&_state, 0);
-    return BBEP_SUCCESS;
+    if (!bKeepOn && !_keepPowerAfterRefresh) bbepEinkPower(&_state, 0);
+    return finishRefresh(BBEP_SUCCESS);
 } /* clearBlack() */
 
 int FASTEPD::prepareFastUpdate(void)
@@ -518,7 +525,7 @@ int FASTEPD::prepareFastUpdate(void)
     if (rc != BBEP_SUCCESS) return bbepUpdateError(&_state, rc);
     if (_state.pVisibleBW)
         memset(_state.pVisibleBW, 0, (_state.native_width / 8) * _state.native_height);
-    return BBEP_SUCCESS;
+    return finishRefresh(BBEP_SUCCESS);
 }
 
 void FASTEPD::fillScreen(uint8_t u8Color)
@@ -528,21 +535,23 @@ void FASTEPD::fillScreen(uint8_t u8Color)
 
 int FASTEPD::fullUpdate(int iClearMode, bool bKeepOn, BB_RECT *pRect)
 {
-    const int rc = bbepFullUpdate(&_state, iClearMode, bKeepOn, pRect);
+    const int rc = bbepFullUpdate(&_state, iClearMode, bKeepOn || _keepPowerAfterRefresh, pRect);
     if (rc == BBEP_SUCCESS) ++_state.fullUpdateSerial;
-    return rc;
+    return finishRefresh(rc);
 } /* fullUpdate() */
 
 int FASTEPD::partialUpdate(bool bKeepOn, int iStartLine, int iEndLine)
 {
-    return bbepPartialUpdate(&_state, bKeepOn, iStartLine, iEndLine);
+    return finishRefresh(bbepPartialUpdate(&_state, bKeepOn || _keepPowerAfterRefresh,
+                                           iStartLine, iEndLine));
 } /* partialUpdate() */
 int FASTEPD::partialUpdateRegion(const uint8_t *pixels, int x, int y, int width,
                                 int height, bool bKeepOn, const uint8_t *mask)
 {
-    return bbepPartialUpdateRegion(&_state, pixels, x, y, width, height, bKeepOn, mask);
+    return finishRefresh(bbepPartialUpdateRegion(&_state, pixels, x, y, width, height,
+                                                 bKeepOn || _keepPowerAfterRefresh, mask));
 }
 int FASTEPD::smoothUpdate(bool bKeepOn, uint8_t u8Color)
 {
-    return bbepSmoothUpdate(&_state, bKeepOn, u8Color);
+    return finishRefresh(bbepSmoothUpdate(&_state, bKeepOn || _keepPowerAfterRefresh, u8Color));
 } /* smoothUpdate() */

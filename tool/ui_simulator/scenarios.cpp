@@ -111,6 +111,9 @@ int main(int argc,char** argv){
                     check(utf8font_measure_text(t)<=g_right-left,t);
                 }
             }
+            g_view=VIEW_NETWORK;g_page=0;g_direct_section=true;
+            begin("transfer-menu");render();draw_bar(0,0);save();
+            g_direct_section=false;
             g_view=VIEW_SYNC_ADVANCED;g_page=0;
             begin("sync-advanced");render();draw_bar(3,0);save();
             g_view=VIEW_NETWORK_TRANSFER;g_page=0;g_transfer_prefer_hotspot=false;

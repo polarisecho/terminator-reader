@@ -11,14 +11,14 @@
 // Initialize GPIO1/PCA9535-INT as the light-sleep wake source.
 void power_manager_init();
 
-// Record user activity and restart the 10-second idle timeout.
+// Keep the CPU awake while background work is active.
 void power_note_activity();
+void power_note_user_activity();
 
-// True when the display should be powered down. This uses the same 10-second
-// activity clock as light sleep, even when runtime light sleep is disabled.
+// The panel has its own idle clock so background Wi-Fi can stay up.
+void power_note_display_activity();
 bool power_display_off_due();
-
-// Enter light sleep at the next safe main-loop idle point.
+// Request shallow sleep after pre-rendering a non-SHIFT reading page.
 void power_request_light_sleep();
 
 // Call from the main loop after input/application processing. Returns true

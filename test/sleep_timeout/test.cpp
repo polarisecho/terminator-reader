@@ -85,6 +85,8 @@ uint8_t t2_pca9535_read_port1(){
 bool t2_btn_capture_pending(){return captured;}
 bool app_deep_sleep_timeout_allowed(){return allowed;}
 bool app_is_reader_mode(){return reader;}
+static bool shift;
+bool app_is_shift(){return shift;}
 bool reader_document_is_open(){return open_book;}
 void reader_document_set_reading_active(bool active){
     reading_active=active;
@@ -124,6 +126,8 @@ bool sysmode_shutdown_sd_for_deep_sleep(){
     if(late_button)captured=true;
     return !sd_readback_failed;
 }
+static bool panel_off_verified = true;
+bool sysmode_panel_power_off_verified(){return panel_off_verified;}
 bool sysmode_show_deep_sleep_screen(){
     assert(!reader_cloud_pending());
     screen_called=true;
@@ -159,7 +163,8 @@ void reset(uint8_t minutes=1){
     g_shutdown_requested=false;
     clock_ms=0;memset(regs,0,sizeof(regs));buttons=15;
     cascade_low=stuck_low=rtc_stuck=captured=false;
-    allowed=reader=open_book=reading_active=screen_ok=true;
+    allowed=reader=open_book=reading_active=screen_ok=panel_off_verified=true;
+    shift=false;
     button_during_screen=screen_called=false;
     saved_auto=prefs_exist=true;saved_minutes=minutes;
     fail_readback=tick_at_readback=alarm_during_write=false;
@@ -216,8 +221,27 @@ int main(){
     assert(arms==2&&armed_controls[0]==0x83&&armed_ticks[0]==9&&armed_ticks[1]==110);
     // Spurious PCA power transition does not restart the deadline or RTC timer.
     reset();clock_ms=10000;wakes={{20000,0},{30000,4}};expect_deep();assert(arms==1);
-    // Immediate pre-render sleep still counts the full timeout from activity.
-    reset();power_request_light_sleep();wakes={{60000,4}};expect_deep();assert(armed_ticks[0]==60);
+    // Count panel idleness from the end of the last refresh, even during a
+    // burst with no key input. Deep sleep retains its original deadline.
+    reset();clock_ms=8000;power_note_display_activity();
+    clock_ms=17999;assert(!power_display_off_due()&&!power_manager_poll());
+    clock_ms=18000;wakes={{42000,4}};expect_deep();assert(armed_ticks[0]==42);
+    reset();clock_ms=8000;power_note_user_activity();
+    clock_ms=17999;assert(!power_display_off_due()&&!power_manager_poll());
+    clock_ms=18000;wakes={{50000,4}};expect_deep();
+    reset();clock_ms=10000;power_note_activity();
+    assert(power_display_off_due()&&!power_manager_poll()); // Wi-Fi keeps CPU awake.
+    reset();clock_ms=10000;panel_off_verified=false;
+    assert(!power_manager_poll()&&sleep_calls==0&&!sd_off);
+    reset();power_request_light_sleep();power_note_display_activity();
+    assert(power_display_off_due());
+    wakes={{60000,4}};expect_deep();assert(armed_ticks[0]==60);
+    reset();reader=false;power_request_light_sleep();
+    assert(!power_display_off_due()&&!power_manager_poll()&&sleep_calls==0);
+    reset();shift=true;power_request_light_sleep();
+    assert(!power_display_off_due()&&!power_manager_poll()&&sleep_calls==0);
+    reset();power_request_light_sleep();power_note_activity();
+    assert(!power_display_off_due()&&!power_manager_poll()&&sleep_calls==0);
     reset();clock_ms=10000;wakes={{50000,4,14}};assert(power_manager_poll());
     assert(!screen_called&&saves==0&&!(regs[1]&5)); // button wins over simultaneous TF.
     buttons=15;clock_ms+=10000;wakes.push_back({50000,4});expect_deep();

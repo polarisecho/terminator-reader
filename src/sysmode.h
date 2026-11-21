@@ -63,6 +63,7 @@ uint8_t sysmode_rtc_interrupt_flags(); // bit 3=AF, bit 2=TF
 
 // Draw the final shutdown page and wait for the panel power-down tail.
 bool sysmode_show_deep_sleep_screen();
+bool sysmode_panel_power_off_verified();
 bool sysmode_keep_boot_cover();
 bool sysmode_set_keep_boot_cover(bool keep);
 
