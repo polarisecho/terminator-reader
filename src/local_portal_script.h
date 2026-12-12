@@ -11,11 +11,18 @@ R"JS(
   ];
   const weatherLabels = Object.fromEntries(weatherKinds);
   const weatherLimits = {weather_hourly: [8, 24, '小时数'], weather_daily: [5, 7, '天数']};
+  const vpKinds = [['todo', '待办'], ['recommend', '推荐'], ['daily', '打卡'], ['flow', '节点流']];
+  const vpLabels = Object.fromEntries(vpKinds);
+  const vpProgress = module => module === 'daily' || module === 'flow';
+  const vpStep = row => row.font_size + Math.floor(row.font_size / (vpProgress(row.module) ? 2 : 4));
+  const vpHeight = row => row.font_size * 2 + row.row_count * vpStep(row);
+  const logoKinds = [['fantasy', '空想']];
+  const logoParts = ['右侧圆', '左下圆', '左上圆', '中央十字'];
+  const logoScale = [10, 400];
   const layerPaints = [
     ['black', '黑色（无底）'], ['white', '白色（无底）'], ['invert', '反色'],
     ['black_bg', '黑底（白色内容）'], ['white_bg', '白底（黑色内容）'], ['gray', '灰色（无底）'],
   ];
-  const cloudLink = 'https://editor.example.invalid/';
   let device, phoneSync = '', design = 'boot', activeTab = 'wifi', renderId = 0;
   let wifiSubmitting = false, cloudJob = null;
   let settingsLoading = false;
@@ -55,6 +62,11 @@ R"JS(
   function refreshAccount() {
     const trigger = byId('unbind-account'), hint = byId('account-hint');
     const message = byId('account-feedback');
+    if (!device.cloudEnabled) {
+      byId('account-status').textContent = '未配置云端服务';
+      trigger.hidden = hint.hidden = true;
+      return;
+    }
     const bound = device.cloudBound;
     if (unbindRevision !== null && !device.cloudBusy && ((device.cloudRevision - unbindRevision) | 0) > 0) {
       unbindRevision = null;
@@ -127,8 +139,10 @@ R"JS(
         else {
           const finished = cloudJob;
           cloudJob = null;
-          if (finished.page === 'alarm') await reloadVersion('background');
-          await reloadVersion(finished.page);
+          if (finished.page === 'alarm') {
+            for (const [key, model] of cache) if (isAlarmCover(key)) model.refresh = true;
+          }
+          if (finished.page) await reloadVersion(finished.page);
           if (activeTab === 'design') await showDesign(device.cloudStatus);
         }
       } else if (activeTab === 'design' && (bindingChanged || wasOffline !== undefined && wasOffline !== device.offline)) {
@@ -179,8 +193,11 @@ R"JS(
     node.onclick = () => { design = node.dataset.design; showDesign(); };
   });
 
+  const isAlarmCover = page => page === 'background' || page.startsWith('background-');
+  const coverPage = id => id ? 'background-' + id : 'background';
+  let alarmCoverId = 0;
   const endpoint = page => page === 'alarm' ? '/portal/alarm' :
-    '/portal/cover?purpose=' + (page === 'background' ? 'alarm' : 'boot');
+    '/portal/cover?purpose=' + (isAlarmCover(page) ? 'alarm&cover_id=' + (page.split('-')[1] || 0) : page);
   function blankCover() {
     return {schema_version: 1, width: device.width, height: device.height, enabled: false, elements: []};
   }
@@ -189,7 +206,7 @@ R"JS(
     const prior = cache.get(page);
     const draft = page === 'alarm'
       ? {enabled: data.local.revision ? data.local.enabled : true, alarms: data.local.alarms}
-      : data.local.document || blankCover();
+      : data.local.document || (page.startsWith('background-') ? {...blankCover(), enabled: true, name: ''} : blankCover());
     const model = {data, draft, revision: data.local.revision, view: prior?.view || 'local'};
     if (prior?.dirty && !discardDraft) {
       model.draft = prior.draft;
@@ -240,14 +257,17 @@ R"JS(
       ['autoSync', '退出本书后自动上传'],
       ['autoSleep', '自动省电'],
       ['sleepMinutes', '定时息屏', [0,1,5,10,15,30,60].map(n => [n, n ? n + ' 分钟' : '关闭'])],
-      ['keepBootCover', '封面休眠保留画面'],
+      ['skipBootCover', '跳过开机页面', null, '开启后按开机键直接进入主屏幕。'],
+      ['keepBootCover', '待机画面', [[1,'沿用开机封面'],[0,'自定义待机页面']]],
       ['alarmEnabled', '本机闹钟总开关'],
     ]],
     ['阅读', [
       ['font', '阅读字号', [[0,'正文 80 / 大字 100'],[1,'正文 60 / 大字 80'],[2,'正文 40 / 大字 60']],
         '下次打开书籍时生效。'],
       ['footerRight', '页脚右侧', [[0,'时间 / 阅读时间轮换'],[1,'时间'],[2,'阅读时间']]],
-      ['footerCenter', '页脚中间', [[0,'总页码'],[1,'章节内页码'],[2,'总百分比'],[3,'章节百分比']]],
+      ['footerCenter', '页脚中间', [[0,'章节/书本'],[1,'章节'],[2,'书本']]],
+      ['footerCenterFormat', '页脚中间格式', [[0,'绝对页数'],[1,'百分比']]],
+      ['footerBattery', '电量显示', [[0,'百分比'],[1,'电压']]],
       ['dailyStats', '记录每日阅读时长'],
       ['hideShortRecords', '隐藏不足 5 分钟的阅读记录'],
     ]],
@@ -277,6 +297,7 @@ R"JS(
           feedback(message, '已保存「' + label + '」。');
           if (key === 'offline') await refreshDevice();
           if (key === 'alarmEnabled' && cache.has('alarm')) cache.get('alarm').data.master = !!value;
+          if (key === 'keepBootCover' && cache.has('standby')) cache.get('standby').data.useBoot = !!value;
         } catch (error) {
           if (options) input.value = values[key];
           else input.checked = !!values[key];
@@ -346,17 +367,34 @@ R"JS(
   function versionPanel(page, model, message) {
     const panel = element('section', undefined, 'card version');
     const {data} = model;
+    if (page === 'standby') {
+      const source = selectInput([[1, '沿用开机封面'], [0, '使用自定义待机页面']], data.useBoot ? 1 : 0, async value => {
+        source.disabled = true;
+        try {
+          await post('/portal/settings', {setting: 'keepBootCover', value: Number(value)});
+          data.useBoot = value === '1';
+          feedback(message, '待机画面设置已保存。');
+        } catch (error) {
+          source.value = data.useBoot ? '1' : '0';
+          feedback(message, error.message, true);
+        } finally { source.disabled = false; }
+      });
+      panel.append(field('休眠时显示', source), message);
+      return panel;
+    }
     const label = key => (key === 'local' ? '本机版' : '云端版') +
       (data[key].revision ? ' · v' + data[key].revision : ' · 尚无版本');
     const viewing = selectInput([['local', label('local')], ['cloud', label('cloud')]], model.view, value => {
       model.view = value;
+      if (page === 'alarm') alarmCoverId = 0;
       showDesign();
     });
     const source = selectInput([['local', '使用本机版'], ['cloud', '使用云端版']], data.useLocal ? 'local' : 'cloud', async value => {
       source.disabled = true;
       try {
         await post('/portal/source', {section: page === 'boot' ? 'boot' : 'alarm', local: value === 'local'});
-        for (const [key, other] of cache) if ((key === 'boot') === (page === 'boot')) other.data.useLocal = value === 'local';
+        for (const [key, other] of cache)
+          if (key !== 'standby' && (key === 'boot') === (page === 'boot')) other.data.useLocal = value === 'local';
         feedback(message, '已切换使用版本。');
       } catch (error) {
         source.value = data.useLocal ? 'local' : 'cloud';
@@ -378,36 +416,45 @@ R"JS(
       }
     });
     pull.disabled = !!cloudJob;
-    const link = element('a', '打开云端编辑器');
-    link.href = cloudLink;
-    link.target = '_blank';
-    link.rel = 'noopener noreferrer';
-    if (device?.offline) actions.append(element('small', '离线模式已开启，可查看已缓存的云端版。'));
-    else actions.append(pull, link);
+    if (device?.cloudEnabled) {
+      if (device.offline) actions.append(element('small', '离线模式已开启，可查看已缓存的云端版。'));
+      else {
+        actions.append(pull);
+        if (device.cloudEditorUrl) {
+          const link = element('a', '打开云端编辑器');
+          link.href = device.cloudEditorUrl;
+          link.target = '_blank';
+          link.rel = 'noopener noreferrer';
+          actions.append(link);
+        }
+      }
+    }
     const canCopy = page === 'alarm' ? data.cloud.revision > 0 : !!data.cloud.document;
     if (model.view === 'cloud' && canCopy) actions.append(button('复制为本机草稿', () => {
       if (model.dirty && !window.confirm('用云端版替换未保存的本机草稿？')) return;
-      const original = page === 'alarm' ? {enabled: data.cloud.enabled, alarms: data.cloud.alarms} : data.cloud.document;
+      const original = page === 'alarm' ? {enabled: data.cloud.enabled,
+        alarms: data.cloud.alarms.map(alarm => ({...alarm, cover_id: 0}))} : data.cloud.document;
       model.draft = JSON.parse(JSON.stringify(original));
       model.dirty = true;
       model.view = 'local';
       showDesign('已复制到本机草稿，可继续编辑后保存。');
     }));
     panel.append(grid, actions, message);
-    if (page === 'background') panel.append(element('small', '闹钟背景与闹钟使用同一版本。'));
     return panel;
   }
 
   function saveButton(page, model, message, extraValidation) {
-    const viewing = () => design === page || (page === 'background' && design === 'alarm');
-    const save = button(page === 'background' ? '保存闹钟画面' : '保存本机版', async () => {
+    const viewing = () => design === page || (isAlarmCover(page) && design === 'alarm');
+    const save = button(isAlarmCover(page) ? '保存闹钟画面' : page === 'standby' ? '保存待机页面' : '保存本机版', async () => {
       try {
         extraValidation?.();
         save.disabled = true;
         const data = page === 'alarm' ? {...model.draft} : {document: model.draft};
         await post(endpoint(page), {revision: model.revision, ...data});
         await reloadVersion(page, true);
-        if (viewing()) showDesign(page === 'background' ? '本机闹钟画面已保存。' : '本机版已保存。');
+        if (isAlarmCover(page)) await reloadVersion('alarm');
+        if (viewing()) showDesign(isAlarmCover(page) ? '本机闹钟画面已保存。' :
+          page === 'standby' ? '待机页面已保存。' : '本机版已保存。');
       } catch (error) {
         feedback(message, error.message, true);
       } finally { save.disabled = false; }
@@ -632,6 +679,81 @@ R"JS(
     return record.mask = canvas;
   }
 
+  function logoPixels(width, pixels) {
+    return Math.round(pixels * width / 2070);
+  }
+
+  function logoStrokeMax(width) {
+    return Math.max(1, logoPixels(width, 25));
+  }
+
+  function coverLogoValid(row, width) {
+    return row.variant === 'fantasy' && [row.x, row.y, row.scale, row.stroke, row.hidden].every(Number.isInteger) &&
+      Math.abs(row.x) <= 16384 && Math.abs(row.y) <= 16384 && row.scale >= logoScale[0] && row.scale <= logoScale[1] &&
+      row.stroke >= 1 && row.stroke <= logoStrokeMax(width) && row.hidden >= 0 && row.hidden < (1 << logoParts.length);
+  }
+
+  function coverLogoGeometry(width, scale, stroke) {
+    const scaled = pixels => Math.max(1, Math.round(pixels * scale / 100));
+    const orbit = scaled(logoPixels(width, 600));
+    const radius = Math.max(2, scaled(logoPixels(width, 50)));
+    const half = scaled(logoPixels(width, 25));
+    const circles = [10, 130, 250].map(degrees => {
+      const angle = degrees * Math.PI / 180;
+      return [Math.round(Math.cos(angle) * orbit), Math.round(Math.sin(angle) * orbit)];
+    });
+    return {circles, radius, half, stroke: scaled(stroke),
+      left: Math.min(-half, ...circles.map(([x]) => x - radius)),
+      right: Math.max(half, ...circles.map(([x]) => x + radius + 1)),
+      top: Math.min(-half, ...circles.map(([, y]) => y - radius)),
+      bottom: Math.max(half, ...circles.map(([, y]) => y + radius + 1))};
+  }
+
+  function drawCoverLogo(context, row, width) {
+    if (!coverLogoValid(row, width)) return;
+    const {x, y, hidden} = row;
+    const {circles, radius, half, stroke, left, right, top, bottom} = coverLogoGeometry(width, row.scale, row.stroke);
+    paintPreviewBackground(context, row, x + left, y + top, right - left, bottom - top);
+    context.beginPath();
+    for (const [i, [cx, cy]] of circles.entries()) {
+      if (hidden & (1 << i)) continue;
+      const inner = radius - stroke;
+      context.moveTo(x + cx + radius, y + cy);
+      context.arc(x + cx, y + cy, radius, 0, 2 * Math.PI);
+      context.moveTo(x + cx + inner, y + cy);
+      context.arc(x + cx, y + cy, inner, 0, -2 * Math.PI, true);
+    }
+    if (!(hidden & (1 << 3))) {
+      const inset = Math.floor(stroke / 2);
+      context.rect(x - half, y - inset, half * 2, stroke);
+      context.rect(x - inset, y - half, stroke, half * 2);
+    }
+    context.fill();
+  }
+
+  function drawVpPreview(context, row) {
+    const size = row.font_size, pad = Math.floor(size / 4);
+    const left = row.x + pad, width = row.width - pad * 2;
+    const progress = vpProgress(row.module);
+    paintPreviewBackground(context, row, row.x, row.y, row.width, vpHeight(row));
+    context.font = size + 'px sans-serif';
+    context.textBaseline = 'alphabetic';
+    context.fillText(vpLabels[row.module], left, row.y + size, width);
+    for (let i = 0; i < row.row_count; ++i) {
+      const baseline = row.y + size * 2 + pad + i * vpStep(row);
+      context.fillText('示例' + vpLabels[row.module] + ' ' + (i + 1), left, baseline, width - (progress ? size * 3 : 0));
+      if (!progress) continue;
+      const percent = 75 - (i % 4) * 15;
+      context.textAlign = 'right';
+      context.fillText(percent + '%', left + width, baseline);
+      context.textAlign = 'left';
+      const barY = baseline + Math.floor(size / 5), barHeight = Math.max(2, Math.floor(size / 6));
+      context.save(); context.globalAlpha = .3;
+      context.fillRect(left, barY, width, barHeight); context.restore();
+      context.fillRect(left, barY, Math.floor(width * percent / 100), barHeight);
+    }
+  }
+
   function drawCover(canvas, document) {
     const context = canvas.getContext('2d');
     const {width, height} = document;
@@ -662,6 +784,10 @@ R"JS(
         drawCoverText(context, row);
       } else if (Object.hasOwn(weatherLabels, row.type)) {
         drawWeatherPreview(context, row);
+      } else if (row.type === 'vp') {
+        drawVpPreview(context, row);
+      } else if (row.type === 'logo') {
+        drawCoverLogo(context, row, width);
       } else if (row.type === 'image') {
         if (!images.has(row.asset) && row.asset) {
           const record = {image: null, waiting: new Map()};
@@ -722,7 +848,7 @@ R"JS(
     } finally { URL.revokeObjectURL(url); }
   }
 
-  function newLayerDialog(layout, alarm, append, message) {
+  function newLayerDialog(layout, append, message) {
     const dialog = element('dialog', undefined, 'layer-dialog');
     const heading = element('h2');
     const options = element('div', undefined, 'options');
@@ -814,12 +940,33 @@ R"JS(
       }, '')], modules);
       update();
     }
+    function logoOptions() {
+      const type = selectInput(logoKinds, logoKinds[0][0], () => {});
+      show('Logo', [field('Logo 类型', type), button('添加 Logo', () => {
+        const scale = 100, stroke = Math.max(1, logoPixels(layout.width, 2));
+        const bounds = coverLogoGeometry(layout.width, scale, stroke);
+        add({type: 'logo', variant: type.value, x: Math.floor((layout.width - bounds.right - bounds.left) / 2),
+          y: Math.floor(layout.height / 8) - bounds.top, scale, stroke, hidden: 0});
+      }, '')], modules);
+    }
     function modules() {
-      show('特殊模块', [button('实时钟表', addTime), button('天气', weatherOptions)], chooseType);
+      show('特殊模块', [button('实时钟表', addTime), button('天气', weatherOptions), button('Logo', logoOptions), button('VP', vpOptions)], chooseType);
+    }
+    function vpOptions() {
+      show('VP', vpKinds.map(([module, label]) => button(label, () => {
+      const font_size = 60;
+        const width = Math.min(layout.width, Math.max(font_size * 6, Math.round(layout.width * .62)));
+        const row = {type: 'vp', module, x: Math.min(x, layout.width - width), y: 0,
+          width, font_size, row_count: 3};
+        const below = layout.elements.reduce((bottom, item) => item.type === 'vp'
+          ? Math.max(bottom, item.y + vpHeight(item) + Math.floor(font_size / 2)) : bottom, y);
+        row.y = Math.max(0, Math.min(below, layout.height - vpHeight(row)));
+        add(row);
+      })), modules);
     }
     function chooseType() {
       const entries = [button('文字', addText), button('图片', picture), button('形状', shapes)];
-      if (alarm) entries.push(button('特殊模块', modules));
+      entries.push(button('特殊模块', modules));
       show('新建图层', entries);
     }
     return {dialog, open: () => { chooseType(); dialog.showModal(); }};
@@ -883,27 +1030,37 @@ R"JS(
   function coverEditor(page, model, message) {
     const editable = model.view === 'local';
     const document = editable ? model.draft : model.data.cloud.document || blankCover();
-    const stage = element('div', undefined, 'stack');
+    const stage = element('div', undefined, 'cover-workspace');
     const preview = element('div', undefined, 'preview');
     const canvas = element('canvas');
     canvas.setAttribute('aria-label', '灰阶构图预览');
+    canvas.style.setProperty('--cover-ratio', document.width / document.height);
     const previewTitle = element('div', undefined, 'row-title');
     previewTitle.append(element('h3', '预览'), element('span', document.width + ' × ' + document.height, 'muted'));
     preview.append(previewTitle, canvas);
     stage.append(preview);
     const panel = element('section', undefined, 'card stack');
+    if (page.startsWith('background-')) {
+      const name = inputField('text', document.name || '', value => {
+        document.name = value; model.dirty = true;
+      }, !editable);
+      name.maxLength = 96;
+      panel.append(field('封面名称', name));
+    }
     const layers = element('div', undefined, 'layer-list');
     const kinds = {text: '文字', time: '实时钟表', image: '图片', rect: '矩形', line: '线条',
-      circle: '圆形', ...weatherLabels};
-    const alarmCover = page === 'background';
+      circle: '圆形', logo: 'Logo', ...weatherLabels};
     const positionInputs = new Map();
     const layerEditors = new Map();
     const mark = () => { model.dirty = true; drawCover(canvas, document); };
     function showLayer(row) {
       model.editedLayer = row;
-      for (const [item, {edit, controls}] of layerEditors) {
-        controls.hidden = item !== row;
-        edit.setAttribute('aria-expanded', item === row);
+      for (const [layer, {item, edit, action, controls}] of layerEditors) {
+        const expanded = layer === row;
+        controls.hidden = !expanded;
+        item.classList.toggle('is-open', expanded);
+        edit.setAttribute('aria-expanded', expanded);
+        action.textContent = expanded ? '收起 ▴' : editable ? '编辑 ▾' : '查看 ▾';
       }
     }
     function reorder(from, to, focus = false) {
@@ -918,7 +1075,7 @@ R"JS(
       document.enabled = value; mark();
     }, !editable));
     if (editable) {
-      const newLayer = newLayerDialog(document, alarmCover, row => {
+      const newLayer = newLayerDialog(document, row => {
         document.elements.push(row);
         document.enabled = true;
         model.editedLayer = row;
@@ -926,29 +1083,44 @@ R"JS(
         showDesign();
       }, message);
       const creation = element('section', undefined, 'card new-layer-card');
-      creation.append(element('h3', '添加图层'), button('新建', newLayer.open, ''), newLayer.dialog);
+      const add = button('新建', newLayer.open, '');
+      add.setAttribute('aria-haspopup', 'dialog');
+      creation.append(element('h3', '添加图层'), add, newLayer.dialog);
       stage.append(creation);
     }
-    panel.prepend(element('h3', '图层列表'));
-    if (editable && document.elements.length > 1)
-      panel.append(element('small', '单击编辑，长按右侧手柄调整顺序。最上方的图层最后绘制。'));
+    const listHeading = element('div', undefined, 'row-title');
+    listHeading.append(element('h3', '图层列表'));
+    if (document.elements.length > 1) listHeading.append(element('span', '最上层在前', 'muted'));
+    panel.append(listHeading);
     for (const [index, row] of [...document.elements.entries()].reverse()) {
       const weather = Object.hasOwn(weatherLabels, row.type);
+      const vp = row.type === 'vp';
       const item = element('section', undefined, 'layer-item');
       item.dataset.layerIndex = index;
       const head = element('div', undefined, 'layer-header');
-      const layerName = kinds[row.type] || row.type;
+      const logo = row.type === 'logo';
+      const layerName = vp ? vpLabels[row.module] : logo ? logoKinds.find(([key]) => key === row.variant)?.[1] || kinds.logo : kinds[row.type] || row.type;
       const edit = button('', () => showLayer(model.editedLayer === row ? null : row), 'secondary layer-title');
-      edit.append(element('span', layerName), element('small', '编辑'));
-      edit.setAttribute('aria-label', '编辑' + layerName);
+      const caption = element('div', undefined, 'layer-caption');
+      caption.append(element('span', layerName));
+      const description = element('span', undefined, 'layer-summary');
+      if (row.type === 'text') {
+        description.textContent = row.text.trim();
+        caption.append(description);
+      }
+      const action = element('small');
+      action.setAttribute('aria-hidden', 'true');
+      edit.append(caption, action);
+      edit.setAttribute('aria-label', (editable ? '编辑' : '查看') + layerName);
       const controls = element('div', undefined, 'layer-edit stack');
       controls.id = 'layer-edit-' + index;
       edit.setAttribute('aria-controls', controls.id);
-      layerEditors.set(row, {edit, controls});
+      layerEditors.set(row, {item, edit, action, controls});
       head.append(edit);
       if (editable && document.elements.length > 1) {
         const grip = button('⠿', null, 'secondary layer-grip');
         grip.setAttribute('aria-label', '调整' + layerName + '图层顺序');
+        grip.title = '长按拖动排序';
         bindLayerDrag(layers, grip, item, index, reorder);
         head.append(grip);
         if (model.focusLayer === row) queueMicrotask(() => {
@@ -970,14 +1142,34 @@ R"JS(
         input.disabled = !editable;
         fields.append(field(title, input));
       };
-      const xInput = num('x', '横向位置', weather ? 0 : -16384, weather ? document.width - row.width : 16384);
-      const yInput = num('y', '纵向位置', weather ? 0 : -16384, weather ? document.height - row.height : 16384);
+      if (logo) choice('variant', 'Logo 类型', logoKinds, logoKinds[0][0]);
+      const bounded = weather || vp;
+      const xInput = num('x', logo ? '中心 X' : '横向位置', bounded ? 0 : -16384, bounded ? document.width - row.width : 16384);
+      const yInput = num('y', logo ? '中心 Y' : '纵向位置', bounded ? 0 : -16384,
+        bounded ? document.height - (vp ? vpHeight(row) : row.height) : 16384);
+      if (logo) {
+        num('scale', '整体缩放（%）', ...logoScale);
+        num('stroke', '统一线宽（100% 时的像素）', 1, logoStrokeMax(document.width));
+        const parts = element('fieldset', undefined, 'wide');
+        const options = element('div', undefined, 'fields');
+        for (const [index, name] of logoParts.entries()) {
+          const bit = 1 << index;
+          options.append(checkbox(name, Boolean(row.hidden & bit), hide => {
+            change('hidden', hide ? row.hidden | bit : row.hidden & ~bit);
+          }, !editable));
+        }
+        parts.append(element('legend', '隐藏部分'), options);
+        fields.append(parts);
+      }
       if (row.type === 'text') {
         const text = element('textarea');
         text.value = row.text;
         text.rows = 2;
         text.disabled = !editable;
-        text.oninput = () => change('text', text.value);
+        text.oninput = () => {
+          change('text', text.value);
+          description.textContent = text.value.trim();
+        };
         fields.append(field('文字内容', text, 'field wide'));
       }
       if (row.type === 'text' || row.type === 'time') {
@@ -994,8 +1186,10 @@ R"JS(
       if (row.type === 'rect' || row.type === 'image') {
         num('width', '宽度', 1, 8192); num('height', '高度', 1, 8192);
       }
-      if (row.type === 'image')
-        fields.append(checkbox('FS 抖动', row.floyd_steinberg === true, value => change('floyd_steinberg', value), !editable));
+      if (row.type === 'image') {
+        fields.append(checkbox('FS 抖动', row.floyd_steinberg === true, value => change('floyd_steinberg', value), !editable),
+          checkbox('细线增强', row.thin_line_enhancement === true, value => change('thin_line_enhancement', value), !editable));
+      }
       if (weather) {
         const limits = weatherLimits[row.type];
         const width = num('width', limits ? '总长度（像素）' : '宽度', limits ? 520 : 320, document.width - row.x);
@@ -1012,6 +1206,19 @@ R"JS(
           const input = num('forecast_count', limits[2], 2, limits[1]);
           input.value = row.forecast_count ?? limits[0];
         }
+      }
+      if (vp) {
+        const size = num('font_size', '字号（像素）', 16, 128);
+        const rows = num('row_count', '显示条数', 1, 8);
+        const width = num('width', '宽度', row.font_size * 6, document.width - row.x);
+        const updateBounds = () => {
+          xInput.max = document.width - row.width;
+          yInput.max = document.height - vpHeight(row);
+          width.min = row.font_size * 6;
+          width.max = document.width - row.x;
+        };
+        for (const input of [xInput, yInput, width, size, rows]) input.addEventListener('input', updateBounds);
+        positionInputs.set(row, {xInput, yInput, updateBounds});
       }
       if (row.type === 'line') { num('x2', '线尾横坐标', -16384, 16384); num('y2', '线尾纵坐标', -16384, 16384); }
       if (row.type === 'circle') {
@@ -1058,11 +1265,18 @@ R"JS(
       controls.append(fields);
       if (editable) {
         const actions = element('div', undefined, 'actions');
+        if (document.elements.length > 1) {
+          const up = button('上移一层', () => reorder(index, index + 1, true));
+          const down = button('下移一层', () => reorder(index, index - 1, true));
+          up.disabled = index === document.elements.length - 1;
+          down.disabled = index === 0;
+          actions.append(up, down);
+        }
         actions.append(button('删除图层', () => {
           document.elements.splice(index, 1);
           model.editedLayer = null;
           mark(); showDesign();
-        }));
+        }, 'secondary danger'));
         controls.append(actions);
       }
       layers.append(item);
@@ -1070,13 +1284,35 @@ R"JS(
     showLayer(model.editedLayer);
     if (!document.elements.length) panel.append(element('p', '暂无图层', 'muted'));
     panel.append(layers);
+    if (document.elements.some(row => row.type === 'vp')) {
+      panel.append(button('立即刷新阅读器 VP 数据', async () => {
+        try {
+          await post('/portal/cloud', {workbench: true});
+          feedback(message, '正在同步 VP 数据…');
+          cloudJob = {message};
+        } catch (error) { feedback(message, error.message, true); }
+      }));
+    }
     if (editable) panel.append(saveButton(page, model, message, () => {
+      if (page.startsWith('background-')) {
+        document.name = (document.name || '').trim();
+        if (!document.name || new TextEncoder().encode(document.name).length > 96)
+          throw new Error('请填写封面名称，最多 96 UTF-8 字节。');
+      }
       for (const row of document.elements) {
         if (row.type === 'text' && (!row.text.trim() || new TextEncoder().encode(row.text).length > 192))
           throw new Error('每个文字图层须填写 1 至 192 字节。');
         if (row.type === 'circle' && (![row.radius, row.stroke].every(Number.isInteger) ||
             row.radius < 1 || row.radius > 4096 || row.stroke < 1 || row.stroke > row.radius))
           throw new Error('圆形圈厚度须在 1 像素到半径之间。');
+        if (row.type === 'logo' && !coverLogoValid(row, document.width))
+          throw new Error('请检查 Logo 的位置、缩放和线宽。');
+        if (row.type === 'vp' && (!Object.hasOwn(vpLabels, row.module) ||
+            ![row.x, row.y, row.width, row.font_size, row.row_count].every(Number.isInteger) ||
+            row.font_size < 16 || row.font_size > 128 || row.row_count < 1 || row.row_count > 8 ||
+            row.x < 0 || row.y < 0 || row.width < row.font_size * 6 ||
+            row.x + row.width > document.width || row.y + vpHeight(row) > document.height))
+          throw new Error('请检查 VP 模块的字号、条数和位置。');
         if (Object.hasOwn(weatherLabels, row.type) &&
             (![row.x, row.y, row.width, row.height].every(Number.isInteger) ||
               row.x < 0 || row.y < 0 || row.width < (row.type === 'weather_now' ? 320 : 520) ||
@@ -1098,13 +1334,14 @@ R"JS(
         return {x: (event.clientX - bounds.left) * document.width / bounds.width,
           y: (event.clientY - bounds.top) * document.height / bounds.height};
       };
+      const layerHeight = row => row.type === 'vp' ? vpHeight(row) : row.height;
       canvas.onpointerdown = event => {
         if (event.button !== 0 || drag) return;
         const target = position(event);
         const row = [...positionInputs.keys()].find(item =>
           target.x >= item.x && target.x < item.x + item.width &&
-          target.y >= item.y && target.y < item.y + item.height);
-        if (!row || row.width > document.width || row.height > document.height) return;
+          target.y >= item.y && target.y < item.y + layerHeight(item));
+        if (!row || row.width > document.width || layerHeight(row) > document.height) return;
         const inputs = positionInputs.get(row);
         showLayer(row);
         drag = {row, inputs, pointer: event.pointerId, dx: target.x - row.x, dy: target.y - row.y};
@@ -1115,7 +1352,7 @@ R"JS(
         const {row, inputs} = drag;
         const target = position(event);
         row.x = Math.round(Math.max(0, Math.min(document.width - row.width, target.x - drag.dx)));
-        row.y = Math.round(Math.max(0, Math.min(document.height - row.height, target.y - drag.dy)));
+        row.y = Math.round(Math.max(0, Math.min(document.height - layerHeight(row), target.y - drag.dy)));
         inputs.xInput.value = row.x;
         inputs.yInput.value = row.y;
         inputs.updateBounds();
@@ -1131,6 +1368,7 @@ R"JS(
   function alarmEditor(model, message) {
     const editable = model.view === 'local';
     const draft = editable ? model.draft : model.data.cloud;
+    const covers = model.data[model.view].covers || [];
     const panel = element('section', undefined, 'card stack');
     panel.append(checkbox('启用这版闹钟', draft.enabled, value => {draft.enabled = value; model.dirty = true;}, !editable));
     if (!model.data.master) panel.append(element('p', '阅读器的本机闹钟总开关已关闭。', 'muted'));
@@ -1153,6 +1391,13 @@ R"JS(
       repeat.disabled = !editable;
       const fields = element('div', undefined, 'fields');
       fields.append(field('时间（北京时间）', time), field('重复方式', repeat));
+      const assigned = alarm.cover_id || 0;
+      const options = [[0, '默认封面'], ...covers.map(cover => [cover.id, cover.name])];
+      if (assigned && !covers.some(cover => cover.id === assigned)) options.push([assigned, '封面 ' + assigned]);
+      const cover = selectInput(options, assigned, value => change('cover_id', Number(value)));
+      cover.setAttribute('aria-label', '闹钟 ' + (index + 1) + ' 封面');
+      cover.disabled = !editable;
+      fields.append(field('封面', cover));
       if (alarm.once_day !== 0) {
         const date = inputField('date', alarm.once_day > 0 ? dateString(alarm.once_day) : '', value => {
           change('once_day', value ? Date.parse(value + 'T00:00:00Z') / 86400000 : -1);
@@ -1175,7 +1420,9 @@ R"JS(
     if (!draft.alarms.length) panel.append(element('p', '这版还没有闹钟。', 'muted'));
     if (editable) {
       const add = button('添加闹钟', () => {
-        draft.alarms.push({minutes: 420, enabled: true, weekdays: 127, once_day: 0});
+        let minutes = 420;
+        while (draft.alarms.some(alarm => alarm.minutes === minutes)) minutes = (minutes + 60) % 1440;
+        draft.alarms.push({minutes, enabled: true, weekdays: 127, once_day: 0});
         model.dirty = true;
         showDesign();
       });
@@ -1200,11 +1447,11 @@ R"JS(
         return current && !current.refresh ? current : reloadVersion(key);
       };
       const model = await loadModel(page);
-      const background = page === 'alarm' ? await loadModel('background') : null;
+      const backgroundPage = coverPage(alarmCoverId);
+      const background = page === 'alarm' ? await loadModel(backgroundPage) : null;
       const editor = background || model;
       const layout = model.view === 'local' ? editor.draft : editor.data.cloud.document;
-      if (page !== 'boot' && !weatherInfo &&
-          layout?.elements.some(row => Object.hasOwn(weatherLabels, row.type))) {
+      if (!weatherInfo && layout?.elements.some(row => Object.hasOwn(weatherLabels, row.type))) {
         try { weatherInfo = await get('/portal/weather'); }
         catch { /* The layout editor is still usable while status is unavailable. */ }
       }
@@ -1215,9 +1462,24 @@ R"JS(
       const versions = versionPanel(page, model, message);
       if (background) {
         background.view = model.view;
+        const covers = model.data[model.view].covers || [];
+        const coverOptions = [[0, '默认封面'], ...covers.map(cover => [cover.id, cover.name])];
+        if (alarmCoverId && !covers.some(cover => cover.id === alarmCoverId))
+          coverOptions.push([alarmCoverId, model.view === 'local' ? '新封面' : '封面 ' + alarmCoverId]);
+        const selectCover = value => {
+          alarmCoverId = value;
+          target.replaceChildren(element('p', '正在读取封面…', 'muted'));
+          showDesign();
+        };
+        const picker = selectInput(coverOptions, alarmCoverId, value => selectCover(Number(value)));
+        const switcher = element('div', undefined, 'card actions');
+        switcher.append(field('闹钟封面', picker));
+        const nextId = Array.from({length: 8}, (_, i) => i + 1)
+          .find(id => !covers.some(cover => cover.id === id) && !cache.get(coverPage(id))?.dirty);
+        if (model.view === 'local' && nextId) switcher.append(button('新建封面', () => selectCover(nextId)));
         const layoutMessage = element('p', '', 'feedback design-feedback');
         layoutMessage.setAttribute('role', 'status');
-        target.replaceChildren(coverEditor('background', background, layoutMessage), layoutMessage, versions,
+        target.replaceChildren(switcher, coverEditor(backgroundPage, background, layoutMessage), layoutMessage, versions,
           element('h2', '闹钟时间'), alarmEditor(model, message));
       } else {
         target.replaceChildren(coverEditor(page, model, message), versions);

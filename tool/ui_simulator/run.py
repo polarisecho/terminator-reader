@@ -63,7 +63,7 @@ def generate():
         "configure_layout screen_w screen_h mode thumbnail_mode columns rows per_page thumb_w thumb_h title_h col_gap row_step card_x card_y total_pages fit_ellipsis draw_footer draw_header draw_folder draw_text_page selection_bounds draw_selection")
     s = source("app_launcher")
     code += module("app_launcher", between(s,"static FASTEPD*", "static int launcher_item_height"),
-        "launcher_item_height launcher_icon_size launcher_item_x launcher_first_y launcher_item_y draw_selection_frame draw_launcher")
+        "launcher_item_height launcher_icon_size launcher_item_x launcher_first_y launcher_item_y draw_selection_frame bmp_u32 launcher_icon_names launcher_icon_pixels draw_launcher_icon draw_launcher")
     s = source("app_reader_txt_set")
     code += module("app_reader_txt_set", between(s,"static const char* kItems", "static void refresh_full();"),
         "scr_w scr_h scr_buf item_y bar_w bar_h bar_x bar_y draw_bar bookmark_x bookmark_top bookmark_y bookmark_bar_w bookmark_bar_x bookmark_line_x action_x action_left bookmark_value_right bookmark_field_w bookmark_value_left bookmark_is_current action_right toc_rows toc_text_x toc_row_y toc_bar_x fit_toc_text draw_toc_bar toc_page_right toc_return_hint toc_return_left toc_header_current_x toc_header_number_w toc_header_slash_x toc_header_total_x toc_header_range_x draw_toc_current_index draw_toc_header draw_toc_footer render_toc draw_bookmark_bar render_bookmark_panel render_bookmark_action render_footer render_list")
@@ -77,6 +77,15 @@ def generate():
     globals_ += between(s,"ReaderFooterRightMode g_footer_right", "const char* title()")
     code += module("app_settings", globals_,
         "format_duration format_reading_day title item_count item_text row_stride rows_per_page row_y update_portal_log portal_top portal_bottom portal_divider_y portal_divider_inset bar_w bar_x choice_panel choice_parent panel_x panel_top selection_bar_x selection_y draw_bar partial_logical_x draw_network_qr draw_wrapped_text draw_wrapped_row draw_network_log draw_network_qr_panel draw_portal_steps render refresh_wifi_area")
+    code += """uint8_t app_settings_value(ReaderSetting setting) {
+    assert(setting == ReaderSetting::FooterBattery);
+    return app_settings::g_footer_battery_voltage;
+}
+"""
+    sysmode = source("sysmode")
+    code += "\n".join(function(sysmode, name) for name in
+                      ("sysmode_battery_percent_from_mv", "sysmode_format_footer_battery"))
+    code += "\n"
     s = source("app_file_set")
     code += module("app_file_set", between(s,"enum Item", "void render_confirm_panel();"),
         "screen_w screen_h bar_x bar_w item_y info_left info_top info_bottom thumbnail_frame_left thumbnail_frame_top thumbnail_frame_width thumbnail_frame_height confirm_right confirm_top is_epub draw_bar draw_footer draw_wrapped_text draw_labeled_value render_menu_items render_menu render_thumbnail render_info_panel render_confirm_panel file_set_init",
@@ -97,6 +106,7 @@ def generate():
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--font-dir", default=str(ROOT / "tool/SD_MIN/font"))
+    parser.add_argument("--ui-assets", type=Path, default=ROOT / "tmp/ui_assets.bin")
     args = parser.parse_args()
     OUT.mkdir(parents=True, exist_ok=True)
     cpp = OUT / "ui_host.cpp"
@@ -107,18 +117,19 @@ def main():
     subprocess.run(["gcc", "-std=c99", "-O1", "-I" + str(qr_dir), "-c", str(qr_dir / "qrcode.c"), "-o", str(qr_obj)], check=True)
     subprocess.run(["g++", "-std=c++17", "-O1", "-Isrc", "-Itool/ui_simulator", "-I" + str(qr_dir), str(cpp), str(qr_obj), "-o", str(exe)], cwd=ROOT, check=True)
     font_dir = Path(args.font_dir).resolve()
-    panel_scenes = [render_panel(exe, font_dir, panel, size)
+    panel_scenes = [render_panel(exe, font_dir, args.ui_assets.resolve(), panel, size)
                     for panel, size in PANELS.items()]
     assert all(scenes == panel_scenes[0] for scenes in panel_scenes), "Panel scene sets differ"
     settings = ["设置首页", "本地连接", "闹钟与休眠", "阅读器设置", "阅读统计", "阅读详情",
-                "页脚右侧选项", "页脚中间选项", "阅读字号", "图库设置", "图库列表样式",
+                "页脚右侧选项", "页脚中间选项", "页脚中间格式选项", "电量显示选项", "阅读字号",
+                "图库设置", "图库列表样式",
                 "图片灰阶方案", "图库默认大小", "文件夹设置", "其他设置", "高级", "账号", "取消绑定",
                 "阅读记录", "阅读同步选项", "灰阶测试", "定时息屏", "同步",
-                "开机封面", "闹钟", "同步开机封面", "开机封面图片", "手机端定时配置", "存储管理"]
+                "开机与待机", "闹钟", "同步开机封面", "开机封面图片", "手机端定时配置", "存储管理"]
     titles = {"launcher": "主菜单", "bookshelf": "书架 · 长文字封面", "bounded-name": "长名称边界测试",
               "file-browser-shift": "文件浏览器 · 长路径与 SHIFT", "file-info": "文件信息",
               "file-confirm-6": "清除截图确认", "file-confirm-7": "完全删除确认", "loading": "加载提示 · 长名称",
-              "loading-contrast": "加载提示 · 深浅底图反色", "loading-sync": "加载提示 · 阅读同步",
+              "loading-contrast": "加载提示 · 深浅底图上的白边", "loading-sync": "加载提示 · 阅读同步",
               "sync-advanced": "高级同步", "transfer-menu": "传书与同步", "transfer-starting": "本地连接启动",
               "transfer-hotspot-ready": "热点网页就绪", "transfer-hotspot-interrupted": "热点传输中断",
               "network-log-full": "同步日志 · 写满一页", "network-log-next": "同步日志 · 清页后继续",
@@ -138,11 +149,11 @@ def main():
     (OUT / "index.html").write_text(viewer, encoding="utf-8")
 
 
-def render_panel(exe, font_dir, panel, size):
+def render_panel(exe, font_dir, assets, panel, size):
     out = OUT / panel
     out.mkdir(exist_ok=True)
     print(f"{panel} ({size[0]} × {size[1]})", flush=True)
-    subprocess.run([str(exe), str(font_dir), str(out), *map(str, size)], cwd=ROOT, check=True)
+    subprocess.run([str(exe), str(font_dir), str(out), *map(str, size), str(assets)], cwd=ROOT, check=True)
     clipped = []
     for row in (out / "text-trace.tsv").read_text(encoding="utf-8").splitlines():
         cells = row.split("\t")

@@ -9,8 +9,12 @@
 #include "reader_storage.h"
 #include "reader_cloud.h"
 #include "reader_page_buffer.h"
+#include "reader_footer_overlay.h"
 #include "sysmode.h"
 #include "FastEPD.h"
+#include "vectorfont.h"
+#include "utf8font.h"
+#include "esp_heap_caps.h"
 
 #include <Arduino.h>
 #include <stdlib.h>
@@ -23,6 +27,39 @@ constexpr uint32_t BOOKMARK_EMPTY = 0xffffffffU;
 constexpr uint32_t SAVE_AFTER_PAGE_CHANGES = 5;
 ReaderPageBuffer g_current_frame;
 FASTEPD* g_frame_display = nullptr;
+bool g_keep_current_frame = false;
+bool g_reading_screen = false;
+
+bool set_visible_tracking(FASTEPD& disp, int footer_px) {
+    if (disp.enableVisibleTracking(footer_px)) return true;
+    utf8font_trim_glyph_cache();
+    if (disp.enableVisibleTracking(footer_px)) return true;
+    Serial.printf("reader: visible tracking allocation failed (footer=%d)\n", footer_px);
+    return false;
+}
+
+void reserve_current_frame(FASTEPD& disp) {
+    if (g_reading_screen && !set_visible_tracking(disp, READER_VISIBLE_FOOTER_PX))
+        return;
+    const size_t frame_bytes = (size_t)disp.width() * disp.height() / 2;
+    constexpr size_t vector_limit = 2 * 1024 * 1024;
+    const bool has_vector = reader_txt_has_vector_styles();
+    auto vector_headroom = [&]() -> size_t {
+        const size_t live = vectorfont_memory().current_bytes;
+        return has_vector && live < vector_limit ? vector_limit - live : 0;
+    };
+    auto room_for_current = [&]() {
+        return heap_caps_get_free_size(MALLOC_CAP_SPIRAM) >=
+            frame_bytes + vector_headroom();
+    };
+    if (!room_for_current()) utf8font_trim_glyph_cache();
+    g_keep_current_frame = room_for_current() && g_current_frame.reserve(disp);
+    if (!g_keep_current_frame && g_reading_screen) set_visible_tracking(disp, 0);
+    Serial.printf("reader: PSRAM free=%u largest=%u current-frame=%s vector-headroom=%u\n",
+        (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+        (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_SPIRAM),
+        g_keep_current_frame ? "retained" : "skipped", (unsigned)vector_headroom());
+}
 
 struct ReaderBackend {
     void (*init)(FASTEPD&, int, int, int, int);
@@ -269,7 +306,8 @@ bool save_state_internal(const char* reason) {
     bool saved = true;
     if(!reader_storage_is_secondary()){
         ReaderBookSnapshot snapshot={};snapshot.state=next;
-        snapshot.page_index=-1;
+        snapshot.page_index = reader_document_current_page();
+        snapshot.total_pages = reader_document_total_pages();
         snprintf(snapshot.book_id,sizeof(snapshot.book_id),"%s",g_book_id);
         snprintf(snapshot.title,sizeof(snapshot.title),"%s",reader_document_title());
         for(int i=0;i<READER_BOOKMARK_COUNT;++i)snapshot.bookmark_pages[i]=-1;
@@ -370,7 +408,7 @@ bool reader_document_open(FASTEPD& disp, const char* path,
     g_position_valid = true;
     g_type = type;
     g_frame_display = &disp;
-    g_current_frame.reserve(disp);
+    reserve_current_frame(disp);
     reset_state(numeric_id);
     ReaderPersistentState saved = {};
     if (reader_storage_state_load(g_book_id, &saved) &&
@@ -404,6 +442,8 @@ bool reader_document_close() {
     const bool sync_primary = g_backend && g_primary_document;
     if (g_backend && g_position_valid && !save_state_internal("close")) return false;
     g_current_frame.release();
+    g_keep_current_frame = false;
+    if (g_frame_display) set_visible_tracking(*g_frame_display, 0);
     g_frame_display = nullptr;
     if (g_backend) {
         if (g_book_id[0] &&
@@ -428,7 +468,7 @@ bool reader_document_close() {
     g_daily_enabled = false;
     g_primary_document = false;
     g_daily_checkpoint_rtc = 0;
-    if (sync_primary) reader_cloud_book_closed(true);
+    if (sync_primary) reader_cloud_queue_reading_sync(true);
     return true;
 }
 
@@ -505,9 +545,28 @@ bool reader_document_toc_jump(int index) {
 }
 
 void reader_document_render() { if (g_backend) g_backend->render(); }
+void reader_document_set_reading_screen(bool active) {
+    g_reading_screen = active;
+    if (!g_frame_display) return;
+    if (active && !g_keep_current_frame) {
+        reserve_current_frame(*g_frame_display);
+    } else {
+        set_visible_tracking(*g_frame_display,
+            active && g_keep_current_frame ? READER_VISIBLE_FOOTER_PX : 0);
+    }
+}
+
 void reader_document_capture_current_frame() {
-    if (g_backend && g_frame_display)
+    if (g_keep_current_frame && g_backend && g_frame_display)
         g_current_frame.capture(*g_frame_display, reader_document_current_page());
+}
+bool reader_document_release_current_frame() {
+    if (!g_keep_current_frame) return false;
+    g_keep_current_frame = false;
+    g_current_frame.release();
+    if (g_frame_display) set_visible_tracking(*g_frame_display, 0);
+    Serial.println("reader: released current-frame cache for vector rendering");
+    return true;
 }
 const uint8_t* reader_document_current_frame() {
     return g_backend && g_frame_display
@@ -534,11 +593,14 @@ bool reader_document_rebuild_index() {
     if (!g_backend || !g_position_valid || !g_backend->rebuild_index) return false;
     if (!save_state_internal("before-rebuild")) return false;
     g_current_frame.release(); // let the index builder use this PSRAM as well
+    g_keep_current_frame = false;
+    if (g_frame_display) set_visible_tracking(*g_frame_display, 0);
     g_position_valid = g_backend->rebuild_index();
     if (!g_position_valid) {
         Serial.println("reader-state: index rebuild failed");
         return false;
     }
+    if (g_frame_display) reserve_current_frame(*g_frame_display);
     // The persisted source offset remains valid across repagination.
     return true;
 }

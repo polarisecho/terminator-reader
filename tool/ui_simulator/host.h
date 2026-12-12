@@ -11,6 +11,8 @@
 #include <vector>
 #include <sys/stat.h>
 #include "utf8font.h"
+#include "vectorfont.h"
+#include "../host_flash_fonts.h"
 #include "ui_layout.h"
 #include "ui_text.h"
 #include "app_launcher.h"
@@ -40,6 +42,7 @@ class FASTEPD {
     int w_, h_;
     std::vector<uint8_t> data_;
     std::vector<uint8_t> overlay_base_;
+    int visible_footer_px_ = 0;
 public:
     FASTEPD(int w,int h):w_(w),h_(h),data_(w*h/2,255){}
     int width() const { return w_; } int height() const { return h_; }
@@ -53,6 +56,7 @@ public:
         auto& p=data_[y*(w_/2)+x/2];
         p=x%2?(p&240)|c:(p&15)|(c<<4);
     }
+    void drawPixelFast(int x,int y,uint8_t c) { pixel(x,y,c); }
     void fillRect(int x,int y,int w,int h,int c) {
         for(int yy=max(0,y); yy<min(h_,y+h); ++yy)
             for(int xx=max(0,x); xx<min(w_,x+w); ++xx) pixel(xx,yy,c);
@@ -75,12 +79,29 @@ public:
     template<class... T> void begin1bppOverlay(T...) {
         overlay_base_=data_; fillScreen(15);
     }
+    void enableVisibleTracking(int footer_px = 0) { visible_footer_px_ = footer_px; }
     void apply1bppContrastMask() {
-        for(size_t i=0;i<data_.size();++i){
-            const int base=overlay_base_.empty()?255:overlay_base_[i];
-            const int high=(data_[i]>>4)<=5?((base>>4)<8?15:0):(base>>4);
-            const int low=(data_[i]&15)<=5?((base&15)<8?15:0):(base&15);
-            data_[i]=(high<<4)|low;
+        if (!visible_footer_px_) {
+            for (size_t i = 0; i < data_.size(); ++i) {
+                const int base = overlay_base_.empty() ? 255 : overlay_base_[i];
+                const int high = (data_[i] >> 4) <= 5 ? ((base >> 4) < 8 ? 15 : 0) : (base >> 4);
+                const int low = (data_[i] & 15) <= 5 ? ((base & 15) < 8 ? 15 : 0) : (base & 15);
+                data_[i] = (high << 4) | low;
+            }
+            return;
+        }
+        const auto artwork = data_;
+        if (!overlay_base_.empty()) data_ = overlay_base_;
+        auto ink = [&](int x, int y) {
+            const uint8_t pair = artwork[y * (w_ / 2) + x / 2];
+            return (x & 1 ? pair & 15 : pair >> 4) <= 5;
+        };
+        for (int y = 0; y < h_; ++y) for (int x = 0; x < w_; ++x) {
+            if (!ink(x, y)) continue;
+            for (int py = max(0, y - 2); py <= min(h_ - 1, y + 2); ++py)
+                for (int px = max(0, x - 2); px <= min(w_ - 1, x + 2); ++px)
+                    if (!ink(px, py)) pixel(px, py, 15);
+            pixel(x, y, 0);
         }
     }
     template<class... T> void partialUpdate(T...) { if(!capture_update_path.empty())save(capture_update_path); }
@@ -94,11 +115,12 @@ public:
     }
 };
 inline int sysmode_read_battery_mv(){return 4100;}
-inline void sysmode_format_footer_battery(char* s,size_t n,int){snprintf(s,n,"4.10V");}
+void sysmode_format_footer_battery(char* out, size_t out_size, int mv);
 inline void sysmode_format_rtc_time(char* s,size_t n){snprintf(s,n,"23:59");}
 inline bool sysmode_begin_footer_warning(FASTEPD&,int,int){return false;}
 inline bool sysmode_rtc_needs_sync(){return false;}
 inline bool sysmode_keep_boot_cover(){return true;}
+inline bool sysmode_skip_boot_cover(){return true;}
 inline ReaderAlarmConfig reader_alarm_config(){return {1,420,true,true,1,{{420,true}}};}
 inline bool reader_alarm_local_enabled(){return true;}
 inline bool reader_alarm_test_enabled(){return false;}
@@ -116,7 +138,7 @@ static ReaderCoverLog host_cloud_log;
 inline ReaderCoverLog& reader_cloud_cover_log(){return host_cloud_log;}
 inline bool reader_storage_book_receipt(uint32_t,const char*,ReaderBookReceipt*){return false;}
 inline int boot_cover_image_count(bool){return 0;}
-inline bool boot_cover_image_options(bool,int,bool&,bool&){return false;}
+inline bool boot_cover_image_options(bool,int,bool&,bool&,bool&){return false;}
 inline uint64_t sysmode_rtc_timestamp(){return 1800000000;}
 inline void sysmode_draw_footer_text(FASTEPD& d,bool warning,const char* t,int x,int y,int r,int lh){
     utf8font_draw_footer_line(t,x,y,r,lh,d.currentBuffer(),d.width(),d.height(),warning);

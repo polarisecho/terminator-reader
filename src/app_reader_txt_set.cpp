@@ -248,8 +248,7 @@ static void draw_toc_header() {
 static void draw_toc_footer() {
     const int y = scr_h() - g_line_h - 2;
     char battery[16];
-    snprintf(battery, sizeof(battery), "%.2fV",
-             sysmode_read_battery_mv() / 1000.0f);
+    sysmode_format_footer_battery(battery, sizeof(battery), sysmode_read_battery_mv());
     utf8font_drawSentance_buf(battery, 5, y, 500, g_line_h,
                               scr_buf(), scr_w(), scr_h());
 

@@ -1,6 +1,6 @@
-# 晨昏线阅读器固件维护指南
+# Terminator Reader
 
-适用范围为 2026-11-06 的本地工作区，包含尚未提交的模块。这里是 ESP32-S3 阅读器固件、随固件提供的局域网页、测试和硬件资料。VP 账号网页与云端接口在独立的 `cloud-backend` 工程中维护，涉及两端的改动从 [VP 固件对接](docs/vp-reader-firmware.md) 查起。
+本仓库包含 ESP32-S3 阅读器固件、随固件提供的局域网页、测试和构建工具。VP 账号网页与云端接口在独立的后端工程中维护，涉及两端的改动从 [VP 固件对接](docs/vp-reader-firmware.md) 查起。
 
 ## 从开机到阅读
 
@@ -51,17 +51,25 @@
 | `/t2/config` | 开机封面与闹钟背景的本地配置、下载配置和图片资源。 |
 | `/temp` | 分页、展开、图片和封面栅格等生成缓存。阅读索引在 `/temp/reader` 或 `/temp/reader-s2`，另有 `/temp/temp/reader*` 渲染缓存路径。清理时按模块入口区分缓存、阅读记录和原始文件。 |
 | Flash NVS | `reader` 保存通用设置与 Wi-Fi 配置，`reader_cloud` 保存设备／账号绑定和同步配置，`reader_alarm` 保存独立的本机和云端闹钟及版本选择，`reader_cover` 保存开机封面的版本选择，`image-set` 保存图片选项。SD 备份覆盖卡内数据，NVS 需要单独考虑。 |
-| Flash `ui_assets` | [分区表](partitions_terminator_16mb.csv) 中从 `0xEF0000` 开始的 1 MiB 资源区，独立于应用。资源镜像与应用分别写入。 |
+| Flash `ui_assets` | [分区表](partitions_terminator_16mb.csv) 中从 `0xCB0000` 开始的 3.25 MiB 资源区，独立于应用。资源镜像与应用分别写入。 |
 
 维护旧卡时，修改持久格式需检查旧版本读取、校验和备份恢复。书籍 ID 按文件大小及内容采样计算，改算法会牵涉既有进度、书签与云记录的对应关系。分页规则与 EPUB 缓存格式变化时，要同时检查缓存失效规则和旧书签定位。
 
 ## 构建、资源和验证入口
 
+### 可选的本地配置
+
+需要连接自有云端时，将 [配置模板](config.example.json) 复制到 Git 忽略的 `.local/config.json`。`cloud.auth_origin` 填 HTTPS 认证站点地址（域名和可选端口），`cloud.editor_url` 填编辑器的完整 HTTPS 地址。没有认证站点配置时，固件停用账号绑定和云端同步，局域网传书和本机编辑仍可用。
+
+PlatformIO 构建时会将配置的云端地址编入固件。发布固件时设置环境变量 `TERMINATOR_LOCAL_CONFIG` 为 `-`，构建就会跳过本地配置。需要指定另一份 JSON 时，将该变量设为文件路径。
+
+浏览器集成测试可通过 `browser_tests.web_root` 指向后端网页静态文件目录。`browser_tests.playwright_module` 可留空以使用 Node.js 安装的 `playwright`，也可指定本机已安装的模块目录。
+
 - [platformio.ini](platformio.ini) 的 `esp32s3-n16r8` 是当前构建环境，配置为 16 MiB Flash、Octal PSRAM。固件默认 `BB_PANEL_TERMINATOR_2_1_2` + `BBEP_DISPLAY_ED115OC1`，原生 2760 × 2070，开机旋转 90° 后为 2070 × 2760。引脚、屏幕参数与构建板定义分别在源码和 PlatformIO 配置里核对。
 - [pcb_version.h](src/pcb_version.h) 默认选晨昏线 2.2（`TERMINATOR2_2`）。可在 `build_flags` 里用 `-DPCB_VERSION=TERMINATOR2_3` 等参数切换。2.0、2.1 的 TF 卡常供电，2.2、2.3 在深睡前关断并校验 TF 电源。只有 2.3 先检查 `SD_CD`，其他版本直接尝试挂载。2.2 的 SD_CD 上拉已拆除，初始化先写低电平，再把 P1.7 配成输出，避免悬空触发共享唤醒中断。
 - [lib/](lib/) 保存本地 FastEPD、JPEGDEC、WebServer、FreeType。目录 `FastEPD-1.5.2` 的 `library.properties` 仍声明 1.4.6，构建日志沿用这个元数据。替换本地库前核对 [JPEGDEC 补丁](lib/JPEGDEC/LOCAL_PATCHES.md)、[WebServer 补丁](lib/WebServer/README.reader.md)、[FreeType 裁剪说明](lib/FreeType/README.reader.md) 及 FastEPD 本地板型和驱动改动。PCF8563、PNGdec、QRCode 由 PlatformIO 管理。
-- 点阵字库用 [utf8idxfontconverter.py](tool/utf8idxfontconverter.py) 生成，矢量源文件用 [prepare_vector_fonts.py](tool/prepare_vector_fonts.py) 复制到 `tool/SD_MIN/font`。该目录被 Git 忽略，新环境需要生成或从已有 SD 卡拷贝。Flash ASCII 资源用 [build_ui_assets.py](tool/build_ui_assets.py) 打包，详见 [资源写入流程](docs/ui-assets.md)。
-- [hadrware/](hadrware/) 是嘉立创工程目录，沿用仓库原拼写。[3dmodel/](3dmodel/) 是 SolidWorks 装配和零件。[灰阶校准](tools/gray_scan_calibrator.md) 和 [双屏电源清单](tool/TPS651851_双屏电源软件控制清单.md) 用于硬件联调。[tool/epub_font_test/](tool/epub_font_test/) 生成阅读测试样书。
+- 用 [utf8idxfontconverter.py](tool/utf8idxfontconverter.py) 生成 SD 点阵和独立 Flash ASCII 源。用 [prepare_vector_fonts.py](tool/prepare_vector_fonts.py) 将矢量字体复制到 `tool/SD_MIN/font`，用 [build_ui_assets.py](tool/build_ui_assets.py) 打包 Flash 资源。生成目录由 Git 忽略，详见 [资源写入流程](docs/ui-assets.md)。
+- [灰阶校准](tools/gray_scan_calibrator.md) 和 [双屏电源清单](tool/TPS651851_双屏电源软件控制清单.md) 用于硬件联调。[tool/epub_font_test/](tool/epub_font_test/) 生成阅读测试样书。
 - [UI 预览器](tool/ui_simulator/README.md) 用 Python、Pillow、`gcc` 和 C++17 `g++` 生成静态页面。两种面板跑同一套场景，预览默认显示 ED115OC1，可切换到 ED103TC2。字体专项测试另外覆盖两块面板的开机标题和闹钟时钟。
 
 ```powershell
@@ -90,3 +98,9 @@ python tool/ui_simulator/run.py
 当前工作区用 Espressif32 6.12.0 编译 `esp32s3-n16r8`，PlatformIO 报告静态 RAM 49.0%、应用分区 Flash 28.7%。验证入口见上表。运行时 PSRAM、物理屏幕刷新、Wi-Fi 传输速度和物理唤醒仍需设备测量。
 
 以当前代码与专项文档的最新实现段落为准。[设备配置规划](docs/device-cloud-config-v1-plan.md) 和 [定时唤醒设计](tool/scheduled-wake-design.md) 保留了早期设计背景。
+
+## 第三方组件许可
+
+- FastEPD 和 JPEGDEC 保留上游 Apache-2.0 许可与著作权声明。见 [FastEPD](lib/FastEPD-1.5.2/LICENSE)、[FastEPD 字体](lib/FastEPD-1.5.2/Fonts/LICENSE.txt) 和 [JPEGDEC](lib/JPEGDEC/LICENSE)。
+- Arduino-ESP32 WebServer 的项目内副本保留 [LGPL-2.1](lib/WebServer/COPYING.LESSER) 和上游源文件声明。
+- FreeType 项目内副本使用 [FreeType License](lib/FreeType/upstream/docs/FTL.TXT)。

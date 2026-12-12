@@ -66,10 +66,13 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path);
 // ── JPG 缓存显示 ──
 // 1. 先查 /sdcard/temp/<原路径结构>/<文件名>.jpg.tmp
 // 2. 命中则直接恢复；未命中则渲染 JPG（旋转+缩放居中）后存缓存，下次秒开
-bool img_show_jpg_cached(FASTEPD& disp, const char* jpg_path);
+// Book callers can opt in to automatic contrast on high-confidence white documents.
+bool img_show_jpg_cached(FASTEPD& disp, const char* jpg_path,
+                         bool auto_white_document = false);
 
 // ── PNG 缓存显示（同 JPG 规则） ──
-bool img_show_png_cached(FASTEPD& disp, const char* png_path);
+bool img_show_png_cached(FASTEPD& disp, const char* png_path,
+                         bool auto_white_document = false);
 
 // Error from the most recent image decode, including a cached failure. JPEG
 // values are JPEGDEC codes; PNG values are PNGdec codes.
@@ -89,4 +92,5 @@ void img_draw_error_placeholder(FASTEPD& disp, const char* img_path,
 void img_cache_batch_begin(const uint8_t* stable_framebuffer = nullptr);
 void img_cache_batch_end();
 
-bool img_draw_cover(FASTEPD& disp,const char* path,bool png,int x,int y,int width,int height,bool fs,bool linear,int mask_paint);
+bool img_draw_cover(FASTEPD& disp,const char* path,bool png,int x,int y,int width,int height,
+                    bool fs,bool linear,int mask_paint,bool thin_lines);

@@ -417,9 +417,7 @@ void app_reader_init(FASTEPD& disp) {
     image_set_init(disp, settings_x, menu_y, menu_right, line_height);
     app_launcher_show();
 
-    // The key that dismissed the boot screen must not also operate the
-    // launcher after the slow display update finishes.
-    g_btn_prev = t2_btnReadAll() & 0x0F;
+    // Discard button taps captured during the first launcher refresh.
     uint16_t ignored_up = 0;
     uint16_t ignored_down = 0;
     t2_btn_capture_take(&ignored_up, &ignored_down);
@@ -471,7 +469,10 @@ void app_restore_after_cancelled_sleep() {
 }
 
 void app_set_mode(AppMode mode) {
+    const bool was_reading = g_mode == APP_MODE_READER;
     g_mode = mode;
+    const bool reading = mode == APP_MODE_READER;
+    if (was_reading != reading) reader_document_set_reading_screen(reading);
     g_btn_prev = 0x0F;
 }
 
@@ -566,8 +567,7 @@ static bool open_reader_document(const char* full_path,
                                  ReaderDocumentType doc_type,
                                  AppMode return_mode) {
     if (!full_path || !reader_document_can_open(doc_type)) return false;
-    // Font changes are intentionally applied here. The page-index layout
-    // signature detects the new sizes and rebuilds only the next opened book.
+    // Load the reading fonts before the book validates or builds its page index.
     app_settings_apply_reader_fonts();
     g_reader_return_mode = return_mode;
     app_set_mode(APP_MODE_READER);

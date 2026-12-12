@@ -27,6 +27,7 @@ void open_portal(bool hotspot_only = false);
 void open_station();
 void close_ui();
 void acquire_cloud_wifi();
+bool can_use_saved_station();
 void release_cloud_wifi();
 Status status();
 // Runs on the Arduino loop task. True when the device UI needs a refresh.

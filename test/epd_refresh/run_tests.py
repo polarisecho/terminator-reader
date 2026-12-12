@@ -15,7 +15,7 @@ LIB = ROOT / 'lib/FastEPD-1.5.2/src'
 
 def function(source, name):
     match = re.search(r'^[^\n;{}]*\b' + re.escape(name) +
-                      r'\s*\([^;{}]*\)\s*\{', source, re.M)
+                      r'\s*\([^;{}]*\)\s*(?:const\s*)?\{', source, re.M)
     if not match:
         raise ValueError(name)
     depth = 1
@@ -34,7 +34,8 @@ wrapper = (LIB / 'FastEPD.cpp').read_text(encoding='utf-8')
 graphics = (LIB / 'bb_ep_gfx.inl').read_text(encoding='utf-8')
 names = '''bbepDMAStride bbepWaitDMA bbepUpdateError bbepWriteRow bbepMonoRow
 bbepGrayRow bbepSetPanelSize bbepSetCustomMatrix bbepSetDefinedPanel bbepFixRect
-bbepBuildRowMask bbepClear bbepSmoothUpdate bbepRememberVisible bbepFullUpdate
+bbepBuildRowMask bbepClear bbepSmoothUpdate bbepClipVisible bbepVisibleRow
+bbepMarkVisibleKnown bbepClearVisible bbepRememberVisible bbepFullUpdate
 bbepPartialRegionRow bbepScanPartialRows bbepPartialUpdateRegion
 bbepPartialUpdate bbepBackupPlane bbepBegin1bppOverlay'''.split()
 bodies = [function(core, name) for name in names]
@@ -59,6 +60,8 @@ generated += '\n'.join(bodies)
 generated += '\n' + function(wrapper, 'FASTEPD::prepareFastUpdate')
 generated += '\n' + function(wrapper, 'FASTEPD::fullUpdate')
 generated += '\n' + function(wrapper, 'FASTEPD::partialUpdate')
+generated += '\n' + '\n'.join(function(wrapper, 'FASTEPD::' + name) for name in
+    ('enableVisibleTracking', 'copyVisibleRegion', 'apply1bppContrastMask'))
 generated += '\n'.join(function(graphics, name) for name in
     ('bbepSetPixelFast2Clr', 'bbepSetPixelFast2Clr_90', 'bbepSetPixelFast2Clr_180',
      'bbepSetPixelFast2Clr_270', 'bbepRectangle'))

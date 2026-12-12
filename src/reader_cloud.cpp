@@ -1,11 +1,13 @@
 #include "reader_cover_log.h"
 #include "reader_alarm.h"
+#include "btn.h"
 #include "reader_document.h"
 #include "reader_cloud.h"
 #include "network_time.h"
 #include "local_network.h"
 #include "reader_cloud_protocol.h"
 #include "reader_firmware.h"
+#include "reader_local_config.h"
 #include "boot_cover.h"
 #include "app_settings.h"
 #include "reader_storage.h"
@@ -18,6 +20,7 @@
 #include <esp_http_client.h>
 #include <esp_tls.h>
 #include <mbedtls/x509.h>
+#include <mbedtls/sha256.h>
 #include <errno.h>
 // Arduino also ships a different esp_crt_bundle.h. Use the ESP-IDF SDK's
 // built-in Mozilla CA bundle (not Arduino's initially empty bundle).
@@ -29,13 +32,13 @@ extern "C" esp_err_t esp_crt_bundle_attach(void* conf);
 #include <freertos/task.h>
 
 namespace {
-constexpr const char* ORIGIN = "https://auth.example.invalid";
 constexpr uint32_t HTTP_WAIT_MS=20000;
 constexpr uint32_t WIFI_WAIT_MS=20000;
-constexpr const char* API = "/api/reader/v1/";
-enum Mode { IDLE, START, PAIR, ACCOUNT, SYNC_CHECK, SYNC, UNBIND, COVER_SYNC, COVER_ACK, BOOK_SYNC, BOOK_CHECK, BOOK_SEND, ALARM_SYNC, ALARM_ACK };
+constexpr uint32_t COVER_WORKBENCH_WAIT_MS = 8000;
+constexpr char API[] = "/api/reader/v1/";
+enum Mode { IDLE, START, PAIR, ACCOUNT, SYNC_CHECK, SYNC, UNBIND, COVER_SYNC, COVER_ACK, BOOK_SYNC, BOOK_CHECK, BOOK_SEND, BOOK_STATUS, ALARM_SYNC, ALARM_ACK, WORKBENCH_SYNC };
 struct Job {
-    char url[160];
+    char url[sizeof(kReaderCloudOrigin) + sizeof(API) + 80];
     char authorization[80];
     char* body;
     char response[24576];
@@ -49,6 +52,8 @@ struct Job {
 };
 Preferences prefs;
 bool ready = false, bound = false, blocked = false, leased = false;
+bool cover_workbench_wait = false;
+bool workbench_pending = false;
 bool offline = false;
 bool cancelled = false, automatic_pending = false, manual_sync = false;
 bool sync_succeeded = false;
@@ -66,6 +71,10 @@ bool full_cursor_valid = false;
 char source_id[33]={},book_cursor[17]={};
 size_t book_count=0;
 ReaderBookSnapshot* book_batch=nullptr;
+constexpr size_t BOOK_STATUS_BATCH_SIZE = 16;
+ReaderBookStatusUpdate* status_batch = nullptr;
+size_t status_count = 0, status_cursor = 0;
+ReaderWorkbenchSnapshot* workbench_cache = nullptr;
 bool incremental_mode=false,calibration_logged=false;
 int all_sync_stage=0;
 bool download_only=false,conflict_pending=false,take_cloud=false,force_upload=false;
@@ -132,6 +141,8 @@ void reset_local_card(){
 
 int cover_width = 0, cover_height = 0;
 bool alarm_cover_sync=false;
+unsigned alarm_cover_id = 0;
+uint16_t pending_alarm_covers = 0;
 char cover_result[160] = {};
 ReaderCoverLog cover_log;
 bool cover_logging = false;
@@ -172,6 +183,67 @@ const char* field(const cJSON* root, const char* name) {
     const cJSON* v = cJSON_GetObjectItemCaseSensitive(root, name);
     return cJSON_IsString(v) ? v->valuestring : "";
 }
+
+bool workbench_binding(uint8_t (&binding)[32]) {
+    if (ready) {
+        return bound && !blocked && strlen(token) == 64 &&
+               mbedtls_sha256_ret(reinterpret_cast<const unsigned char*>(token), 64, binding, 0) == 0;
+    }
+    // The startup and shutdown alarm covers can be drawn before app settings initialize.
+    Preferences saved;
+    if (!saved.begin("reader_cloud", true)) return false;
+    char saved_token[65] = {};
+    const bool active = saved.getUInt("user", 0) && !saved.getBool("blocked", false);
+    if (active) saved.getString("token", saved_token, sizeof(saved_token));
+    saved.end();
+    const bool valid = strlen(saved_token) == 64 &&
+        mbedtls_sha256_ret(reinterpret_cast<const unsigned char*>(saved_token), 64, binding, 0) == 0;
+    memset(saved_token, 0, sizeof(saved_token));
+    return valid;
+}
+
+bool workbench_accept(const cJSON* root) {
+    const cJSON* generated = cJSON_GetObjectItemCaseSensitive(root, "generated_at");
+    const cJSON* sections = cJSON_GetObjectItemCaseSensitive(root, "sections");
+    if (!cJSON_IsNumber(generated) || generated->valuedouble < 1 ||
+        generated->valuedouble > UINT32_MAX || !cJSON_IsObject(sections)) return false;
+    ReaderWorkbenchSnapshot candidate = {};
+    if (const auto* previous = reader_cloud_workbench()) candidate = *previous;
+    if (!workbench_binding(candidate.binding)) return false;
+    candidate.generated_at = static_cast<uint32_t>(generated->valuedouble);
+    if (candidate.generated_at != generated->valuedouble) return false;
+    bool updated = false;
+    for (int i = 0; i < VP_BLOCK_COUNT; ++i) {
+        const auto* items = cJSON_GetObjectItemCaseSensitive(sections,
+            reader_workbench_key(static_cast<ReaderWorkbenchKind>(i)));
+        if (cJSON_IsNull(items)) continue;
+        if (!cJSON_IsArray(items) || cJSON_GetArraySize(items) > READER_WORKBENCH_MAX_ROWS) return false;
+        auto& list = candidate.lists[i];
+        list = {};
+        const cJSON* item;
+        cJSON_ArrayForEach(item, items) {
+            auto& row = list.rows[list.count];
+            const char* title = field(item, "title");
+            const size_t length = strlen(title);
+            if (!length || length >= sizeof(row.title) || reader_cloud_utf8_prefix(title, length) != length ||
+                strpbrk(title, "\n\r\t")) return false;
+            memcpy(row.title, title, length + 1);
+            const auto* progress = cJSON_GetObjectItemCaseSensitive(item, "progress");
+            row.progress = -1;
+            if (cJSON_IsNumber(progress)) {
+                if (progress->valueint < 0 || progress->valueint > 100 ||
+                    progress->valuedouble != progress->valueint) return false;
+                row.progress = progress->valueint;
+            } else if (!cJSON_IsNull(progress)) return false;
+            ++list.count;
+        }
+        candidate.available |= 1U << i;
+        updated = true;
+    }
+    if (!updated || !workbench_cache || !reader_storage_workbench_cache(candidate, true)) return false;
+    *workbench_cache = candidate;
+    return true;
+}
 bool ensure_token() {
     if (strlen(token) == 64) return true;
     uint8_t bytes[32];
@@ -186,11 +258,14 @@ bool ensure_token() {
     return true;
 }
 bool begin(Mode next) {
+    if (!reader_cloud_configured()) { say("未配置云端服务"); return false; }
     if (offline_blocks_request()) return false;
     if (mode != IDLE || inflight) return false;
     if (!ready || !results) { say("网络任务初始化失败"); return false; }
     cover_log.clear();cover_logging=true;calibration_logged=false;
     mode = next;
+    alarm_cover_id = 0;
+    pending_alarm_covers = 0;
     cancelled = false;
     qr_url[0] = 0;
     due = connect_started = millis();
@@ -250,7 +325,7 @@ void http_task(void* arg) {
     }
     if(job->status==200&&strstr(job->url,"cover/sync")){
         cJSON* document=cJSON_Parse(job->response);
-        if(!document||!boot_cover_download_assets(document,ORIGIN,job->authorization,job->image_error,sizeof(job->image_error))){job->status=-1;job->transport_error=ESP_FAIL;}
+        if(!document||!boot_cover_download_assets(document,kReaderCloudOrigin,job->authorization,job->image_error,sizeof(job->image_error))){job->status=-1;job->transport_error=ESP_FAIL;}
         cJSON_Delete(document);
     }
     job->elapsed_ms=millis()-request_started;
@@ -262,7 +337,10 @@ bool launch(const char* path, char* body) {
     Job* job = static_cast<Job*>(ps_malloc(sizeof(Job)));
     if (!job) { cJSON_free(body); finish("内存不足，请稍后重试"); return false; }
     memset(job, 0, sizeof(Job));
-    snprintf(job->url, sizeof(job->url), "%s%s%s", ORIGIN, API, path);
+    const int url_length = snprintf(job->url, sizeof(job->url), "%s%s%s", kReaderCloudOrigin, API, path);
+    if (url_length < 0 || static_cast<size_t>(url_length) >= sizeof(job->url)) {
+        cJSON_free(body); free(job); finish("云端请求地址过长"); return false;
+    }
     snprintf(job->authorization, sizeof(job->authorization), "Bearer %s", token);
     job->body = body;
     // Existing RTC is local civil time. This project uses Asia/Shanghai.
@@ -300,8 +378,8 @@ char* sync_body() {
     if (!batch) { finish("内存不足，请稍后同步"); return nullptr; }
     batch_count = manual_sync&&!incremental_mode
         ? reader_storage_daily_full(batch, 16, full_cursor_valid ? &full_cursor : nullptr,true)
-        : reader_storage_daily_pending(user_id, "000000000000", batch, 16,true);
-    if (!batch_count) { mode=BOOK_SYNC; due=millis(); say("正在备份主书架进度和书签…"); return nullptr; }
+        : reader_storage_daily_pending(user_id, "000000000000", batch, 16,true,pending_only);
+    if (!batch_count) { mode=BOOK_SYNC; due=millis(); say("正在备份书籍时长、进度和书签…"); return nullptr; }
     cJSON* root = cJSON_CreateObject();
     cJSON* rows = root ? cJSON_AddArrayToObject(root, "records") : nullptr;
     bool ok = rows && cJSON_AddNumberToObject(root, "schema_version", 2) && cJSON_AddStringToObject(root,"source_id",source_id);
@@ -344,7 +422,53 @@ void complete_book_scan(){
         }
         return;
     }
-    sync_succeeded=true;step_done(download_only?"下载完成":"阅读记录、进度和书签上传完成");
+    if (download_only) {
+        sync_succeeded = true;
+        step_done("下载完成");
+        return;
+    }
+    status_cursor = 0;
+    mode = BOOK_STATUS;
+    due = millis();
+    say("检查待看、书架、完成的书籍状态…");
+}
+char* book_status_body() {
+    if (!status_batch)
+        status_batch = static_cast<ReaderBookStatusUpdate*>(ps_malloc(BOOK_STATUS_BATCH_SIZE * sizeof(*status_batch)));
+    if (!status_batch || !reader_storage_pending_book_statuses(user_id, status_batch,
+            BOOK_STATUS_BATCH_SIZE, status_cursor, status_count)) {
+        finish("书籍状态未能读取，待下次同步");
+        return nullptr;
+    }
+    if (!status_count) {
+        sync_succeeded = true;
+        step_done("阅读记录、进度、书签和书籍状态上传完成");
+        return nullptr;
+    }
+    constexpr const char* locations[] = {"inbox", "shelf", "finished"};
+    cJSON* root = cJSON_CreateObject();
+    cJSON* rows = root && cJSON_AddStringToObject(root, "source_id", source_id)
+        ? cJSON_AddArrayToObject(root, "books") : nullptr;
+    bool ok = rows;
+    for (size_t i = 0; ok && i < status_count; ++i) {
+        const auto& book = status_batch[i];
+        char title[sizeof(book.title)];
+        const size_t length = reader_cloud_utf8_prefix(book.title, strlen(book.title));
+        memcpy(title, book.title, length);
+        title[length] = 0;
+        cJSON* row = cJSON_CreateObject();
+        ok = row && cJSON_AddItemToArray(rows, row) &&
+            cJSON_AddStringToObject(row, "book_id", book.book_id) &&
+            cJSON_AddStringToObject(row, "title", title) &&
+            cJSON_AddStringToObject(row, "status", locations[static_cast<size_t>(book.status.location)]) &&
+            cJSON_AddNumberToObject(row, "revision", book.status.revision) &&
+            cJSON_AddNumberToObject(row, "status_changed_at", book.status.changed_at);
+    }
+    char* body = ok ? cJSON_PrintUnformatted(root) : nullptr;
+    cJSON_Delete(root);
+    if (body) say("正在补传未确认的书籍状态…");
+    else finish("无法生成书籍状态同步请求");
+    return body;
 }
 char* books_body(){
     if((manual_sync || download_only || take_cloud) && reader_document_is_open()){
@@ -353,7 +477,9 @@ char* books_body(){
     if(!book_batch)book_batch=(ReaderBookSnapshot*)ps_malloc(sizeof(ReaderBookSnapshot));
     if(!book_batch){finish("内存不足，书籍备份待重试");return nullptr;}
     if(mode==BOOK_SYNC){
-        book_count=(download_only&&!compare_upload)?reader_storage_download_targets(book_batch,1,book_cursor[0]?book_cursor:nullptr):reader_storage_snapshots(book_batch,1,book_cursor[0]?book_cursor:nullptr,pending_only?user_id:0,true);
+        const char* after = book_cursor[0] ? book_cursor : nullptr;
+        book_count = (download_only && !compare_upload) ? reader_storage_download_targets(book_batch, 1, after) :
+            reader_storage_snapshots(book_batch, 1, after, pending_only ? user_id : 0, true, pending_only);
         if(!book_count){complete_book_scan();return nullptr;}
         if(!full_preflight&&manual_sync&&!compare_upload){
             if(!remember_full_version(book_batch[0].book_id,0)){finish("结果列表内存不足");return nullptr;}
@@ -381,6 +507,8 @@ char* books_body(){
             cJSON_AddNumberToObject(row,"revision",b.revision)&&
             cJSON_AddNumberToObject(row,"local_updated_at",reader_storage_book_updated(b.book_id)>28800?reader_storage_book_updated(b.book_id)-28800:0)&&cJSON_AddNumberToObject(row,"reading_seconds",b.state.reading_seconds)&&
             cJSON_AddNumberToObject(row,"position_offset",b.state.position_offset)&&cJSON_AddNumberToObject(row,"position_flags",b.state.position_flags);
+        const int percent = reader_page_progress_percent(b.page_index, b.total_pages);
+        if (ok && percent >= 0) ok = cJSON_AddNumberToObject(row, "progress_percent", percent);
         cJSON* marks=cJSON_AddArrayToObject(row,"bookmarks");ok=ok&&marks;
         for(int j=0;ok&&j<READER_BOOKMARK_COUNT;++j){cJSON* mark=cJSON_CreateObject();if(!mark){ok=false;break;}cJSON_AddItemToArray(marks,mark);
             ok=cJSON_AddNumberToObject(mark,"offset",b.state.bookmark_offsets[j])&&cJSON_AddNumberToObject(mark,"flags",b.state.bookmark_flags[j]);}
@@ -406,6 +534,15 @@ bool skip_incremental_conflict(int status, const char* error) {
 void error_response(int status, cJSON* json) {
     const char* error = field(json, "error");
     if (skip_incremental_conflict(status, error)) return;
+    if (status == 404 && mode == WORKBENCH_SYNC) {
+        step_done("VP 工作台端点暂不可用");
+        return;
+    }
+    if (status == 404 && mode == BOOK_STATUS) {
+        sync_succeeded = true;
+        step_done("阅读记录已上传，网站暂未启用书籍状态");
+        return;
+    }
     if(!strcmp(error,"cloud_changed")&&mode==BOOK_SEND&&compare_upload&&book_batch){allowed_version=UINT32_MAX;mode=BOOK_CHECK;due=millis();say("云端刚有更新，重新检查…");return;}
     const char* text = "服务暂不可用，请稍后重试";
     if (status < 0) text = "网络或证书连接失败，请检查网络和时间";
@@ -484,7 +621,18 @@ void handle(Job* job) {
     if (job->status != 200 || !json) {
         error_response(job->status, json); cJSON_Delete(json); return;
     }
-    if(mode==BOOK_CHECK){
+    if (mode == WORKBENCH_SYNC) {
+        if (workbench_accept(json)) step_done("VP 工作台已同步");
+        else finish("VP 工作台数据未能保存");
+    } else if (mode == BOOK_STATUS) {
+        const cJSON* accepted = cJSON_GetObjectItemCaseSensitive(json, "accepted");
+        bool saved = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(json, "ok")) &&
+            cJSON_IsNumber(accepted) && accepted->valuedouble == status_count;
+        for (size_t i = 0; saved && i < status_count; ++i)
+            saved = reader_storage_ack_book_status(user_id, status_batch[i]);
+        if (!saved) finish("书籍状态同步未确认，待下次同步");
+        else due = millis();
+    } else if(mode==BOOK_CHECK){
         const cJSON* v=cJSON_GetObjectItemCaseSensitive(json,"version");
         if(!cJSON_IsNumber(v)||v->valuedouble<0||v->valuedouble>UINT32_MAX||v->valuedouble!=(uint32_t)v->valuedouble){finish("云端版本无效");cJSON_Delete(json);return;}
         remote_version=(uint32_t)v->valuedouble;uint32_t seen=0;
@@ -539,13 +687,17 @@ void handle(Job* job) {
                     valid=cJSON_IsNumber(m)&&m->valuedouble==m->valueint&&m->valueint>=0&&m->valueint<1440&&cJSON_IsBool(e);
                     if(valid){entries[i]={(uint16_t)m->valueint,(bool)cJSON_IsTrue(e)};
                       const cJSON* days=cJSON_GetObjectItemCaseSensitive(item,"weekdays"),*once=cJSON_GetObjectItemCaseSensitive(item,"once_day");
+                      const cJSON* cover=cJSON_GetObjectItemCaseSensitive(item,"cover_id");
                       if(days){valid=cJSON_IsNumber(days)&&days->valuedouble==days->valueint&&days->valueint>=0&&days->valueint<=127;if(valid)entries[i].weekdays=days->valueint;}
                       if(once){valid=valid&&cJSON_IsNumber(once)&&once->valuedouble==once->valueint&&once->valueint>=0&&once->valueint<=84005;if(valid)entries[i].once_day=once->valueint;}
+                      if(cover){valid=valid&&cJSON_IsNumber(cover)&&cover->valuedouble==cover->valueint&&cover->valueint>=0&&cover->valueint<=READER_ALARM_COVER_MAX;if(valid)entries[i].cover_id=cover->valueint;}
                       valid=valid&&(entries[i].weekdays||entries[i].once_day);
                     }
                 }
             }else{count=1;entries[0]={(uint16_t)minutes->valueint,true};}
             if(!valid||!reader_alarm_save_many((uint32_t)rev->valuedouble,cJSON_IsTrue(enabled),entries,count,token)){finish("闹钟校验或保存失败");cJSON_Delete(json);return;}
+            for (size_t i = 0; i < count; ++i)
+                if (entries[i].cover_id) pending_alarm_covers |= 1U << entries[i].cover_id;
             say("闹钟已缓存，确认云端版本");
             if(!reader_alarm_uses_local())sysmode_alarm_reconfigure();
             alarm_revision=(uint32_t)rev->valuedouble;
@@ -578,13 +730,14 @@ void handle(Job* job) {
             say("校验并保存到 SD 卡…");
             cover_result[0] = 0;
             const bool saved = boot_cover_accept(json, token, cover_width, cover_height,
-                                                 cover_result, sizeof(cover_result),alarm_cover_sync);
+                                                 cover_result, sizeof(cover_result),alarm_cover_sync,alarm_cover_id);
             cJSON* ack = cJSON_CreateObject();
             const cJSON* rev = cJSON_GetObjectItemCaseSensitive(json, "revision");
             bool ok = ack && cJSON_IsNumber(rev) &&
                 cJSON_AddNumberToObject(ack, "revision", rev->valuedouble) &&
                 cJSON_AddStringToObject(ack, "binding_id", field(json, "binding_id")) &&
                 cJSON_AddStringToObject(ack, "checksum", field(json, "checksum"))&&cJSON_AddStringToObject(ack,"purpose",alarm_cover_sync?"alarm":"boot");
+            if (ok && alarm_cover_id) ok = cJSON_AddNumberToObject(ack, "cover_id", alarm_cover_id);
             if (ok && !saved) ok = cJSON_AddStringToObject(ack, "error", cover_result);
             char* body = ok ? cJSON_PrintUnformatted(ack) : nullptr;
             cJSON_Delete(ack);
@@ -654,7 +807,7 @@ void handle(Job* job) {
                 mode = (download_only||full_preflight)?BOOK_SYNC:SYNC;
                 say(download_only?"下载并覆盖待看、书架、完成记录":
                     manual_sync&&!incremental_mode?"上传待看、书架、完成的记录":
-                    compare_upload?"对比书架记录":"上传尚未上传的书架记录");
+                    compare_upload?"对比书架记录":"补传书架和已完成书籍的记录");
                 due = millis();
                 say("正在同步阅读记录…");
             } else finish(saved ? "绑定有效" : "绑定成功，账号显示保存失败；可重新检查");
@@ -662,7 +815,7 @@ void handle(Job* job) {
     } else if (!strcmp(field(json, "state"), "pending")) {
         if (mode == START) {
             const char* url = field(json, "qr_url");
-            const String prefix = String(ORIGIN) + "/reader/bind?";
+            const String prefix = String(kReaderCloudOrigin) + "/reader/bind?";
             const cJSON* ttl = cJSON_GetObjectItemCaseSensitive(json, "expires_in");
             if (strncmp(url, prefix.c_str(), prefix.length()) || strlen(url) >= sizeof(qr_url) ||
                 !cJSON_IsNumber(ttl) || ttl->valueint <= 0) {
@@ -680,19 +833,33 @@ void handle(Job* job) {
 }
 void step_done(const char* text){
  say(text);
+ if ((mode == COVER_SYNC || mode == COVER_ACK) && alarm_cover_sync && pending_alarm_covers) {
+    for (unsigned id = 1; id <= READER_ALARM_COVER_MAX; ++id) {
+        if (!(pending_alarm_covers & (1U << id))) continue;
+        pending_alarm_covers &= ~(1U << id);
+        alarm_cover_id = id;
+        mode = COVER_SYNC;
+        due = millis();
+        return;
+    }
+ }
  if(all_sync_stage==1){all_sync_stage=2;mode=ALARM_SYNC;due=millis();say("同步闹钟配置");return;}
- if(all_sync_stage==2){all_sync_stage=3;alarm_cover_sync=false;mode=COVER_SYNC;due=millis();say("同步开机封面");return;}
+ if(all_sync_stage==2){all_sync_stage=3;alarm_cover_sync=false;alarm_cover_id=0;mode=COVER_SYNC;due=millis();say("同步开机封面");return;}
+ if ((mode == COVER_SYNC || mode == COVER_ACK) && boot_cover_has_workbench_layers()) {
+    mode = WORKBENCH_SYNC; due = millis(); say("同步 VP 工作台"); return;
+ }
  if(all_sync_stage==3)finish("一键同步完成");else finish(nullptr);
 }
 
 }
 
 void reader_cloud_init() {
+    if (ready) return;
     uint8_t mac[6] = {};
     esp_efuse_mac_get_default(mac);
     for (size_t i = 0; i < 6; ++i) snprintf(device_id + 2 * i, 3, "%02X", mac[i]);
     ready = prefs.begin("reader_cloud", false);
-    results = xQueueCreate(1, sizeof(Job*));
+    if (!results) results = xQueueCreate(1, sizeof(Job*));
     if (ready) {
         offline = prefs.getBool("offline", false);
         prefs.getString("token", token, sizeof(token));
@@ -703,6 +870,7 @@ void reader_cloud_init() {
     }
     if (!bound) snprintf(account, sizeof(account), "未登录（扫码绑定）");
 }
+bool reader_cloud_configured() { return kReaderCloudOrigin[0] != '\0'; }
 bool reader_cloud_offline() { return offline; }
 bool reader_cloud_set_offline(bool enabled) {
     if (enabled == offline) return true;
@@ -711,6 +879,7 @@ bool reader_cloud_set_offline(bool enabled) {
     offline = enabled;
     if (offline) {
         automatic_pending = false;
+        workbench_pending = false;
         conflict_pending = batch_conflict = false;
         report_ready = false;
         cover_log.clear();
@@ -732,6 +901,11 @@ void reader_cloud_poll() {
         free(done);
     }
     if (mode == IDLE) {
+        if (cover_workbench_wait) return;
+        if (workbench_pending) {
+            workbench_pending = false;
+            if (bound && !blocked && local_network::can_use_saved_station() && begin(WORKBENCH_SYNC)) return;
+        }
         if (automatic_pending) {
             automatic_pending = false;
             if (app_settings_sync_enabled()&&!conflict_pending) reader_cloud_sync(false);
@@ -741,7 +915,7 @@ void reader_cloud_poll() {
     power_note_activity();
     if (inflight) return;
     if (cancelled) { finish(nullptr); return; }
-    if ((mode == SYNC || mode == SYNC_CHECK) && !manual_sync && !app_settings_sync_enabled()) {
+    if ((mode == SYNC || mode == SYNC_CHECK || mode == BOOK_STATUS) && !manual_sync && !app_settings_sync_enabled()) {
         finish("自动同步已关闭"); return;
     }
     if (mode == PAIR && static_cast<int32_t>(millis() - expires) >= 0) {
@@ -753,7 +927,8 @@ void reader_cloud_poll() {
     }
     connect_started = millis();
     network_time_poll();
-    if (network_time_pending()) {
+    if (network_time_pending() &&
+        !(mode == WORKBENCH_SYNC && cover_workbench_wait && sysmode_rtc_timestamp() >= 1577836800ULL)) {
         if (mode != COVER_SYNC && mode != PAIR && strcmp(message, "正在校准网络时间…")) say("正在校准网络时间…");
         return;
     }
@@ -763,7 +938,8 @@ void reader_cloud_poll() {
         say(network_time_succeeded() ? "校准完成" : "校准失败，沿用本机时间");
         cJSON* body = cJSON_CreateObject();
         const bool ok = body && cJSON_AddNumberToObject(body, "width", cover_width) &&
-            cJSON_AddNumberToObject(body, "height", cover_height)&&cJSON_AddNumberToObject(body,"known_revision",boot_cover_cached_revision(token,cover_width,cover_height,alarm_cover_sync))&&cJSON_AddStringToObject(body,"purpose",alarm_cover_sync?"alarm":"boot");
+            cJSON_AddNumberToObject(body, "height", cover_height)&&cJSON_AddNumberToObject(body,"known_revision",boot_cover_cached_revision(token,cover_width,cover_height,alarm_cover_sync,alarm_cover_id))&&cJSON_AddStringToObject(body,"purpose",alarm_cover_sync?"alarm":"boot")&&
+            (!alarm_cover_id || cJSON_AddNumberToObject(body, "cover_id", alarm_cover_id));
         char* payload = ok ? cJSON_PrintUnformatted(body) : nullptr;
         cJSON_Delete(body);
         if (!payload) { finish("无法生成封面同步请求"); return; }
@@ -780,9 +956,13 @@ void reader_cloud_poll() {
         if (!payload) { finish("无法生成绑定请求"); return; }
         say("申请账号绑定二维码…");
         launch("bind/start", payload);
+    } else if (mode == WORKBENCH_SYNC) {
+        launch("workbench-cover", nullptr);
     } else if(mode==ALARM_SYNC){say("检查并下载闹钟配置");launch("alarm/sync",nullptr);
     } else if(mode==BOOK_CHECK){char path[80];snprintf(path,sizeof(path),"reading/state?book_id=%s&position_format=offsets",book_batch[0].book_id);launch(path,nullptr);
     } else if(mode==BOOK_SYNC||mode==BOOK_SEND){if(char* body=books_body())launch("reading/books",body);
+    } else if (mode == BOOK_STATUS) {
+        if (char* body = book_status_body()) launch("reading/book-status", body);
     } else if (mode == SYNC) {
         if (char* body = sync_body()) launch("reading/sync", body);
     } else if (mode == UNBIND) {
@@ -804,6 +984,7 @@ bool reader_cloud_unbind() {
     return begin(UNBIND);
 }
 bool reader_cloud_start_binding() {
+    if (!reader_cloud_configured()) { say("未配置云端服务"); return false; }
     if (offline_blocks_request()) return false;
     if (mode != IDLE || inflight) return false;
     return ensure_token() && begin(START);
@@ -815,6 +996,10 @@ void reader_cloud_cancel_binding() {
     }
 }
 bool reader_cloud_sync(bool manual,bool full) {
+    if (!reader_cloud_configured()) {
+        if (manual) say("未配置云端服务");
+        return false;
+    }
     if (offline) {
         if (manual) offline_blocks_request();
         return false;
@@ -832,7 +1017,7 @@ bool reader_cloud_sync(bool manual,bool full) {
     manual_sync = manual;incremental_mode=!manual||!full; uploaded = 0; sync_succeeded = false;
     full_cursor_valid = false;book_cursor[0]=0;
     if(!prepare_source()){say("TF卡记录来源无法读取，请检查卡片");return false;}
-    if(!reader_storage_refresh_primary_shelf(manual&&full,!manual)){say("无法读取书架索引，请检查TF卡");return false;}
+    if(!reader_storage_refresh_primary_shelf(manual&&full,!manual,true)){say("无法读取书籍索引，请检查TF卡");return false;}
     // Refresh the firmware tag even when there are no reading records to send.
     return begin(SYNC_CHECK);
 }
@@ -852,15 +1037,61 @@ bool reader_cloud_sync_cover(int width, int height) {
 }
 ReaderCoverLog& reader_cloud_cover_log() { return cover_log; }
 
-void reader_cloud_book_closed(bool primary) {
-    if(!offline && primary && app_settings_sync_enabled()) automatic_pending = true;
+bool reader_cloud_sync_workbench() {
+    if (offline_blocks_request()) return false;
+    if (!bound || blocked) { say("请先绑定有效的 VP 账号"); return false; }
+    return begin(WORKBENCH_SYNC);
+}
+
+void reader_cloud_queue_workbench() {
+    if (!offline && bound && !blocked && mode != WORKBENCH_SYNC) workbench_pending = true;
+}
+
+void reader_cloud_refresh_workbench_for_cover() {
+    reader_cloud_init();
+    if (offline || !bound || blocked) return;
+    local_network::init();
+    if (!local_network::can_use_saved_station()) return;
+    workbench_pending = false;
+    const bool started = mode == IDLE && begin(WORKBENCH_SYNC);
+    if (mode != WORKBENCH_SYNC || cancelled) return;
+    const uint32_t start = millis();
+    cover_workbench_wait = true;
+    while (mode == WORKBENCH_SYNC && millis() - start < COVER_WORKBENCH_WAIT_MS) {
+        reader_cloud_poll();
+        t2_btn_capture_poll();
+        if (t2_btn_capture_pending()) break;
+        if (mode == WORKBENCH_SYNC) delay(20);
+    }
+    cover_workbench_wait = false;
+    if (started && mode == WORKBENCH_SYNC) {
+        if (inflight) cancelled = true;
+        else finish("VP 工作台暂不可用");
+    }
+}
+
+const ReaderWorkbenchSnapshot* reader_cloud_workbench() {
+    uint8_t binding[32];
+    if (!workbench_binding(binding)) return nullptr;
+    if (!workbench_cache) {
+        workbench_cache = static_cast<ReaderWorkbenchSnapshot*>(ps_malloc(sizeof(*workbench_cache)));
+        if (!workbench_cache) return nullptr;
+        *workbench_cache = {};
+        reader_storage_workbench_cache(*workbench_cache, false);
+    }
+    return workbench_cache->generated_at && !memcmp(workbench_cache->binding, binding, sizeof(binding))
+        ? workbench_cache : nullptr;
+}
+
+void reader_cloud_queue_reading_sync(bool primary) {
+    if(!offline && primary && app_settings_sync_enabled() && reader_cloud_configured()) automatic_pending = true;
 }
 bool reader_cloud_pending() { return reader_cloud_busy() || automatic_pending; }
 bool reader_cloud_busy() { return mode != IDLE || inflight; }
 bool reader_cloud_bound() { return bound; }
 uint32_t reader_cloud_revision() { return revision; }
 const char* reader_cloud_device_id() { return device_id; }
-const char* reader_cloud_account() { return account; }
+const char* reader_cloud_account() { return reader_cloud_configured() ? account : "未配置云端服务"; }
 const char* reader_cloud_message() { return message; }
 const char* reader_cloud_qr_url() { return qr_url; }
 
@@ -895,9 +1126,13 @@ uint32_t reader_cloud_user_id(){return user_id;}
 bool reader_cloud_has_local_changes(){
  if(!user_id)return false;
  if(reader_cloud_busy())return true;
- if(!reader_storage_refresh_primary_shelf())return true;
+ if(!reader_storage_refresh_primary_shelf(false,true,true))return true;
  ReaderDailyRecord daily;ReaderBookSnapshot book;
- return reader_storage_daily_pending(user_id,"000000000000",&daily,1,true)>0||reader_storage_snapshots(&book,1,nullptr,user_id,true)>0;
+ if (reader_storage_daily_pending(user_id,"000000000000",&daily,1,true,true)>0||
+     reader_storage_snapshots(&book,1,nullptr,user_id,true,true)>0) return true;
+ ReaderBookStatusUpdate status;
+ size_t cursor = 0, count = 0;
+ return !reader_storage_pending_book_statuses(user_id, &status, 1, cursor, count) || count > 0;
 }
 
 bool reader_cloud_download(){

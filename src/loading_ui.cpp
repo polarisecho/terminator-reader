@@ -55,8 +55,7 @@ void draw_long_page(LoadingUiKind kind, const char* requested_name) {
     const int cx = width / 2;
     const int cy = height / 2;
 
-    // First draw an ink mask. Its pixels are then contrasted with the last
-    // physically displayed page, which survives framebuffer mode switches.
+    // Draw an ink mask, then contrast it against the last displayed page.
     disp.begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
 
     const int ring_radius = ui.px(600);
@@ -98,8 +97,8 @@ void draw_long_page(LoadingUiKind kind, const char* requested_name) {
                              disp.currentBuffer(), width, height);
     }
 
-    // Dark underlying pixels receive white ink; light ones receive black.
-    // Ring interiors and all whitespace remain transparent.
+    // Footer-only tracking uses a white outline. Other screens can contrast
+    // individual ink pixels against the full brightness map.
     disp.apply1bppContrastMask();
     const int rotation = disp.getRotation();
     disp.partialUpdate(false, 0,

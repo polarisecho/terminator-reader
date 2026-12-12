@@ -41,6 +41,10 @@ static ReaderAlarmConfig cloud={};
 static bool five_minute_test = false;
 ReaderAlarmConfig reader_alarm_config(){return cloud;}
 bool reader_alarm_test_enabled(){return five_minute_test;}
+unsigned workbench_cover_checked = 0;
+int workbench_refreshes = 0;
+bool boot_cover_alarm_has_workbench(unsigned id){workbench_cover_checked = id;return id == 3;}
+void reader_cloud_queue_workbench(){++workbench_refreshes;}
 #include "alarm.inc"
 int main(){
     wall=7*3600+2*60+30;regs[1]=5;
@@ -85,10 +89,11 @@ int main(){
     cloud={3,420,true,true,1,{{420,true,1,0}}};
     wall=monday*86400+8*3600;assert(reader_alarm_next(cloud,wall)==(monday+7)*86400+420*60);
     assert(reader_alarm_matches_at(cloud,monday*86400+420*60));assert(!reader_alarm_matches_at(cloud,(monday+1)*86400+420*60));
-    cloud.alarms[0]={420,true,0,(uint32_t)(monday+2)};
+    cloud.alarms[0]={420,true,0,(uint32_t)(monday+2),3};
     assert(reader_alarm_next(cloud,wall)==(monday+2)*86400+420*60);
     assert(reader_alarm_next(cloud,(monday+2)*86400+420*60)==0);
     assert(reader_alarm_matches_at(cloud,(monday+2)*86400+420*60));
+    assert(reader_alarm_matching_cover(cloud,(monday+2)*86400+420*60)==3);
     assert(!reader_alarm_matches_at(cloud,(monday+3)*86400+420*60));
     assert(reader_alarm_day_of_month(monday)==2);
     // PCF8563 has no month comparator. An early monthly match must re-arm silently.
@@ -119,6 +124,10 @@ int main(){
     five_minute_test = false;
     cloud = {};
     assert(schedule_refresh_alarm() && !(regs[1] & PCF8563_AIE));
+    cloud={1,420,true,true,1,{{420,true,127,0,3}}};
+    wall=monday*86400+420*60;clock_ms+=400;regs[1]|=PCF8563_AF;regs[9]=0;regs[10]=7;
+    g_alarm_boot=false;g_sd_ready=true;sysmode_alarm_poll();
+    assert(g_alarm_cover_id==3&&workbench_cover_checked==3&&workbench_refreshes==1);
     puts("five-minute alarm test: aligned wake, midnight, normal alarm priority and disabling passed");
     puts("weekly/once alarms: weekday skip, exact date, expiration, silent monthly checkpoint passed");
     puts("multiple alarms: next enabled time, disabled entries, midnight wrap passed");

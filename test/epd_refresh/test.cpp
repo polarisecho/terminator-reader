@@ -44,6 +44,7 @@ static void* heap_caps_aligned_alloc(size_t align, size_t size, int) {
     assert(align == 16);
     return checked_malloc(size);
 }
+static void* heap_caps_malloc(size_t size, int) { return checked_malloc(size); }
 
 using gpio_num_t = int;
 using esp_err_t = int;
@@ -137,6 +138,10 @@ static FASTEPDSTATE make_state(int width, int flags, int height = 7) {
     s.iFullPasses = 5;
     assert(bbepSetPanelSize(&s, width, height, flags, -1000) == BBEP_SUCCESS);
     s.pVisibleBW = static_cast<uint8_t*>(checked_malloc(width / 8 * height));
+    s.visiblePitch = width / 8;
+    s.visibleHeight = height;
+    s.visibleKnownRightByte = width / 8;
+    s.visibleKnownBottom = height;
     memset(s.pVisibleBW, 0x69, width / 8 * height);
     return s;
 }
@@ -439,6 +444,78 @@ static void arena_and_skip_checks() {
     }
 }
 struct TestDisplay : FASTEPD { FASTEPDSTATE& state() { return _state; } };
+
+static void cropped_footer_checks() {
+    TestDisplay display;
+    auto& s = display.state();
+    s = make_state(160, 0, 144);
+    const int pitch = s.native_width / 8;
+    for (int rotation : {0, 90, 180, 270}) {
+        s.rotation = rotation;
+        assert(display.enableVisibleTracking());
+        bbepClearVisible(&s, 0);
+        assert(display.enableVisibleTracking(112));
+        const bool sideways = rotation == 90 || rotation == 270;
+        assert(s.visiblePitch == (sideways ? 14 : pitch));
+        assert(s.visibleHeight == (sideways ? 144 : 112));
+        assert(s.visibleLeftByte == (rotation == 90 ? 6 : 0));
+        assert(s.visibleTop == (rotation == 0 ? 32 : 0));
+        assert(allocations.at(s.pVisibleBW).size == (size_t)s.visiblePitch * s.visibleHeight);
+        const int left = s.visibleLeftByte * 8, top = s.visibleTop;
+        uint8_t copy = 0;
+        assert(display.copyVisibleRegion(&copy, left + 1, top, 5, 1) && copy == 0x07);
+        s.visibleKnownRightByte = s.visibleKnownBottom = 0;
+        assert(!display.copyVisibleRegion(&copy, left + 1, top, 5, 1));
+        s.mode = BB_MODE_4BPP;
+        memset(s.pCurrent, 0xff, s.native_width * s.native_height / 2);
+        s.pCurrent[(top * s.native_width + left) / 2] = 0xf0;
+        bbepRememberVisible(&s, left, top, left + 7, top);
+        assert(!display.copyVisibleRegion(&copy, left + 1, top, 5, 1));
+        bbepRememberVisible(&s, 0, 0, s.native_width - 1, s.native_height - 1);
+        assert(display.copyVisibleRegion(&copy, left + 1, top, 5, 1) && copy == 0x7f);
+        assert(!display.copyVisibleRegion(&copy, left + s.visiblePitch * 8 - 3, top, 5, 1));
+        const uint8_t white = 0xff, first_pixel = 0x80;
+        reset_io();
+        assert(bbepPartialUpdateRegion(&s, &white, left + 1, top, 8, 1, false, &first_pixel)
+            == BBEP_SUCCESS);
+        assert(display.copyVisibleRegion(&copy, left + 1, top, 5, 1) && copy == 0xff);
+        s.mode = BB_MODE_1BPP;
+        memset(s.pCurrent, 0xff, pitch * s.native_height);
+        memset(s.pPrevious, 0xff, pitch * s.native_height);
+        s.pCurrent[top * pitch + s.visibleLeftByte] = 0x7f;
+        reset_io();
+        assert(bbepPartialUpdate(&s, false, top, top) == BBEP_SUCCESS);
+        assert(display.copyVisibleRegion(&copy, left, top, 8, 1) && copy == 0x7f);
+        const auto* cropped = s.pVisibleBW;
+        fail_after = 0;
+        assert(!display.enableVisibleTracking() && s.pVisibleBW == cropped);
+        fail_after = -1;
+        assert(display.enableVisibleTracking() && s.visiblePitch == pitch);
+        assert(display.copyVisibleRegion(&copy, left, top, 8, 1) && copy == 0x7f);
+        assert(!display.copyVisibleRegion(&copy,
+            rotation == 90 ? 0 : (rotation == 270 ? 152 : left),
+            rotation == 0 ? 0 : (rotation == 180 ? 143 : top), 8, 1));
+        check_guards();
+    }
+    // A black ink pixel and its 2px white halo leave the rest of the old frame idle.
+    assert(display.enableVisibleTracking(112));
+    memset(s.pCurrent, 0xff, pitch * s.native_height);
+    s.pCurrent[40 * pitch + 3] = 0x7f; // Ink at x=24, crossing the byte boundary.
+    display.apply1bppContrastMask();
+    for (int y = 37; y <= 43; ++y) for (int x = 21; x <= 27; ++x) {
+        const bool black = x == 24 && y == 40;
+        const bool white = !black && abs(x - 24) <= 2 && abs(y - 40) <= 2;
+        assert(mono(s.pCurrent, pitch, x, y) == !black);
+        assert(mono(s.pPrevious, pitch, x, y) == !white);
+    }
+    assert(display.enableVisibleTracking());
+    bbepClearVisible(&s, 0);
+    memset(s.pCurrent, 0xff, pitch * s.native_height);
+    s.pCurrent[40 * pitch + 3] = 0x7f;
+    display.apply1bppContrastMask();
+    assert(s.pPrevious[40 * pitch + 3] == 0x7f && s.pCurrent[40 * pitch + 3] == 0xff);
+    release(s);
+}
 namespace focus_test {
 enum Focus {FOCUS_BOOK,FOCUS_BACK,FOCUS_TAB};
 static TestDisplay display;
@@ -514,6 +591,29 @@ static void check() {
     puts("PASS: all three tabs, white/black focus and underline erasure halos, no halo on appearance, four rotations");
 }
 }
+static void clear_waveform_checks(int mode, int dark, int light, int cycles, int prewhite = 0) {
+    auto s = make_state(24, 0);
+    s.mode = BB_MODE_4BPP;
+    fill_pattern(s);
+    const std::vector<uint8_t> original(s.pCurrent, s.pCurrent + s.native_width * s.native_height / 2);
+    reset_io();
+    assert(bbepFullUpdate(&s, mode, false, nullptr) == BBEP_SUCCESS);
+    assert(std::equal(original.begin(), original.end(), s.pCurrent));
+
+    const int cycle_passes = dark + light;
+    const int clear_passes = prewhite + cycle_passes * cycles;
+    const int image_passes = s.panelDef.iMatrixSize / 16;
+    assert(frames.size() == static_cast<size_t>(clear_passes + image_passes + 2));
+    for (int pass = 0; pass <= clear_passes; ++pass) {
+        int expected = 0;
+        if (pass < clear_passes)
+            expected = pass >= prewhite && (pass - prewhite) % cycle_passes < dark ? 1 : 2;
+        for (const auto& row : frames[pass])
+            for (int x = 0; x < s.native_width; ++x) assert(code(row, x) == expected);
+    }
+    release(s);
+}
+
 static void split_clear_checks() {
     TestDisplay display;
     auto& s=display.state(); s=make_state(2760,0); s.mode=BB_MODE_4BPP;
@@ -561,7 +661,7 @@ struct Display {
 using FASTEPD = Display;
 static int g_cur_page, g_pre_rendered_page=-1;
 static unsigned long g_last_turn_ms;
-static bool g_footer_show_rtc, g_skip_pre_render_once=true, external;
+static bool g_footer_alternate_phase, g_skip_pre_render_once=true, external;
 struct {template<class... T> void printf(const char*,T...) {}} Serial;
 static void loading_ui_begin(){} static void loading_ui_end(){}
 static void loading_ui_take_shown(){} static void t2_btn_capture_begin(){}
@@ -598,7 +698,12 @@ int main() {
             smooth_checks(width,flags,mode,base);
     }
     rectangle_checks(); fault_checks(); allocation_checks(); arena_and_skip_checks();
-    split_clear_checks(); deferred_power_checks(); reader_test::check(); focus_test::check();
+    clear_waveform_checks(CLEAR_FAST, 3, 4, 1);
+    clear_waveform_checks(CLEAR_FAST_PREWHITE, 3, 4, 1, 4);
+    clear_waveform_checks(CLEAR_SLOW, 4, 8, 1);
+    clear_waveform_checks(CLEAR_SLOW_DOUBLE, 4, 8, 2);
+    split_clear_checks(); deferred_power_checks(); cropped_footer_checks();
+    reader_test::check(); focus_test::check();
     puts("PASS: row tails, exact partial bounds, all mirrors, rectangle masks/rotations,");
     puts("      delayed DMA ownership, submission/timeout faults, OOM rollback, split reader clearing");
 }

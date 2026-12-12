@@ -1,3 +1,5 @@
+// Modified by Terminator Reader for local rendering integration.
+
 //
 // bb_epdiy graphics library
 // Copyright (c) 2024 BitBank Software, Inc.

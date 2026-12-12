@@ -28,25 +28,74 @@ def source(name):
     return (ROOT / 'src' / (name + '.cpp')).read_text(encoding='utf-8')
 
 
-# Use the actual shipped glyph bitmaps, including descenders and blank rows.
+def bitmap_metrics(index, data):
+    version, count, height, _ = struct.unpack_from('<4H', index)
+    if version != 0x400:
+        header = 10 if version == 0x300 else 8
+        rows = list(struct.iter_unpack('<HIBBBB', index[header:header + count * 10]))
+        end, = struct.unpack_from('<I', index, header + count * 10)
+        for i, row in enumerate(rows):
+            stop = rows[i + 1][1] if i + 1 < count else end
+            yield row, data[row[1]:stop]
+        return
+
+    page_count, exception_count = struct.unpack_from('<HH', index, 10)
+    group_start = 14 + 512 + page_count * 34
+    offsets = group_start + ((count + 31) // 32) * 10
+    exceptions = offsets + count
+    assert len(index) == exceptions + exception_count * 3
+    offset = 0
+    next_ordinal = 0
+    for page, entry in enumerate(struct.unpack_from('<256H', index, 14)):
+        if entry == 0xffff:
+            continue
+        ordinal, *present = struct.unpack_from('<H32B', index, 14 + 512 + entry * 34)
+        assert ordinal == next_ordinal
+        for low in range(256):
+            if not present[low // 8] & (1 << (low % 8)):
+                continue
+            group, bit = divmod(ordinal, 32)
+            if bit == 0:
+                group_offset, mask, start = struct.unpack_from('<IIH', index, group_start + group * 10)
+                assert offset == group_offset
+            width, dx, advance = height, 0, height
+            if mask & (1 << bit):
+                width, dx, advance = struct.unpack_from('<3B', index, exceptions + start * 3)
+                start += 1
+            size = ((width + 1) // 2) * height
+            yield (page * 256 + low, offset, width, dx, index[offsets + ordinal], advance), data[offset:offset + size]
+            offset += size
+            ordinal += 1
+        next_ordinal = ordinal
+    assert next_ordinal == count and offset == len(data)
+
+
+# Use the actual SD and Flash bitmaps, including descenders and blank rows.
+image = (ROOT / 'tmp/ui_assets.bin').read_bytes()
+magic, length, count, _ = struct.unpack_from('<8sIII', image)
+assert magic == b'TUIAS01\x00' and length == len(image)
+assets = {}
+for i in range(count):
+    name, start, length = struct.unpack_from('<16sII', image, 20 + i * 24)
+    assets[name.rstrip(b'\0').decode('ascii')] = image[start:start + length]
 fixtures = []
+texts = ('SHIFT', 'saving', '闹钟：07:05', '4.1V', '07:06', *sorted(set('SHIFTsaving闹钟：07:054.1V6')))
+needed = set(map(ord, ''.join(texts)))
 for size in (40, 60, 80, 100):
     prefix = ROOT / 'tool/SD_MIN/font' / f'default_font_{size}'
     index = prefix.with_suffix('.fdx').read_bytes()
     data = prefix.with_suffix('.fnt').read_bytes()
-    ver, count, height, bpp = struct.unpack_from('<4H', index)
-    header = 10 if ver == 0x300 else 8
-    entries = [struct.unpack_from('<HIBBBB', index, header + i * 10) for i in range(count)]
-    end = struct.unpack_from('<I', index, header + count * 10)[0]
-    glyphs = {row[0]: (row, (entries[i+1][1] if i+1 < count else end)) for i, row in enumerate(entries)}
-    for text in ('SHIFT', 'saving', '闹钟：07:05', '4.1V', '07:06', *sorted(set('SHIFTsaving闹钟：07:054.1V6'))):
+    glyphs = {row[0]: (row, pixels) for row, pixels in bitmap_metrics(index, data) if row[0] in needed}
+    glyphs.update({row[0]: (row, pixels) for row, pixels in bitmap_metrics(
+        assets[f'ascii{size}.fdx'], assets[f'ascii{size}.fnt']) if row[0] in needed})
+    for text in texts:
         points, pen = [], 0
         for char in text:
-            (cp, offset, width, dx, dy, advance), stop = glyphs[ord(char)]
+            (_, _, width, dx, dy, advance), pixels = glyphs[ord(char)]
             pitch = (width + 1) // 2
-            for y in range((stop - offset) // pitch):
+            for y in range(len(pixels) // pitch):
                 for x in range(width):
-                    byte = data[offset + y * pitch + x // 2]
+                    byte = pixels[y * pitch + x // 2]
                     pixel = (byte & 15) if x & 1 else (byte >> 4)
                     if pixel <= 5:
                         points.append(f'{{{pen+dx+x},{dy+y}}}')
@@ -56,9 +105,13 @@ for size in (40, 60, 80, 100):
 with tempfile.TemporaryDirectory(prefix='reader-buffers-') as directory:
     temp = Path(directory)
     (temp / 'page_buffer.inc').write_text(re.sub(r'^#include[^\n]*', '', source('reader_page_buffer'), flags=re.M), encoding='utf-8')
+    (temp / 'current_frame_policy.inc').write_text('\n'.join(
+        function(source('reader_document'), name) for name in
+        ('set_visible_tracking', 'reserve_current_frame', 'reader_document_set_reading_screen',
+         'reader_document_release_current_frame')), encoding='utf-8')
     bodies = [function(source('app_reader'), 'app_refresh_reading_page')]
     bodies += [function(source('app_reader_txt'), n) for n in
-              ('pre_render_should_abort', 'pre_render_next_page', 'turn_page',
+              ('format_footer_center', 'pre_render_should_abort', 'pre_render_next_page', 'turn_page',
                'reader_txt_next_page', 'reader_txt_show_current',
                'reader_txt_pre_render', 'reader_txt_move_pages')]
     bodies += [function(source('app_reader'), n) for n in

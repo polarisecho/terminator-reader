@@ -114,6 +114,16 @@ static void large_exact(int sw, int sh, int dw, int dh, bool white = false,
 }
 int main() {
   exact_division();
+  {
+    const uint8_t alternating[] = {0, 255, 0, 255, 0, 255, 0};
+    Result identity; identity.width = 7;
+    GrayResampler r{};
+    r.sw = r.dw = 7; r.sh = r.dh = 1;
+    r.emit = collect; r.user = &identity;
+    r.push(0, alternating);
+    assert(identity.lines == 1);
+    assert(identity.pixels == std::vector<uint8_t>(alternating, alternating + 7));
+  }
   for (int sw = 1; sw <= 9; ++sw) for (int sh = 1; sh <= 9; ++sh)
     for (int dw = 1; dw <= 12; ++dw) for (int dh = 1; dh <= 12; ++dh) {
       check(sw, sh, dw, dh);

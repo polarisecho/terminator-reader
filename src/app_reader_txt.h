@@ -28,7 +28,14 @@ struct ReaderTextStyleSpan {
     uint32_t start_offset;
     uint32_t end_offset;
     uint8_t font_id;
-    uint8_t reserved[3];
+    uint8_t flags;
+    uint16_t vector_px;
+};
+
+enum : uint8_t {
+    READER_SIZE_HEADING = 1,
+    READER_SIZE_SUPER = 2,
+    READER_SIZE_SUB = 4,
 };
 
 enum : uint8_t {
@@ -54,6 +61,7 @@ struct ReaderTextDecorationSpan {
 // Spans are owned by the document backend and must remain valid while the TXT
 // paginator is open. Passing nullptr/0 restores body-only layout.
 void reader_txt_set_style_spans(const ReaderTextStyleSpan* spans, int count);
+bool reader_txt_has_vector_styles();
 void reader_txt_set_decoration_spans(const ReaderTextDecorationSpan* spans,
                                      int count);
 // Appends a chapter title to the footer of the next foreground render only.

@@ -149,7 +149,7 @@ bool reader_alarm_footer_overlay(FASTEPD& display, const char* battery,
     FooterCanvas canvas;
     canvas.logical_w=display.width(); canvas.logical_h=display.height();
     canvas.rotation=display.getRotation(); canvas.inverted=true;
-    const int text_y=canvas.logical_h-102;
+    const int text_y=canvas.logical_h-READER_ALARM_FOOTER_PX;
     const FontIndexHeader* header = utf8font_header();
     const int line_height = utf8font_footer_height(header ? header->glyph_height : 100);
     int x0=0, y0=text_y, x1=canvas.logical_w-1, y1=canvas.logical_h-1;
@@ -161,16 +161,12 @@ bool reader_alarm_footer_overlay(FASTEPD& display, const char* battery,
     if(!canvas.pixels)return false;
     memset(canvas.pixels,0,size);canvas.mask=canvas.pixels+size;memset(canvas.mask,255,size);
     if (!alarm_saved) {
-        const uint8_t* visible=display.visibleBuffer();
-        if(!visible){free(canvas.pixels);return false;}
         alarm_saved=(uint8_t*)ps_malloc(size);
         if(!alarm_saved){free(canvas.pixels);return false;}
-        memset(alarm_saved,255,size);
-        const int native_width=(canvas.rotation==90||canvas.rotation==270)?canvas.logical_h:canvas.logical_w;
-        for(int y=0;y<canvas.h;++y)for(int x=0;x<canvas.w;++x){
-            const int nx=canvas.x+x,ny=canvas.y+y;
-            if(!(visible[ny*(native_width/8)+nx/8]&(0x80>>(nx&7))))
-                alarm_saved[y*((canvas.w+7)/8)+x/8]&=~(0x80>>(x&7));
+        if (!display.copyVisibleRegion(alarm_saved, canvas.x, canvas.y, canvas.w, canvas.h)) {
+            reader_alarm_footer_discard();
+            free(canvas.pixels);
+            return false;
         }
         alarm_x=canvas.x;alarm_y=canvas.y;alarm_w=canvas.w;alarm_h=canvas.h;
     }

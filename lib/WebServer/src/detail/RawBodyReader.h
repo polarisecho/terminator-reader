@@ -1,3 +1,5 @@
+// Added by Terminator Reader on 2026-11-19 for bounded HTTP request-body reads.
+
 #pragma once
 #include <stddef.h>
 #include <stdint.h>

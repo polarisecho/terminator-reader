@@ -62,6 +62,16 @@ static void write_fixture(const std::string& path, uint16_t em) {
 
 static int reader_mode = BB_MODE_4BPP;
 static int get_reader_mode() { return reader_mode; }
+static uint8_t callback_cell[40 * 40];
+static bool callback_called;
+static void plot_reader_cell(int x, int y, uint8_t color) {
+    assert(x >= 0 && x < 40 && y >= 0 && y < 40);
+    if (!callback_called) {
+        callback_called = true;
+        utf8font_trim_glyph_cache();
+    }
+    callback_cell[y * 40 + x] = color;
+}
 
 static void check_reader_fallback(const std::string& directory) {
     const std::string body = directory + "/body", title = directory + "/title";
@@ -95,12 +105,14 @@ static void check_reader_fallback(const std::string& directory) {
             const int logical_h = angle % 180 ? w : h;
             const int bytes = mode == BB_MODE_1BPP ? w * h / 8 : w * h / 2;
             utf8font_set_display_rotation(angle, w, h);
-            std::vector<uint8_t> frame(bytes, 0xff), missing = frame;
+            std::vector<uint8_t> frame(bytes, 0xff), missing = frame, inverted(bytes);
             std::vector<uint8_t> expected = frame;
+            std::vector<uint8_t> expected_inverted(bytes);
             assert(utf8font_draw_glyph_styled_buf(0x20087, 7, 9, frame.data(),
                 logical_w, logical_h, UTF8FONT_STYLE_NORMAL) == 40);
             const uint8_t* cell = vectorfont_reader_glyph(0x20087, 40);
-            assert(cell);
+            assert(cell && utf8font_draw_glyph_inverted_buf(0x20087, 7, 9,
+                inverted.data(), logical_w, logical_h) == 40);
             for (int y = 0; y < 40; ++y) {
                 for (int x = 0; x < 40; ++x) {
                     const uint8_t pair = cell[y * 20 + x / 2];
@@ -111,14 +123,18 @@ static void check_reader_fallback(const std::string& directory) {
                     if (angle == 270) { nx = w - 1 - (y + 9); ny = x + 7; }
                     if (mode == BB_MODE_1BPP) {
                         if (gray <= 5) expected[ny * (w / 8) + nx / 8] &= ~(0x80 >> (nx & 7));
+                        if (gray < 15) expected_inverted[ny * (w / 8) + nx / 8] |= 0x80 >> (nx & 7);
                     } else {
                         uint8_t& out = expected[ny * (w / 2) + nx / 2];
+                        uint8_t& inv = expected_inverted[ny * (w / 2) + nx / 2];
                         if (nx % 2) out = (out & 0xf0) | gray;
                         else out = (out & 0x0f) | (gray << 4);
+                        if (nx % 2) inv = (inv & 0xf0) | (15 - gray);
+                        else inv = (inv & 0x0f) | ((15 - gray) << 4);
                     }
                 }
             }
-            assert(frame == expected && frame != missing);
+            assert(frame == expected && frame != missing && inverted == expected_inverted);
             assert(utf8font_draw_missing_buf(7, 9, missing.data(), logical_w, logical_h) == 40);
             assert(frame != missing);
             frame.assign(bytes, 0xff);
@@ -126,6 +142,15 @@ static void check_reader_fallback(const std::string& directory) {
             assert(frame == missing);
         }
     }
+    const uint8_t* rare = vectorfont_reader_glyph(0x4e02, 40);
+    assert(rare);
+    const std::vector<uint8_t> expected(rare, rare + 40 * 20);
+    memset(callback_cell, 15, sizeof(callback_cell));
+    callback_called = false;
+    assert(utf8font_draw_glyph(0x4e02, 0, 0, plot_reader_cell) == 40 && callback_called);
+    for (int i = 0; i < 40 * 40; ++i)
+        assert(callback_cell[i] == (i % 2 ? expected[i / 2] & 15 : expected[i / 2] >> 4));
+    assert(vectorfont_memory().current_bytes == 0);
     assert(utf8font_select_font(UTF8FONT_HEADING));
     assert(utf8font_measure_text(u8"中\u3401\U00020087") == 202);
     const uint8_t* cached = vectorfont_reader_glyph(0x3401, 100);
@@ -142,7 +167,7 @@ static void check_reader_fallback(const std::string& directory) {
     assert(vectorfont_memory().current_bytes == 0);
     utf8font_deinit();
     utf8font_set_mode_callback(nullptr);
-    std::puts("PASS: 32-bit mixed bitmap/outline text, missing-box fallback, rotations, bounded glyph cache and trim");
+    std::puts("PASS: 32-bit bitmap/outline text, inverted and reentrant callback fallbacks, rotations, bounded cache");
 }
 
 static FT_Face face(VectorFont font, int size) {
@@ -358,6 +383,15 @@ int main(int argc, char** argv) {
     assert(vectorfont_memory().current_bytes == 0);
     assert(vectorfont_set_directory((font_dir + "/").c_str()));
     check_reader_fallback(argv[3]);
+    for (int size : {100, 176}) {
+        VectorFontMetrics metrics;
+        assert(vectorfont_measure_text(VECTORFONT_AUTO, size, u8"中", &metrics));
+        assert(vectorfont_glyph_advance(0x4e2d, size) == metrics.advance);
+        FASTEPD scalar(320, 320), text(320, 320);
+        assert(vectorfont_draw_glyph(scalar, 0x4e2d, size, 5, 220));
+        assert(vectorfont_draw_text(text, VECTORFONT_AUTO, size, u8"中", 5, 220));
+        assert(scalar.pixels == text.pixels);
+    }
     assert(!vectorfont_filename(VECTORFONT_AUTO));
     const char* chinese = u8"闹钟 星期一";
     for (int size : {40, 300, 600, 1200}) {

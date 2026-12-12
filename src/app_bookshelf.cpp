@@ -181,7 +181,7 @@ int compare_books(const void* a, const void* b) {
 bool scan_tab() {
     g_count = 0;
     const bool index_primary = !g_secondary && g_tab == 1 &&
-        !reader_cloud_busy() && !reader_cloud_conflict_pending();
+        !reader_cloud_pending() && !reader_cloud_conflict_pending();
     bool index_complete = index_primary;
     if (index_primary) reader_storage_begin_shelf_index();
     ensure_dir(g_secondary ? "/sdcard/Books2" : "/sdcard/Books");

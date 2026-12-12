@@ -503,6 +503,25 @@ const uint8_t* vectorfont_reader_glyph(uint32_t cp, int em) {
 
 VectorFontMemory vectorfont_memory() { return g_memory; }
 VectorFontError vectorfont_last_error() { return g_error; }
+int vectorfont_glyph_advance(uint32_t cp, int em) {
+    FT_Outline* outline;
+    int advance;
+    g_error = VECTORFONT_OK;
+    if (em < 1 || em > kMaxPixelSize ||
+        !text_outline(VECTORFONT_AUTO, em, cp, outline, advance)) return -1;
+    return advance;
+}
+
+bool vectorfont_draw_glyph(uint32_t cp, int em, int x, int baseline,
+                           const VectorFontSurface& surface) {
+    FT_Outline* outline;
+    int advance;
+    g_error = VECTORFONT_OK;
+    if (em < 1 || em > kMaxPixelSize ||
+        !text_outline(VECTORFONT_AUTO, em, cp, outline, advance)) return false;
+    return !outline->n_points || render_outline(*outline, x, baseline, surface);
+}
+
 const char* vectorfont_error_string(VectorFontError error) {
     const char* const messages[] = {"ok", "invalid argument", "invalid UTF-8", "out of memory",
         "font file unavailable", "font decode failed", "glyph unavailable"};

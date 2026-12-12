@@ -67,6 +67,9 @@ static bool save_image_cache(const char*, const TmpHdr& hdr, const uint8_t* pixe
         ('state', [tests / 'state.cpp'], []),
         ('memory', [tests / 'memory.cpp', png / 'PNGdec.cpp', *png.glob('*.c')],
          ['-D__LINUX__', '-Duint=unsigned int', '-DPNG_MAX_BUFFERED_PIXELS=24576', '-I' + str(png)]),
+        ('source_histogram', [tests / 'memory.cpp', png / 'PNGdec.cpp', *png.glob('*.c')],
+         ['-D__LINUX__', '-Duint=unsigned int', '-DPNG_MAX_BUFFERED_PIXELS=24576',
+          '-DIMG_LOG_SOURCE_HISTOGRAM', '-I' + str(png)]),
     ]:
         if len(sys.argv) > 1 and name not in sys.argv[1:]:
             continue

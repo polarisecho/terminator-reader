@@ -105,6 +105,13 @@ template<class Display> bool boot_cover_layer(Display& d,const CoverElement& e,v
         });if(!ok)return false;
     }else if(e.kind==COVER_LINE){top=std::min(e.y,e.y2);bottom=std::max(e.y,e.y2)+1;left=std::min(e.x,e.x2);right=std::max(e.x,e.x2)+1;}
     else if(e.kind==COVER_RECT){top=e.y;bottom=e.y+e.height;left=e.x;right=e.x+e.width;}
+    else if (e.kind == COVER_LOGO) {
+        const auto logo = cover_logo_geometry(ui_layout(d.width(), d.height()), e.logo_scale, e.stroke);
+        top = e.y + logo.top;
+        bottom = e.y + logo.bottom;
+        left = e.x + logo.left;
+        right = e.x + logo.right;
+    }
     else {top=e.y-e.radius;bottom=e.y+e.radius+1;left=e.x-e.radius;right=e.x+e.radius+1;}
     const CoverBounds box{left, top, right, bottom};
     if (e.kind != COVER_TEXT && e.paint >= 0) {

@@ -5,9 +5,10 @@
 
 // A fitted UI label must account for bitmap overhang, not just pen advance.
 inline int ui_glyph_width(uint32_t cp) {
-    const GlyphInfo* glyph = utf8font_find_glyph(cp);
+    GlyphInfo glyph{};
+    const bool found = utf8font_find_glyph(cp, &glyph);
     const int advance = get_glyph_adv_width(cp);
-    const int ink = glyph ? glyph->glyph_offset_width + glyph->glyph_width : 0;
+    const int ink = found ? glyph.glyph_offset_width + glyph.glyph_width : 0;
     return ink > advance ? ink : advance;
 }
 

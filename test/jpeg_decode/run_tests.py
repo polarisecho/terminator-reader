@@ -64,15 +64,30 @@ with tempfile.TemporaryDirectory(prefix='jpeg-regression-') as directory:
             subprocess.run([str(exe), '--unsupported-scan'], check=True)
         fixtures = sorted((root / 'test/jpeg_decode/fixtures').glob('baseline*.jpg' if args.record_baseline else '*.jpg'))
         assert fixtures
+        if not args.record_baseline:
+            preview = root / 'test/jpeg_decode/fixtures/progressive_444_53x39.jpg'
+            with_extra_ac = temp / 'progressive_extra_ac.jpg'
+            jpeg = preview.read_bytes()
+            assert jpeg.startswith(b'\xff\xd8')
+            # Declare AC table 2 with a single one-bit EOB code before the
+            # initial DC scan. The preview should never build or use it.
+            table = bytes.fromhex('ff c4 00 14 12 01') + bytes(16)
+            with_extra_ac.write_bytes(jpeg[:2] + table + jpeg[2:])
+            fixtures.append(with_extra_ac)
         result = subprocess.run([str(exe), *map(str, fixtures)], check=True, capture_output=True, text=True)
+        digests = {}
         for line in result.stdout.splitlines():
             path, scale, digest = re.fullmatch(r'(.+) scale=1/(\d+) \d+x\d+ hash=([0-9a-f]+)', line).groups()
-            if Path(path).name.startswith('baseline'):
-                key = f'{width}/{Path(path).name}/scale{scale}'
+            name = Path(path).name
+            digests[name, scale] = digest
+            if name.startswith('baseline'):
+                key = f'{width}/{name}/scale{scale}'
                 if args.record_baseline:
                     golden[key] = digest
                 else:
                     assert golden[key] == digest, f'baseline pixels changed: {key}'
+        if not args.record_baseline:
+            assert digests[with_extra_ac.name, '8'] == digests[preview.name, '8']
         status = 'recorded original baseline hashes' if args.record_baseline else 'baseline hashes match the original decoder'
         print(f'{len(result.stdout.splitlines())} real JPEG decodes; {status}', flush=True)
         print(f'JPEG {width}-bit path passed', flush=True)

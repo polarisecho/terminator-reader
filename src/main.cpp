@@ -18,6 +18,7 @@ void setup() {
     t2_sys_init(epaper, rtc);
     power_manager_init();
     if (sysmode_alarm_boot()) power_request_deep_sleep();
+    else sysmode_finish_boot();
 }
 
 void loop() {

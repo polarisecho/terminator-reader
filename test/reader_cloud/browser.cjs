@@ -1,6 +1,7 @@
-const {chromium}=require('.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
+const {playwright, cloudWebRoot}=require('../browser_config.cjs');
+const {chromium}=playwright();
 const fs=require('node:fs/promises'),http=require('node:http'),assert=require('node:assert/strict');
-(async()=>{const root='cloud-backend/terminator/public';
+(async()=>{const root=cloudWebRoot();
  const server=http.createServer(async(req,res)=>{try{const path=new URL(req.url,'http://localhost').pathname;res.setHeader('Content-Type',path.endsWith('.js')?'text/javascript':path.endsWith('.css')?'text/css':path.endsWith('.svg')?'image/svg+xml':'text/html');res.end(await fs.readFile(root+(path==='/'?'/index.html':path)));}catch{res.writeHead(404);res.end();}});await new Promise(r=>server.listen(0,'127.0.0.1',r));
  const browser=await chromium.launch({headless:true,channel:'msedge'});
  try{for(const width of [390,1280]){const page=await browser.newPage({viewport:{width,height:1000}});const errors=[];page.on('pageerror',e=>errors.push(e.message));let config={binding_id:'fixture',revision:0,applied_revision:0,minutes:420,enabled:false};let conflict=true,preferences={home_page:'reading',default_device:'AABBCCDDEE01'};

@@ -22,6 +22,32 @@ template<class Display> void boot_cover_shape(Display& d,const CoverElement& e) 
             if(e.fill||y<e.y+e.stroke||y>bottom-e.stroke)span(e.x,y,right);
             else {span(e.x,y,e.x+e.stroke-1);span(right-e.stroke+1,y,right);}
         }
+    } else if (e.kind == COVER_LOGO) {
+        const auto logo = cover_logo_geometry(ui_layout(d.width(), d.height()), e.logo_scale, e.stroke);
+        CoverElement part{};
+        part.kind = COVER_CIRCLE;
+        part.radius = logo.radius;
+        part.stroke = logo.stroke;
+        for (int i = 0; i < 3; ++i) {
+            if (e.logo_hidden & (1 << i)) continue;
+            part.x = e.x + logo.x[i];
+            part.y = e.y + logo.y[i];
+            boot_cover_shape(d, part);
+        }
+        if (!(e.logo_hidden & (1 << 3))) {
+            part.kind = COVER_RECT;
+            part.fill = true;
+            part.x = e.x - logo.cross_half;
+            part.y = e.y - logo.stroke / 2;
+            part.width = 2 * logo.cross_half;
+            part.height = logo.stroke;
+            boot_cover_shape(d, part);
+            part.x = e.x - logo.stroke / 2;
+            part.y = e.y - logo.cross_half;
+            part.width = logo.stroke;
+            part.height = 2 * logo.cross_half;
+            boot_cover_shape(d, part);
+        }
     } else if(e.kind==COVER_CIRCLE){
         if(e.x+e.radius<0||e.y+e.radius<0||e.x-e.radius>=d.width()||e.y-e.radius>=d.height())return;
         const int inner = e.radius - e.stroke;

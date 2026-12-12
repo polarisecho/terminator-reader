@@ -10,6 +10,7 @@
 #include "loading_ui.h"
 #include "FastEPD.h"
 #include "utf8font.h"
+#include "vectorfont.h"
 
 #include <Arduino.h>
 #include <ctype.h>
@@ -23,7 +24,7 @@
 namespace {
 
 constexpr uint32_t EPUB_CACHE_MAGIC = 0x31435045U; // "EPC1"
-constexpr uint16_t EPUB_CACHE_VERSION = 20;
+constexpr uint16_t EPUB_CACHE_VERSION = 23;
 constexpr uint32_t EPUB_CHAPTER_MAGIC = 0x31504843U; // "CHP1"
 constexpr uint32_t EPUB_TOC_MAGIC = 0x31434f54U; // "TOC1"
 constexpr uint32_t EPUB_IMAGE_MAGIC = 0x31474d49U; // "IMG1"
@@ -44,6 +45,7 @@ struct EpubCacheMeta {
     uint32_t note_defs;
     uint32_t note_refs;
     uint32_t note_matches;
+    uint32_t alt_font_signature;
 };
 
 struct ManifestItem {
@@ -117,6 +119,7 @@ struct TextWriter {
 };
 
 struct CssRule {
+    enum SizeUnit : uint8_t { INHERIT, PX, EM, REM };
     char selector[128];
     int16_t text_indent;
     int16_t margin_left;
@@ -130,6 +133,9 @@ struct CssRule {
     uint8_t font_flags;
     uint8_t font_inherit;
     uint8_t font_important;
+    float size_value;
+    uint8_t size_unit, size_important;
+    uint8_t script_align, script_important;
     uint32_t stylesheet_hash;
 };
 
@@ -146,6 +152,9 @@ struct DecorationContext {
     uint32_t start_offset;
     uint8_t flags;
     uint8_t font_mask;
+    float css_font_px;
+    uint16_t vector_px;
+    uint8_t size_flags, font_id;
 };
 
 struct NoteDef {
@@ -209,6 +218,7 @@ char g_style_path[512] = {};
 char g_cover_path[512] = {};
 char g_epub_source_path[512] = {};
 char g_build_cover_resource[512] = {};
+uint32_t g_build_alt_font_signature = 0;
 char g_inline_cache_dir[512] = {};
 char g_inline_slot_resource[16][512] = {};
 bool g_force_cache_rebuild = false;
@@ -236,7 +246,8 @@ int g_build_decoration_capacity = 0;
 DecorationContext g_decoration_stack[64] = {};
 int g_decoration_depth = 0;
 uint32_t g_style_output_base = 0;
-uint32_t g_heading_start = UINT32_MAX;
+uint32_t g_size_run_start = 0;
+float g_root_css_px = 16.0f, g_body_css_px = 16.0f;
 bool g_on_cover = false;
 FASTEPD* g_epub_disp = nullptr;
 CssRule* g_css_rules = nullptr;
@@ -266,7 +277,6 @@ void clear_build_styles() {
     g_build_decoration_count = 0;
     g_build_decoration_capacity = 0;
     g_decoration_depth = 0;
-    g_heading_start = UINT32_MAX;
 }
 
 bool append_decoration_span(uint32_t start, uint32_t end, uint8_t flags,
@@ -296,8 +306,17 @@ bool append_decoration_span(uint32_t start, uint32_t end, uint8_t flags,
     return true;
 }
 
-bool append_heading_span(uint32_t start, uint32_t end) {
-    if (end <= start) return true;
+bool append_font_span(uint32_t start, uint32_t end, const DecorationContext& style) {
+    if (end <= start || (!style.vector_px && !style.size_flags &&
+        style.font_id == UTF8FONT_BODY)) return true;
+    if (g_build_style_count) {
+        ReaderTextStyleSpan& last = g_build_styles[g_build_style_count - 1];
+        if (last.end_offset == start && last.font_id == style.font_id &&
+            last.flags == style.size_flags && last.vector_px == style.vector_px) {
+            last.end_offset = end;
+            return true;
+        }
+    }
     if (g_build_style_count == g_build_style_capacity) {
         const int next = g_build_style_capacity ? g_build_style_capacity * 2 : 64;
         ReaderTextStyleSpan* grown = g_build_styles
@@ -312,8 +331,9 @@ bool append_heading_span(uint32_t start, uint32_t end) {
     ReaderTextStyleSpan& span = g_build_styles[g_build_style_count++];
     span.start_offset = start;
     span.end_offset = end;
-    span.font_id = UTF8FONT_HEADING;
-    memset(span.reserved, 0, sizeof(span.reserved));
+    span.font_id = style.font_id;
+    span.flags = style.size_flags;
+    span.vector_px = style.vector_px;
     return true;
 }
 
@@ -460,6 +480,8 @@ enum : uint16_t {
     CSS_IMAGE_INLINE = 32,
     CSS_IMAGE_BLOCK = 64,
     CSS_FONT = 128,
+    CSS_SIZE = 256,
+    CSS_SCRIPT_ALIGN = 512,
 };
 
 void clear_css_rules() {
@@ -551,6 +573,46 @@ void parse_css_declarations(const char* begin, const char* end,
         text[vn] = 0;
         char* important = strcasestr(text, "!important");
         if (important) *important = 0;
+        if (strcmp(property, "font-size") == 0) {
+            char* token = text;
+            while (isspace((unsigned char)*token)) ++token;
+            size_t len = strlen(token);
+            while (len && isspace((unsigned char)token[len - 1])) token[--len] = 0;
+            char* unit = nullptr;
+            float value = strtof(token, &unit);
+            uint8_t kind = CssRule::INHERIT;
+            bool valid = true;
+            if (unit != token && value > 0 && value <= 10000) {
+                if (!strcasecmp(unit, "px")) kind = CssRule::PX;
+                else if (!strcasecmp(unit, "pt")) { kind = CssRule::PX; value *= 4.0f / 3; }
+                else if (!strcasecmp(unit, "em")) kind = CssRule::EM;
+                else if (!strcasecmp(unit, "rem")) kind = CssRule::REM;
+                else if (!strcmp(unit, "%")) { kind = CssRule::EM; value /= 100; }
+                else valid = false;
+            } else if (!strcasecmp(token, "small") || !strcasecmp(token, "x-small") ||
+                       !strcasecmp(token, "xx-small") || !strcasecmp(token, "smaller")) {
+                kind = CssRule::EM;
+                value = 0.83f;
+            } else if (!strcasecmp(token, "large") || !strcasecmp(token, "larger") ||
+                       !strcasecmp(token, "x-large") || !strcasecmp(token, "xx-large")) {
+                kind = CssRule::EM;
+                value = !strcasecmp(token, "xx-large") ? 2.0f :
+                    (!strcasecmp(token, "x-large") ? 1.5f : 1.2f);
+            } else if (!strcasecmp(token, "medium") || !strcasecmp(token, "initial")) {
+                kind = CssRule::PX;
+                value = 16;
+            } else {
+                valid = !strcasecmp(token, "inherit") || !strcasecmp(token, "unset");
+            }
+            if (valid && (important || !rule->size_important)) {
+                rule->properties |= CSS_SIZE;
+                rule->size_unit = kind;
+                rule->size_value = value;
+                rule->size_important = important != nullptr;
+            }
+            p = value_end + (value_end < end);
+            continue;
+        }
         if (strcmp(property, "font-weight") == 0 ||
             strcmp(property, "font-style") == 0) {
             char* token = text;
@@ -627,7 +689,25 @@ void parse_css_declarations(const char* begin, const char* end,
             continue;
         }
         if (strcmp(property, "vertical-align") == 0) {
-            rule->properties |= CSS_IMAGE_INLINE;
+            char* token = text;
+            while (isspace((unsigned char)*token)) ++token;
+            size_t len = strlen(token);
+            while (len && isspace((unsigned char)token[len - 1])) token[--len] = 0;
+            // A baseline keyword can be set for every image, including
+            // full-width illustrations. Keep font-relative offsets as a hint
+            // for glyph images.
+            char* unit = nullptr;
+            strtof(token, &unit);
+            if (unit != token && (!strcasecmp(unit, "em") || !strcasecmp(unit, "rem")))
+                rule->properties |= CSS_IMAGE_INLINE;
+            if ((important || !rule->script_important) &&
+                (!strcasecmp(token, "super") || !strcasecmp(token, "sub") ||
+                 !strcasecmp(token, "baseline"))) {
+                rule->properties |= CSS_SCRIPT_ALIGN;
+                rule->script_align = !strcasecmp(token, "super") ? READER_SIZE_SUPER :
+                    (!strcasecmp(token, "sub") ? READER_SIZE_SUB : 0);
+                rule->script_important = important != nullptr;
+            }
             p = value_end + (value_end < end);
             continue;
         }
@@ -754,25 +834,23 @@ bool class_has(const char* classes, const char* wanted, size_t length) {
 bool simple_selector_matches(const char* selector, const char* end,
                               const char* tag, const char* classes,
                               const char* id) {
-    // Attribute selectors need the complete element attribute set. Treating
-    // an unsupported selector such as *[style="text-align: center;"] as a
-    // universal selector incorrectly overrides every normal paragraph.
-    if (memchr(selector, '[', (size_t)(end - selector)) != nullptr)
+    // Attribute and pseudo selectors require context beyond these element
+    // fields. Stripping ::first-letter would apply its style to the whole block.
+    const size_t selector_length = (size_t)(end - selector);
+    if (memchr(selector, '[', selector_length) || memchr(selector, ':', selector_length))
         return false;
     const char* p = selector;
-    if (p < end && *p != '.' && *p != '#' && *p != '*' && *p != ':') {
+    if (p < end && *p != '.' && *p != '#' && *p != '*') {
         const char* name_end = p;
-        while (name_end < end && *name_end != '.' && *name_end != '#' &&
-               *name_end != ':') ++name_end;
+        while (name_end < end && *name_end != '.' && *name_end != '#') ++name_end;
         if (strlen(tag) != (size_t)(name_end - p) ||
             strncasecmp(tag, p, name_end - p) != 0) return false;
         p = name_end;
     } else if (p < end && *p == '*') ++p;
     while (p < end) {
-        if (*p == ':') break; // pseudo-class does not change the block style here
         const char kind = *p++;
         const char* value = p;
-        while (p < end && *p != '.' && *p != '#' && *p != ':') ++p;
+        while (p < end && *p != '.' && *p != '#') ++p;
         const size_t n = p - value;
         if (kind == '.' && !class_has(classes, value, n)) return false;
         if (kind == '#' &&
@@ -1796,6 +1874,81 @@ void close_decoration(const TextWriter* writer, const char* name) {
     }
 }
 
+void finish_font_run(const TextWriter& writer) {
+    const uint32_t position = g_style_output_base + writer_position(&writer);
+    if (g_decoration_depth)
+        append_font_span(g_size_run_start, position, g_decoration_stack[g_decoration_depth - 1]);
+    g_size_run_start = position;
+}
+
+void apply_element_font(DecorationContext& style, const DecorationContext* parent,
+                        const char* name, const char* tag, const char* tag_end) {
+    char classes[160] = {}, id[96] = {}, inline_style[256] = {};
+    extract_attribute(tag, tag_end, "class", classes, sizeof(classes));
+    extract_attribute(tag, tag_end, "id", id, sizeof(id));
+    extract_attribute(tag, tag_end, "style", inline_style, sizeof(inline_style));
+    const CssRule* size = nullptr;
+    const CssRule* align = nullptr;
+    int size_priority = -1, align_priority = -1;
+    auto consider = [&](const CssRule& rule, int specificity) {
+        const int sp = specificity + (rule.size_important ? 1000000 : 0);
+        const int ap = specificity + (rule.script_important ? 1000000 : 0);
+        if ((rule.properties & CSS_SIZE) && sp >= size_priority) {
+            size = &rule;
+            size_priority = sp;
+        }
+        if ((rule.properties & CSS_SCRIPT_ALIGN) && ap >= align_priority) {
+            align = &rule;
+            align_priority = ap;
+        }
+    };
+    for (int i = 0; i < g_css_rule_count; ++i) {
+        const CssRule& rule = g_css_rules[i];
+        if ((rule.properties & (CSS_SIZE | CSS_SCRIPT_ALIGN)) &&
+            css_stylesheet_active(rule.stylesheet_hash) &&
+            css_selector_matches(rule.selector, name, classes, id))
+            consider(rule, rule.specificity);
+    }
+    CssRule local = {};
+    if (inline_style[0]) {
+        parse_css_declarations(inline_style, inline_style + strlen(inline_style), &local);
+        consider(local, 100000);
+    }
+
+    const float parent_px = parent ? parent->css_font_px : g_root_css_px;
+    const bool heading = name[0] == 'h' && name[1] >= '1' && name[1] <= '6' && !name[2];
+    const bool superscript = strcmp(name, "sup") == 0;
+    const bool subscript = strcmp(name, "sub") == 0;
+    float px = parent_px;
+    if (size) {
+        if (size->size_unit == CssRule::PX) px = size->size_value;
+        else if (size->size_unit == CssRule::EM) px *= size->size_value;
+        else if (size->size_unit == CssRule::REM) px = g_root_css_px * size->size_value;
+    } else if (heading) {
+        px = g_body_css_px * READER_TITLE_FONT_PX / READER_BODY_FONT_PX;
+    } else if (superscript || subscript || strcmp(name, "small") == 0) {
+        px *= 0.83f;
+    } else if (strcmp(name, "big") == 0) {
+        px *= 1.2f;
+    }
+    px = max(1.0f, min(px, 10000.0f));
+    if (strcmp(name, "html") == 0) g_root_css_px = g_body_css_px = px;
+    if (strcmp(name, "body") == 0) g_body_css_px = px;
+    if (heading) px = max(px, g_body_css_px * READER_TITLE_FONT_PX / READER_BODY_FONT_PX);
+    style.css_font_px = px;
+    style.size_flags = parent ? parent->size_flags : 0;
+    if (heading) style.size_flags |= READER_SIZE_HEADING;
+    if (align || superscript || subscript) {
+        style.size_flags &= ~(READER_SIZE_SUPER | READER_SIZE_SUB);
+        style.size_flags |= align ? align->script_align :
+            (superscript ? READER_SIZE_SUPER : READER_SIZE_SUB);
+    }
+    const float ratio = px / g_body_css_px;
+    style.font_id = ratio < 0.96f ? UTF8FONT_SMALL : UTF8FONT_BODY;
+    style.vector_px = ratio > 1.09f ?
+        min(READER_MAX_VECTOR_FONT_PX, (int)(READER_BODY_FONT_PX * ratio + 0.5f)) : 0;
+}
+
 void handle_tag(TextWriter* writer, char* tag, int* skip_depth) {
     char* p = tag;
     while (isspace((unsigned char)*p)) ++p;
@@ -1927,16 +2080,22 @@ void handle_tag(TextWriter* writer, char* tag, int* skip_depth) {
         return;
     }
     if (*skip_depth == 0) {
-        if (closing)
+        if (closing) {
+            finish_font_run(*writer);
             close_decoration(writer, name);
-        else if (!self_closing) {
+        } else if (!self_closing && strcmp(name, "br") && strcmp(name, "hr") &&
+                   strcmp(name, "img") && strcmp(name, "image") && strcmp(name, "meta") &&
+                   strcmp(name, "link") && strcmp(name, "input") && strcmp(name, "wbr")) {
+            finish_font_run(*writer);
             uint8_t font_mask = 0;
             const uint8_t flags = decoration_flags_for_element(name, tag, tag_end, &font_mask);
+            const int depth = g_decoration_depth;
             open_decoration(writer, name, flags, font_mask);
+            if (g_decoration_depth > depth)
+                apply_element_font(g_decoration_stack[depth],
+                    depth ? &g_decoration_stack[depth - 1] : nullptr, name, tag, tag_end);
         }
     }
-    const bool heading = name[0] == 'h' && name[1] >= '1' &&
-                         name[1] <= '6' && name[2] == 0;
     if (*skip_depth == 0 && is_block_tag(name)) {
         writer_newline(writer);
         if (!closing && (strcmp(name, "br") == 0 ||
@@ -1966,15 +2125,6 @@ void handle_tag(TextWriter* writer, char* tag, int* skip_depth) {
             while (match >= 0 && strcmp(g_block_stack[match].tag, name) != 0)
                 --match;
             if (match >= 0) g_block_depth = match;
-        }
-    }
-    if (*skip_depth == 0 && heading) {
-        const uint32_t position = g_style_output_base + writer_position(writer);
-        if (!closing && !self_closing) {
-            if (g_heading_start == UINT32_MAX) g_heading_start = position;
-        } else if (g_heading_start != UINT32_MAX) {
-            append_heading_span(g_heading_start, position);
-            g_heading_start = UINT32_MAX;
         }
     }
     if (!closing && *skip_depth == 0 && toc_anchor[0])
@@ -3002,7 +3152,8 @@ bool append_xhtml_text(const char* input_path, FILE* output) {
     g_last_note_scan_ms = millis() - note_start;
     g_last_note_defs = g_note_count;
     g_footnote_depth = 0;
-    g_heading_start = UINT32_MAX;
+    g_size_run_start = g_style_output_base;
+    g_root_css_px = g_body_css_px = 16.0f;
     g_decoration_depth = 0;
     const uint32_t stream_start = millis();
     FILE* input = fopen(input_path, "rb");
@@ -3110,10 +3261,7 @@ bool append_xhtml_text(const char* input_path, FILE* output) {
     writer_flush(&writer);
     const uint32_t document_end =
         g_style_output_base + writer_position(&writer);
-    if (g_heading_start != UINT32_MAX) {
-        append_heading_span(g_heading_start, document_end);
-        g_heading_start = UINT32_MAX;
-    }
+    finish_font_run(writer);
     for (int i = 0; i < g_decoration_depth; ++i) {
         if (g_decoration_stack[i].flags || g_decoration_stack[i].font_mask)
             append_decoration_span(g_decoration_stack[i].start_offset,
@@ -3427,9 +3575,10 @@ bool draw_epub_image_page(int page) {
     g_epub_disp->setMode(BB_MODE_4BPP);
     g_epub_disp->fillScreen(0x0F);
     const char* ext = strrchr(path, '.');
+    const bool enhance = app_settings_reader_table_enhancement();
     const bool decoded = ext && strcasecmp(ext, ".png") == 0
-        ? img_show_png_cached(*g_epub_disp, path)
-        : img_show_jpg_cached(*g_epub_disp, path);
+        ? img_show_png_cached(*g_epub_disp, path, enhance)
+        : img_show_jpg_cached(*g_epub_disp, path, enhance);
     if (!decoded) {
         const char* display_name = strrchr(path, '/');
         display_name = display_name ? display_name + 1 : path;
@@ -3473,6 +3622,30 @@ void write_epub_position() {
     // The cover flag is persistent user state and is saved by reader_document.
 }
 
+uint32_t alt_font_signature() {
+    uint32_t hash = 2166136261U;
+    auto add_file = [&](const char* path) {
+        struct stat file = {};
+        const bool exists = stat(path, &file) == 0;
+        hash = (hash ^ (uint32_t)exists) * 16777619U;
+        hash = (hash ^ (uint32_t)file.st_size) * 16777619U;
+        hash = (hash ^ (uint32_t)file.st_mtime) * 16777619U;
+    };
+    hash = (hash ^ (uint32_t)utf8font_font_height(UTF8FONT_BODY)) * 16777619U;
+    hash = (hash ^ (uint32_t)utf8font_font_height(UTF8FONT_SMALL)) * 16777619U;
+    add_file("/sdcard/font/default_font_80.fdx");
+    add_file("/sdcard/font/default_font_72.fdx");
+    const VectorFont vector_fonts[] = {
+        VECTORFONT_CHINESE_1, VECTORFONT_CHINESE_2, VECTORFONT_ENGLISH};
+    for (VectorFont font : vector_fonts) {
+        char path[64];
+        snprintf(path, sizeof(path), "/sdcard/font/%s", vectorfont_filename(font));
+        add_file(path);
+    }
+    // Zero denotes an EPUB with no font-dependent ALT decisions.
+    return hash ? hash : 1;
+}
+
 bool cache_is_valid(const char* meta_path, const struct stat& source) {
     FILE* file = fopen(meta_path, "rb");
     if (!file) return false;
@@ -3482,7 +3655,8 @@ bool cache_is_valid(const char* meta_path, const struct stat& source) {
     return read_ok && meta.magic == EPUB_CACHE_MAGIC &&
            meta.version == EPUB_CACHE_VERSION &&
            meta.source_size == (uint64_t)source.st_size &&
-           meta.source_mtime == (int64_t)source.st_mtime;
+           meta.source_mtime == (int64_t)source.st_mtime &&
+           (!meta.alt_font_signature || meta.alt_font_signature == alt_font_signature());
 }
 
 bool write_cache_meta(const char* meta_path, const struct stat& source,
@@ -3496,6 +3670,7 @@ bool write_cache_meta(const char* meta_path, const struct stat& source,
     meta.note_defs = note_defs;
     meta.note_refs = note_refs;
     meta.note_matches = note_matches;
+    meta.alt_font_signature = g_build_alt_font_signature;
     FILE* file = fopen(meta_path, "wb");
     if (!file) return false;
     const bool ok = fwrite(&meta, 1, sizeof(meta), file) == sizeof(meta);
@@ -3525,6 +3700,7 @@ bool build_epub_text_cache(const char* epub_path, const char* cache_dir,
                            const struct stat& source) {
     const uint32_t build_start = millis();
     g_build_cover_resource[0] = 0;
+    g_build_alt_font_signature = 0;
     clear_build_styles();
     clear_css_rules();
     char container_path[512], opf_path[512], chapter_temp[512], chapter_text[512], text_temp[512];
@@ -4249,8 +4425,9 @@ bool draw_epub_inline_image(const char* resource, int x, int y,
     img_set_cache_variant("epub-inline");
     img_set_max_upscale(4);
     img_set_target_rect(x, y, width, height);
-    const bool ok = png ? img_show_png_cached(*g_epub_disp, path)
-                        : img_show_jpg_cached(*g_epub_disp, path);
+    const bool enhance = app_settings_reader_table_enhancement();
+    const bool ok = png ? img_show_png_cached(*g_epub_disp, path, enhance)
+                        : img_show_jpg_cached(*g_epub_disp, path, enhance);
     img_clear_target_rect();
     img_set_max_upscale(0);
     img_set_cache_variant(nullptr);
@@ -4344,31 +4521,51 @@ bool image_is_explicitly_inline(const char* tag, const char* tag_end,
     return image_class_is_inline(classes);
 }
 
-bool attribute_has_text(const char* text) {
-    if (!text) return false;
-    while (*text) {
-        if (!isspace((unsigned char)*text)) return true;
-        ++text;
+uint32_t rare_ideograph_alt(const char* alt, size_t length) {
+    const char* end = alt + length;
+    while (alt < end && isspace((unsigned char)*alt)) ++alt;
+    while (alt < end && isspace((unsigned char)end[-1])) --end;
+    if (alt == end) return 0;
+
+    uint32_t cp = 0;
+    if (end - alt >= 4 && alt[0] == '&' && alt[1] == '#' && end[-1] == ';') {
+        const bool hex = alt[2] == 'x' || alt[2] == 'X';
+        for (const char* digit = alt + (hex ? 3 : 2); digit < end - 1; ++digit) {
+            const int value = hex_value(*digit);
+            if (value < 0 || (!hex && value >= 10)) return 0;
+            cp = cp * (hex ? 16 : 10) + (uint32_t)value;
+            if (cp > 0x10ffff) return 0;
+        }
+    } else {
+        const uint8_t bytes = utf8_char_length((uint8_t)*alt);
+        if (bytes != end - alt) return 0;
+        cp = decode_utf8_to_codepoint(alt, bytes);
     }
-    return false;
+
+    // Use the assigned CJK Unified Ideograph extensions (Unicode 17.0).
+    return ((cp >= 0x3400 && cp <= 0x4dbf) ||
+            (cp >= 0x20000 && cp <= 0x2a6df) ||
+            (cp >= 0x2a700 && cp <= 0x2b81d) ||
+            (cp >= 0x2b820 && cp <= 0x2cead) ||
+            (cp >= 0x2ceb0 && cp <= 0x2ebe0) ||
+            (cp >= 0x2ebf0 && cp <= 0x2ee5d) ||
+            (cp >= 0x30000 && cp <= 0x3134a) ||
+            (cp >= 0x31350 && cp <= 0x33479)) ? cp : 0;
 }
 
-void writer_attribute_text(TextWriter* writer, const char* text) {
-    for (const char* p = text; p && *p;) {
-        if (*p != '&') {
-            writer_character(writer, *p++);
-            continue;
-        }
-        const char* semi = strchr(p + 1, ';');
-        if (!semi || semi - p > 31) {
-            writer_character(writer, *p++);
-            continue;
-        }
-        char entity[32] = {};
-        memcpy(entity, p + 1, (size_t)(semi - p - 1));
-        emit_entity(writer, entity);
-        p = semi + 1;
-    }
+bool alt_glyph_supported(uint32_t cp) {
+    const DecorationContext* style = g_decoration_depth
+        ? &g_decoration_stack[g_decoration_depth - 1] : nullptr;
+    if (style && style->vector_px)
+        return vectorfont_glyph_advance(cp, style->vector_px) > 0;
+
+    const uint8_t previous_font = utf8font_current_font();
+    if (!(style && utf8font_select_font(style->font_id)) &&
+        !utf8font_select_font(UTF8FONT_BODY)) return false;
+    const bool has_bitmap = utf8font_find_glyph(cp);
+    const int height = utf8font_font_height(utf8font_current_font());
+    utf8font_select_font(previous_font);
+    return has_bitmap || (height > 0 && vectorfont_reader_glyph(cp, height));
 }
 
 void writer_image(TextWriter* writer, const char* tag,
@@ -4400,12 +4597,18 @@ void writer_image(TextWriter* writer, const char* tag,
                       sizeof(ratio_value));
     extract_attribute(tag, tag_end, "style", style, sizeof(style));
     extract_attribute(tag, tag_end, "class", classes, sizeof(classes));
-    extract_attribute(tag, tag_end, "alt", alt, sizeof(alt));
     const bool inline_image = image_is_explicitly_inline(
         tag, tag_end, classes, style, height_value);
-    if (inline_image && attribute_has_text(alt)) {
-        writer_attribute_text(writer, alt);
-        return;
+    if (inline_image && extract_attribute(tag, tag_end, "alt", alt, sizeof(alt))) {
+        const size_t length = strlen(alt);
+        const uint32_t cp = length < sizeof(alt) - 1 ? rare_ideograph_alt(alt, length) : 0;
+        if (cp) {
+            if (!g_build_alt_font_signature) g_build_alt_font_signature = alt_font_signature();
+            if (alt_glyph_supported(cp)) {
+                writer_codepoint(writer, cp);
+                return;
+            }
+        }
     }
     int source_w = attribute_pixels(width_value);
     int source_h = attribute_pixels(height_value);

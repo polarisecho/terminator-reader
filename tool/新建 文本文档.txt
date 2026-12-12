@@ -1,1 +1,1 @@
-python utf8idxfontconverter.py --font tool\fzyx.otf --name fzyx40 --ranges 0020-007E,3000-303F,4E00-9FFF,FF00-FFEF --height 100 --out  tool\ --auto-split --dump-ranges --fallback-font tool\fs.ttf
+python tool/utf8idxfontconverter.py --font tool/fzyx.otf --name fzyx40 --ranges 0020-007E,3000-303F,4E00-9FFF,FF00-FFEF --height 100 --out  tool/ --auto-split --dump-ranges --fallback-font tool/fs.ttf

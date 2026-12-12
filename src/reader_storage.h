@@ -4,6 +4,9 @@
 #include <stddef.h>
 
 #include "reader_document.h"
+#include "reader_workbench.h"
+
+bool reader_storage_workbench_cache(ReaderWorkbenchSnapshot& snapshot, bool save);
 
 // Persistent user data format. Everything stored here must survive removal of
 // /sdcard/temp. Version numbers start at 1 because no legacy data is retained.
@@ -74,7 +77,8 @@ const char* reader_storage_render_cache_root();
 // Main-task only. Pending scans ignore display filters and secondary-shelf data.
 size_t reader_storage_daily_pending(uint32_t user_id, const char* device_id,
                                     ReaderDailyRecord* records,
-                                    size_t capacity,bool shelf_only=false);
+                                    size_t capacity,bool shelf_only=false,
+                                    bool include_finished=false);
 bool reader_storage_daily_ack(uint32_t user_id, const char* device_id,
                               const ReaderDailyRecord& record);
 
@@ -92,7 +96,9 @@ struct ReaderBookSnapshot {
     char book_id[17], title[256];
 };
 bool reader_storage_snapshot_save(const ReaderBookSnapshot& snapshot);
-size_t reader_storage_snapshots(ReaderBookSnapshot* out,size_t capacity,const char* after,uint32_t pending_user=0,bool shelf_only=false);
+size_t reader_storage_snapshots(ReaderBookSnapshot* out,size_t capacity,const char* after,
+                               uint32_t pending_user=0,bool shelf_only=false,
+                               bool include_finished=false);
 bool reader_storage_reset_card();
 
 bool reader_storage_apply_bookmarks(const char* book_id,const uint32_t* offsets,const uint32_t* flags);
@@ -107,16 +113,36 @@ bool reader_storage_book_receipt(uint32_t user,const char* id,ReaderBookReceipt*
 uint64_t reader_storage_book_updated(const char* id);
 bool reader_storage_book_touch(const char* id,uint64_t timestamp);
 
-bool reader_storage_refresh_primary_shelf(bool all_three=false, bool reuse=false);
+enum class ReaderBookLocation : uint8_t { Inbox, Shelf, Finished };
+
+struct ReaderBookStatus {
+    uint64_t changed_at;
+    uint32_t revision;
+    ReaderBookLocation location;
+};
+
+struct ReaderBookStatusUpdate {
+    ReaderBookStatus status;
+    char book_id[17], title[256];
+};
+
+bool reader_storage_note_book_move(const char* id, const char* folder, uint64_t rtc_time);
+bool reader_storage_pending_book_statuses(uint32_t user, ReaderBookStatusUpdate* out,
+                                         size_t capacity, size_t& cursor, size_t& count);
+bool reader_storage_ack_book_status(uint32_t user, const ReaderBookStatusUpdate& book);
+
+bool reader_storage_refresh_primary_shelf(bool all_three=false, bool reuse=false,
+                                          bool include_status_folders=false);
 void reader_storage_begin_shelf_index();
-bool reader_storage_add_shelf_book(uint64_t id, const char* name);
+bool reader_storage_add_shelf_book(uint64_t id, const char* name,
+                                   ReaderBookLocation location = ReaderBookLocation::Shelf);
 void reader_storage_finish_shelf_index();
 void reader_storage_invalidate_shelf_index();
-bool reader_storage_on_primary_shelf(const char* book_id);
+bool reader_storage_on_primary_shelf(const char* book_id, bool include_finished=false);
 
 bool reader_storage_cloud_version(uint32_t user,const char* id,uint32_t* version,bool save);
 bool reader_storage_restore_snapshot(uint32_t user,const ReaderBookSnapshot& remote,uint64_t now,bool overwrite=false);
 
-bool reader_storage_primary_title(const char* id,char* out,size_t size);
+bool reader_storage_primary_title(const char* id,char* out,size_t size,bool include_finished=false);
 
 size_t reader_storage_download_targets(ReaderBookSnapshot* out,size_t capacity,const char* after);

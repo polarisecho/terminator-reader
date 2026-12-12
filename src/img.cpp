@@ -1,6 +1,10 @@
 #include "img.h"
 #include "gray_resampler.h"
 #include "image_pixels.h"
+#include "document_image_contrast.h"
+#include "table_image_enhancement.h"
+
+// #define IMG_LOG_SOURCE_HISTOGRAM
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -123,8 +127,16 @@ struct NativeRect {
 
 static NativeRect g_last_render_rect = {0, 0, 0, 0, false};
 
+enum class ImageEnhancement { None, ThinLines, WhiteDocument };
+
 struct ResizeDrawContext {
   GrayResampler resize;
+  TableImageEnhancement table;
+  DocumentImageContrast document;
+  bool document_contrast = false;
+#ifdef IMG_LOG_SOURCE_HISTOGRAM
+  uint32_t source_histogram[256] = {};
+#endif
   RenderGeometry geometry;
   ImageNativeWriter writer;
   uint8_t* quantized = nullptr;
@@ -163,12 +175,14 @@ static const uint8_t kGrayTo4bppThresholds[16] = {
 // 256-entry LUT：避免每像素 16 次比�?
 static uint8_t kGrayLUT[256];
 static uint8_t kLinearGrayLUT[256];
+static uint8_t kDocumentGrayLUT[256];
 // Desired gray level in 8.8 fixed point. Floyd-Steinberg consumes this
 // continuous value directly from the original 8-bit gray input; it must not
 // consume kLinearGrayLUT/kGrayLUT because those have already discarded the
 // fractional level. Only the final per-pixel result is quantized to 4bpp.
 static int16_t kGrayLevelFP[256];
 static int16_t kLinearGrayLevelFP[256];
+static int16_t kDocumentGrayLevelFP[256];
 // ED115OC1 physical output brightness measured by the replacement scanner on
 // 2026-09-18. Raw patch medians were
 //   28,30,34,38,39,44,49,51,92,96,100,113,123,140,146,148.
@@ -222,6 +236,12 @@ static void init_gray_lut() {
         kGrayLevelFP[gray] = (int16_t)(level * 256 + frac);
     }
     image_build_quantizer(kED115OC1OutputLevelFP, kFSQuantizer);
+    for (int gray = 0; gray < 256; ++gray) {
+        const int16_t level = kLinearGrayLevelFP[DocumentImageContrast::ink_gray(gray)];
+        kDocumentGrayLevelFP[gray] = level;
+        kDocumentGrayLUT[gray] = kUseED115OC1ScanCalibration
+            ? kFSQuantizer[level] : (level + 128) >> 8;
+    }
     kGrayLUT_done = true;
 }
 
@@ -376,19 +396,25 @@ static void native_point(const RenderGeometry& g, int sx, int sy,
   }
 }
 
-static void resize_emit(void* user, int sy, const uint8_t* row) {
-  loading_ui_poll();
-  ResizeDrawContext* ctx = static_cast<ResizeDrawContext*>(user);
+static void quantize_row(ResizeDrawContext* ctx, int sy, const uint8_t* row) {
   const int width = ctx->resize.dw;
   uint8_t* out = ctx->tile ? ctx->tile + (sy % ctx->tile_rows) * width : ctx->quantized;
   if (ctx->gray_level_fp) {
     const uint8_t* quantizer = ctx->fs_output_level_fp ? kFSQuantizer : nullptr;
-    for (int x = 0; x < width; ++x)
-      out[x] = image_fs_quantize(ctx->gray_level_fp, ctx->fs_output_level_fp,
-                                quantizer, ctx->fs_curr, ctx->fs_next, x, row[x]);
+    const int16_t* levels = ctx->document_contrast ? kDocumentGrayLevelFP : ctx->gray_level_fp;
+    const bool preserve_black = ctx->document_contrast || ctx->table.storage;
+    for (int x = 0; x < width; ++x) {
+      // An enhanced stroke core is an exact black sample. Stop incoming error
+      // there so it cannot lighten the core or spread along a thin rule.
+      if (preserve_black && (ctx->document_contrast ? levels[row[x]] == 0 : row[x] == 0))
+        out[x] = 0;
+      else out[x] = image_fs_quantize(levels, ctx->fs_output_level_fp,
+                                    quantizer, ctx->fs_curr, ctx->fs_next, x, row[x]);
+    }
     fs_finish_line(&ctx->fs_curr, &ctx->fs_next, width);
   } else {
-    for (int x = 0; x < width; ++x) out[x] = ctx->gray_lut[row[x]];
+    const uint8_t* levels = ctx->document_contrast ? kDocumentGrayLUT : ctx->gray_lut;
+    for (int x = 0; x < width; ++x) out[x] = levels[row[x]];
   }
   if (ctx->tile) {
     const int count = sy % ctx->tile_rows + 1;
@@ -397,16 +423,89 @@ static void resize_emit(void* user, int sy, const uint8_t* row) {
   } else ctx->writer.write(sy, out, width, 1);
 }
 
+static void resize_emit(void* user, int sy, const uint8_t* row) {
+  loading_ui_poll();
+  auto* ctx = static_cast<ResizeDrawContext*>(user);
+  if (!ctx->table.storage) {
+    quantize_row(ctx, sy, row);
+    return;
+  }
+  ctx->table.push(sy, ctx->resize.dw, ctx->resize.dh, row,
+                  [ctx](int y, const uint8_t* pixels) { quantize_row(ctx, y, pixels); });
+}
+
+static void push_decoded_row(ResizeDrawContext& ctx, int y, const uint8_t* row) {
+#ifdef IMG_LOG_SOURCE_HISTOGRAM
+  for (int x = 0; x < ctx.resize.sw; ++x) ++ctx.source_histogram[row[x]];
+#endif
+  if (!ctx.document.source) {
+    ctx.resize.push(y, row);
+    return;
+  }
+  if (y != ctx.document.rows || y >= ctx.resize.sh) return;
+  uint8_t* saved = ctx.document.source + (size_t)y * ctx.resize.sw;
+  const uint8_t* above = y > 0 ? saved - ctx.resize.sw : row;
+  memcpy(saved, row, ctx.resize.sw);
+  ctx.document.count_row(row, above, ctx.resize.sw);
+  ++ctx.document.rows;
+}
+
+static uint32_t finish_document_image(ResizeDrawContext& ctx) {
+  if (!ctx.document.source || ctx.document.rows != ctx.resize.sh) return 0;
+  const uint32_t started = micros();
+  const uint32_t overlay_before = loading_ui_overlay_ms();
+  const uint32_t pixels = (uint32_t)ctx.resize.sw * ctx.resize.sh;
+  ctx.document_contrast = ctx.document.white_document(pixels);
+  Serial.printf("img: white document=%d paper=%u ink=%u edges=%u pixels=%u\n",
+                ctx.document_contrast, (unsigned)ctx.document.paper, (unsigned)ctx.document.ink,
+                (unsigned)ctx.document.ink_edges, (unsigned)pixels);
+  for (int y = 0; y < ctx.resize.sh; ++y) {
+    loading_ui_poll();
+    ctx.resize.push(y, ctx.document.source + (size_t)y * ctx.resize.sw);
+  }
+  const uint32_t elapsed = micros() - started;
+  const uint32_t overlay = (loading_ui_overlay_ms() - overlay_before) * 1000U;
+  return elapsed > overlay ? elapsed - overlay : 0;
+}
+
+#ifdef IMG_LOG_SOURCE_HISTOGRAM
+static void log_source_histogram(const ResizeDrawContext& ctx, int iw, int ih, const char* path) {
+  char buckets[176] = {};
+  size_t used = 0;
+  int peak = 0;
+  uint32_t near_white = 0;
+  for (int bin = 0; bin < 16; ++bin) {
+    uint32_t count = 0;
+    for (int gray = bin * 16; gray < (bin + 1) * 16; ++gray) {
+      const uint32_t samples = ctx.source_histogram[gray];
+      count += samples;
+      if (gray < 240 && samples > ctx.source_histogram[peak]) peak = gray;
+    }
+    if (bin == 15) near_white = count;
+    used += snprintf(buckets + used, sizeof(buckets) - used, "%s%lu",
+                     bin ? "," : "", (unsigned long)count);
+  }
+  const uint32_t peak_count = ctx.source_histogram[peak];
+  Serial.printf("img: source histogram src=%dx%d sampled=%dx%d near_white_240_255=%lu "
+                "peak_below_240=%d peak_count=%lu bins=%s path=%s\n",
+                iw, ih, ctx.resize.sw, ctx.resize.sh, (unsigned long)near_white,
+                peak_count ? peak : -1, (unsigned long)peak_count, buckets, path);
+}
+#endif
+
 static void resize_free(ResizeDrawContext* ctx) {
   free(ctx->resize.rows[0]); free(ctx->resize.rows[1]);
   free(ctx->resize.sums); free(ctx->resize.sums32);
   free(ctx->resize.xmap); free(ctx->resize.output);
   free(ctx->quantized); free(ctx->tile);
   free(ctx->fs_curr); free(ctx->fs_next);
+  free(ctx->table.storage);
+  free(ctx->document.source);
 }
 
 static bool resize_init(ResizeDrawContext* ctx, const RenderGeometry& g,
-                        int sw, int sh, uint8_t* buffer, const char* path) {
+                        int sw, int sh, uint8_t* buffer, const char* path,
+                        ImageEnhancement* enhancement = nullptr, bool full_source = false) {
   init_gray_lut();
   ctx->geometry = g;
   ctx->writer.buffer = buffer;
@@ -465,6 +564,22 @@ static bool resize_init(ResizeDrawContext* ctx, const RenderGeometry& g,
     // Keep the tile in PSRAM so required decoder input rows retain SRAM priority.
     ctx->tile = (uint8_t*)ps_malloc((size_t)r.dw * ctx->tile_rows);
   }
+  if (enhancement && *enhancement == ImageEnhancement::ThinLines) {
+    ctx->table.storage = (uint8_t*)image_hot_malloc(
+        TableImageEnhancement::storage_size(r.dw), "table enhancement rows");
+    ctx->table.smooth_x = r.dw > r.sw;
+    ctx->table.smooth_y = r.dh > r.sh;
+    if (!ctx->table.storage) {
+      *enhancement = ImageEnhancement::None;
+      Serial.println("img: table enhancement skipped (out of memory)");
+    }
+  } else if (enhancement && *enhancement == ImageEnhancement::WhiteDocument &&
+             full_source && DocumentImageContrast::fits(sw, sh)) {
+    ctx->document.source = (uint8_t*)image_ps_malloc((size_t)sw * sh, "document gray source");
+    // Keep the ordinary image visible and retry document detection on the next
+    // decode if staging failed for lack of memory.
+    if (!ctx->document.source) *enhancement = ImageEnhancement::None;
+  }
   Serial.printf("img: resize path=%s weights=%u bytes\n",
                 r.dw == sw && r.dh == sh ? "identity" : (r.narrow ? "exact32" : "wide64"),
                 (unsigned)(r.xmap ? (size_t)r.dw * sizeof(GrayResampler::Axis) : 0));
@@ -475,8 +590,8 @@ static void jpeg_flush_stripe(JpegDrawContext* ctx) {
   if (ctx->stripe_y < 0) return;
   for (int row = 0; row < ctx->stripe_h; ++row) {
     loading_ui_poll();
-    ctx->draw.resize.push(ctx->stripe_y + row,
-                          ctx->stripe + (size_t)row * ctx->draw.resize.sw);
+    push_decoded_row(ctx->draw, ctx->stripe_y + row,
+                     ctx->stripe + (size_t)row * ctx->draw.resize.sw);
   }
   ctx->stripe_y = -1;
 }
@@ -567,7 +682,7 @@ static int png_draw(PNGDRAW* pDraw) {
     for (int x = 0; x < ctx->draw.resize.sw; ++x)
       ctx->gray_line[x] = ctx->gray.rgb565(ctx->line[x]);
   }
-  ctx->draw.resize.push(pDraw->y, ctx->gray_line);
+  push_decoded_row(ctx->draw, pDraw->y, ctx->gray_line);
   const uint32_t callback_us = (uint32_t)(micros() - started);
   const uint32_t overlay_us = (loading_ui_overlay_ms() - overlay_before) * 1000U;
   ctx->callback_us += callback_us > overlay_us ? callback_us - overlay_us : 0;
@@ -643,7 +758,7 @@ bool img_get_dimensions(const char* path, int* width, int* height) {
   return ok;
 }
 
-bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
+static bool draw_jpeg_4bpp(FASTEPD& disp, const char* path, ImageEnhancement& enhancement) {
   g_last_render_rect.valid = false;
   g_last_image_error = JPEG_SUCCESS;
   if (!path || !path[0]) {
@@ -712,7 +827,9 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
   if (jpg->getJPEGType() == JPEG_MODE_PROGRESSIVE) {
     decode_scale = 8; // JPEGDEC always emits progressive JPEGs at 1/8.
     decode_option = JPEG_SCALE_EIGHTH;
-  } else {
+#ifndef IMG_LOG_SOURCE_HISTOGRAM
+  } else if ((g.dst_w != g.rw || g.dst_h != g.rh) &&
+             (enhancement != ImageEnhancement::WhiteDocument || !DocumentImageContrast::fits(iw, ih))) {
     const int factors[] = {8, 4, 2};
     const int options[] = {JPEG_SCALE_EIGHTH, JPEG_SCALE_QUARTER, JPEG_SCALE_HALF};
     for (int i = 0; i < 3; ++i) {
@@ -726,11 +843,13 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
         break;
       }
     }
+#endif
   }
   int diw = (iw + decode_scale - 1) / decode_scale;
   int dih = (ih + decode_scale - 1) / decode_scale;
   JpegDrawContext ctx = {};
-  const bool resize_ready = resize_init(&ctx.draw, g, diw, dih, disp.currentBuffer(), path);
+  const bool resize_ready = resize_init(&ctx.draw, g, diw, dih, disp.currentBuffer(),
+                                        path, &enhancement, decode_scale == 1);
   if (resize_ready)
     ctx.stripe = (uint8_t*)image_hot_malloc((size_t)diw * 16, "JPEG MCU strip");
   if (!resize_ready || !ctx.stripe) {
@@ -749,7 +868,12 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
   const uint32_t decode_overlay_t0 = loading_ui_overlay_ms();
   int rc = jpg->decode(0, 0, decode_option);
   jpeg_flush_stripe(&ctx);
+  if (rc != 0) ctx.callback_us += finish_document_image(ctx.draw);
   uint32_t decode_ms = millis() - decode_t0 - (loading_ui_overlay_ms() - decode_overlay_t0);
+#ifdef IMG_LOG_SOURCE_HISTOGRAM
+  if (rc != 0 && ctx.draw.resize.next_y == ctx.draw.resize.dh)
+    log_source_histogram(ctx.draw, iw, ih, path);
+#endif
   resize_free(&ctx.draw);
   free(ctx.stripe);
   if (rc == 0 || ctx.draw.resize.next_y != ctx.draw.resize.dh) {
@@ -771,7 +895,7 @@ bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
   return true;
 }
 
-bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
+static bool draw_png_4bpp(FASTEPD& disp, const char* path, ImageEnhancement& enhancement) {
   g_last_render_rect.valid = false;
   g_last_image_error = PNG_SUCCESS;
   if (!path || !path[0]) {
@@ -837,7 +961,8 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   PngDrawContext ctx = {};
   ctx.png = png;
   ctx.gray.init();
-  const bool resize_ready = resize_init(&ctx.draw, g, iw, ih, disp.currentBuffer(), path);
+  const bool resize_ready = resize_init(&ctx.draw, g, iw, ih, disp.currentBuffer(),
+                                        path, &enhancement, true);
   if (resize_ready)
     ctx.gray_line = (uint8_t*)image_hot_malloc((size_t)iw, "PNG gray row");
   if (!resize_ready || !ctx.gray_line) {
@@ -851,6 +976,7 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
   const uint32_t decode_overlay_t0 = loading_ui_overlay_ms();
   int rc = png->decode(&ctx, PNG_FAST_PALETTE); // no CRC; fast RGB565 palette
   if (ctx.allocation_failed) rc = PNG_MEM_ERROR;
+  if (rc == PNG_SUCCESS) ctx.callback_us += finish_document_image(ctx.draw);
   if (rc == PNG_SUCCESS && ctx.draw.resize.next_y != ctx.draw.resize.dh)
     rc = PNG_INVALID_FILE;
   uint32_t decode_ms = millis() - decode_t0 - (loading_ui_overlay_ms() - decode_overlay_t0);
@@ -859,6 +985,9 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
     if (g_last_image_error == PNG_SUCCESS) g_last_image_error = rc;
     Serial.printf("img: png decode error %d err=%d\n", rc, png->getLastError());
   }
+#ifdef IMG_LOG_SOURCE_HISTOGRAM
+  else log_source_histogram(ctx.draw, iw, ih, path);
+#endif
 
   resize_free(&ctx.draw); free(ctx.line); free(ctx.gray_line);
   png->close();
@@ -871,6 +1000,16 @@ bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
                   (unsigned)(ctx.callback_us / 1000));
   }
   return rc == PNG_SUCCESS;
+}
+
+bool img_draw_jpeg_4bpp_from_sd(FASTEPD& disp, const char* path) {
+  auto enhancement = ImageEnhancement::None;
+  return draw_jpeg_4bpp(disp, path, enhancement);
+}
+
+bool img_draw_png_4bpp_from_sd(FASTEPD& disp, const char* path) {
+  auto enhancement = ImageEnhancement::None;
+  return draw_png_4bpp(disp, path, enhancement);
 }
 
 // ══════════════════════════════════════════════════�?
@@ -913,8 +1052,13 @@ static const uint32_t TMP_FLAG_NATIVE_RECT = 1U;
 static const uint32_t TMP_FLAG_LINEAR_GRAY = 2U;
 static const uint32_t TMP_FLAG_FULLSCREEN = 4U;
 static const uint32_t TMP_FLAG_FS_DITHER = 8U;
+static const uint32_t TMP_FLAG_TABLE_ENHANCEMENT = 16U;
+static const uint32_t TMP_FLAG_DOCUMENT_AUTO_ROWS = 32U;
+static const uint32_t TMP_FLAG_DOCUMENT_AUTO_2D = 64U;
+static const uint32_t TMP_FLAG_WHITE_DOCUMENT_ONLY = 128U;
 static const uint32_t TMP_FLAG_KNOWN = TMP_FLAG_NATIVE_RECT | TMP_FLAG_LINEAR_GRAY |
-                                       TMP_FLAG_FULLSCREEN | TMP_FLAG_FS_DITHER;
+    TMP_FLAG_FULLSCREEN | TMP_FLAG_FS_DITHER | TMP_FLAG_TABLE_ENHANCEMENT |
+    TMP_FLAG_DOCUMENT_AUTO_ROWS | TMP_FLAG_DOCUMENT_AUTO_2D | TMP_FLAG_WHITE_DOCUMENT_ONLY;
 static const uint32_t TMP_DATA_OFFSET = 512U;
 static_assert(sizeof(TmpHdr) <= TMP_DATA_OFFSET, "cache header exceeds aligned block");
 
@@ -1509,8 +1653,13 @@ void img_cache_batch_end() {
 // ── 通用缓存显示实现（JPG/PNG 共用�?──
 // render_fn 返回 true=渲染成功
 static bool show_cached_impl(FASTEPD& disp, const char* img_path,
-                             bool (*render_fn)(FASTEPD&, const char*)) {
+                             bool (*render_fn)(FASTEPD&, const char*, ImageEnhancement&),
+                             ImageEnhancement enhancement) {
     if (!img_path || !img_path[0]) return false;
+#ifdef IMG_LOG_SOURCE_HISTOGRAM
+    // Decode every debug sample without reusing or replacing a production raster.
+    return render_fn(disp, img_path, enhancement);
+#endif
 
     g_last_image_error = 0;
 
@@ -1537,7 +1686,8 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
     const uint32_t expected_flags = TMP_FLAG_NATIVE_RECT |
         (linear_gray ? TMP_FLAG_LINEAR_GRAY : 0U) |
         (g_force_fullscreen ? TMP_FLAG_FULLSCREEN : 0U) |
-        (img_path_uses_fs_dither(img_path) ? TMP_FLAG_FS_DITHER : 0U);
+        (img_path_uses_fs_dither(img_path) ? TMP_FLAG_FS_DITHER : 0U) |
+        (enhancement == ImageEnhancement::WhiteDocument ? TMP_FLAG_WHITE_DOCUMENT_ONLY : 0U);
     // ── 1. 读缓�?──
     uint32_t t0 = millis();
     FILE* fc = fopen(cpath, "rb");
@@ -1601,7 +1751,8 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
     // This needs no extra framebuffer snapshot and works under memory pressure.
     if (!g_target_rect_enabled && have_source_stat)
         loading_ui_promote(LOADING_UI_IMAGE_CACHE, img_path);
-    if (!render_fn(disp, img_path)) {
+    auto applied = enhancement;
+    if (!render_fn(disp, img_path, applied)) {
         if (g_last_image_error <= 0) g_last_image_error = 1;
         if (have_source_stat)
             store_failure_marker(img_path, source_st, g_last_image_error);
@@ -1616,7 +1767,7 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
     bool rect_ok = rect.valid && rect.x >= 0 && rect.y >= 0 &&
                    rect.x + rect.w <= native_w && rect.y + rect.h <= native_h;
     bool deferred = false;
-    if (rect_ok && have_source_stat) {
+    if (rect_ok && have_source_stat && applied == enhancement) {
         TmpHdr hdr = {};
         hdr.magic = TMP_MAGIC;
         hdr.version = TMP_VERSION;
@@ -1656,18 +1807,18 @@ static bool show_cached_impl(FASTEPD& disp, const char* img_path,
     return true;
 }
 
-bool img_show_jpg_cached(FASTEPD& disp, const char* jpg_path) {
+bool img_show_jpg_cached(FASTEPD& disp, const char* jpg_path, bool auto_white_document) {
     loading_ui_begin();
-    const bool ok = show_cached_impl(disp, jpg_path,
-                                     img_draw_jpeg_4bpp_from_sd);
+    const bool ok = show_cached_impl(disp, jpg_path, draw_jpeg_4bpp,
+        auto_white_document ? ImageEnhancement::WhiteDocument : ImageEnhancement::None);
     loading_ui_end();
     return ok;
 }
 
-bool img_show_png_cached(FASTEPD& disp, const char* png_path) {
+bool img_show_png_cached(FASTEPD& disp, const char* png_path, bool auto_white_document) {
     loading_ui_begin();
-    const bool ok = show_cached_impl(disp, png_path,
-                                     img_draw_png_4bpp_from_sd);
+    const bool ok = show_cached_impl(disp, png_path, draw_png_4bpp,
+        auto_white_document ? ImageEnhancement::WhiteDocument : ImageEnhancement::None);
     loading_ui_end();
     return ok;
 }
@@ -1695,13 +1846,16 @@ void img_draw_error_placeholder(FASTEPD& disp, const char* img_path,
 }
 
 // Cover composition owns its geometry and restores every image-viewer option.
-bool img_draw_cover(FASTEPD& disp,const char* path,bool png,int x,int y,int width,int height,bool fs,bool linear,int mask_paint){
+bool img_draw_cover(FASTEPD& disp,const char* path,bool png,int x,int y,int width,int height,bool fs,bool linear,int mask_paint,bool thin_lines){
  const int rotation=g_img_rotation,tx=g_target_x,ty=g_target_y,tw=g_target_w,th=g_target_h;
  const bool target=g_target_rect_enabled,exact=g_cover_exact,dither=g_floyd_steinberg,gray=g_force_linear_gray;
  const int previous_paint = g_cover_mask_paint;
  g_cover_exact=true;g_cover_mask_paint=mask_paint;g_img_rotation=0;g_floyd_steinberg=fs;g_force_linear_gray=linear;
  img_set_target_rect(x,y,width,height);
- const bool ok=png?img_draw_png_4bpp_from_sd(disp,path):img_draw_jpeg_4bpp_from_sd(disp,path);
+ const auto requested=thin_lines?ImageEnhancement::ThinLines:ImageEnhancement::None;
+ auto applied=requested;
+ const bool ok=png?draw_png_4bpp(disp,path,applied):draw_jpeg_4bpp(disp,path,applied);
  g_cover_exact=exact;g_cover_mask_paint=previous_paint;g_img_rotation=rotation;g_floyd_steinberg=dither;g_force_linear_gray=gray;
- g_target_rect_enabled=target;g_target_x=tx;g_target_y=ty;g_target_w=tw;g_target_h=th;return ok;
+ g_target_rect_enabled=target;g_target_x=tx;g_target_y=ty;g_target_w=tw;g_target_h=th;
+ return ok&&applied==requested;
 }

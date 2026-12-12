@@ -4,6 +4,7 @@
 #include "btn.h"
 #include "sysmode.h"
 #include "utf8font.h"
+#include "ui_assets.h"
 #include "ui_layout.h"
 
 static FASTEPD* g_launcher_disp = nullptr;
@@ -15,6 +16,13 @@ static constexpr int kItemHeightMax = 440;
 static constexpr int kItemGap = 35;
 static constexpr int kItemWidth = 1220;
 static constexpr int kSelectionLineWidth = 6;
+
+static constexpr const char* kLauncherIconsOc1[APP_LAUNCHER_COUNT] = {
+    "bookshelf.bmp", "gallery.bmp", "folder.bmp",
+};
+static constexpr const char* kLauncherIconsTc2[APP_LAUNCHER_COUNT] = {
+    "bookshelf_s.bmp", "gallery_s.bmp", "folder_s.bmp",
+};
 
 static const char* const kLauncherLabels[APP_LAUNCHER_COUNT] = {
     "阅读器",
@@ -107,19 +115,69 @@ static void refresh_selection(int previous, int current) {
     t2_btn_capture_end();
 }
 
-static void draw_launcher() {
-    if (!g_launcher_disp) return;
+static uint32_t bmp_u32(const uint8_t* p) {
+    return uint32_t(p[0]) | (uint32_t(p[1]) << 8) |
+           (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+}
+
+static const char* const* launcher_icon_names(int width, int height) {
+    if (width == 2070 && height == 2760) return kLauncherIconsOc1;
+    if (width == 1404 && height == 1872) return kLauncherIconsTc2;
+    return nullptr;
+}
+
+static const uint8_t* launcher_icon_pixels(const char* name, uint32_t size, size_t stride) {
+    constexpr size_t kMinOffset = 14 + 40 + 16 * 4;
+    const UiAsset asset = ui_asset_find(name);
+    const uint8_t* bmp = asset.data;
+    if (!bmp || asset.size < kMinOffset || bmp[0] != 'B' || bmp[1] != 'M' ||
+        bmp_u32(bmp + 14) != 40 || bmp_u32(bmp + 18) != size ||
+        bmp_u32(bmp + 22) != size || bmp[26] != 1 || bmp[27] != 0 ||
+        bmp[28] != 4 || bmp[29] != 0 || bmp_u32(bmp + 30) != 0) return nullptr;
+
+    const size_t offset = bmp_u32(bmp + 10);
+    if (offset < kMinOffset || offset > asset.size ||
+        asset.size - offset < stride * size) return nullptr;
+    return bmp + offset;
+}
+
+static void draw_launcher_icon(FASTEPD& disp, const uint8_t* pixels, int size,
+                               size_t stride, int x, int y) {
+    for (int row = 0; row < size; ++row) {
+        const uint8_t* src = pixels + (size - 1 - row) * stride;
+        for (int col = 0; col < size; ++col) {
+            const uint8_t packed = src[col / 2];
+            // The generated BMP palette indexes match the panel's gray levels.
+            const uint8_t gray = (col & 1) ? (packed & 15) : (packed >> 4);
+            if (gray != 15) disp.drawPixelFast(x + col, y + row, gray);
+        }
+    }
+}
+
+static bool draw_launcher() {
+    if (!g_launcher_disp) return false;
 
     FASTEPD& disp = *g_launcher_disp;
-    disp.setMode(BB_MODE_1BPP);
-    disp.fillScreen(BBEP_WHITE);
-
     const int screen_w = disp.width();
     const int screen_h = disp.height();
+    const int icon_size = launcher_icon_size(disp);
+    const size_t icon_stride = (icon_size + 7) / 8 * 4;
+    const auto* icon_names = launcher_icon_names(screen_w, screen_h);
+    const uint8_t* icons[APP_LAUNCHER_COUNT] = {};
+    bool use_grayscale = false;
+    if (icon_names) {
+        for (int i = 0; i < APP_LAUNCHER_COUNT; ++i) {
+            if (!icon_names[i]) continue;
+            icons[i] = launcher_icon_pixels(icon_names[i], icon_size, icon_stride);
+            use_grayscale |= icons[i] != nullptr;
+        }
+    }
+    disp.setMode(use_grayscale ? BB_MODE_4BPP : BB_MODE_1BPP);
+    disp.fillScreen(use_grayscale ? 15 : BBEP_WHITE);
+
     const int item_x = launcher_item_x(disp);
     const int first_y = launcher_first_y(disp);
     const int item_h = launcher_item_height(disp);
-    const int icon_size = launcher_icon_size(disp);
     const int padding = (item_h - icon_size) / 2;
     const UiLayout ui = ui_layout(disp.width(), disp.height());
     const FontIndexHeader* font = utf8font_header();
@@ -137,7 +195,10 @@ static void draw_launcher() {
 
         const int icon_x = item_x + padding;
         const int icon_y = y + padding;
-        disp.drawRect(icon_x, icon_y, icon_size, icon_size, BBEP_BLACK);
+        if (icons[i])
+            draw_launcher_icon(disp, icons[i], icon_size, icon_stride, icon_x, icon_y);
+        else
+            disp.drawRect(icon_x, icon_y, icon_size, icon_size, BBEP_BLACK);
 
         const int text_x = icon_x + icon_size + ui.px(90);
         const int text_y = y + (item_h - font_h) / 2;
@@ -165,6 +226,7 @@ static void draw_launcher() {
     sysmode_draw_footer_text(disp, footer_warning, time_text,
                              screen_w - time_w - 5, footer_y,
                              screen_w - 5, font_h);
+    return use_grayscale;
 }
 
 void app_launcher_init(FASTEPD& disp) {
@@ -181,8 +243,14 @@ void app_launcher_show() {
         // needed before composing the launcher framebuffer.
         g_launcher_first_show = false;
     }
-    draw_launcher();
+    const bool used_grayscale = draw_launcher();
     g_launcher_disp->fullUpdate(CLEAR_FAST, false);
+    if (used_grayscale) {
+        // The frame is already visible. Seed it into both 1bpp planes so
+        // navigation only updates the old and new frames over the gray page.
+        g_launcher_disp->begin1bppOverlay(BBEP_WHITE, BBEP_WHITE);
+        draw_selection_frame(*g_launcher_disp, g_launcher_selected, BBEP_BLACK);
+    }
     g_launcher_disp->backupPlane();
     t2_btn_capture_end();
 }

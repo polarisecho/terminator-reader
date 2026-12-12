@@ -2,10 +2,12 @@
 #include <stdint.h>
 #include <string.h>
 #include "reader_cloud_protocol.h"
+#include "cover_logo_geometry.h"
+#include "reader_workbench.h"
 
 enum CoverKind {
     COVER_TEXT, COVER_LINE, COVER_RECT, COVER_CIRCLE, COVER_IMAGE,
-    COVER_WEATHER_NOW, COVER_WEATHER_HOURLY, COVER_WEATHER_DAILY
+    COVER_WEATHER_NOW, COVER_WEATHER_HOURLY, COVER_WEATHER_DAILY, COVER_LOGO, COVER_WORKBENCH
 };
 enum CoverBackground { COVER_NO_BACKGROUND, COVER_BLACK_BACKGROUND, COVER_WHITE_BACKGROUND };
 struct CoverElement {
@@ -15,8 +17,12 @@ struct CoverElement {
     int paint; // -1 invert existing pixel, otherwise 0..15 grayscale
     CoverBackground background;
     int forecast_count; // Zero uses the default for existing designs.
+    ReaderWorkbenchKind workbench_kind;
+    int workbench_rows;
+    CoverLogo logo;
+    int logo_scale, logo_hidden;
     bool image_mask;
-    bool floyd_steinberg, linear_gray;
+    bool floyd_steinberg, linear_gray, thin_line_enhancement;
     bool vertical;
     bool fill;
     int time_style; // 0 static, 1 HH:MM, 2 Chinese digits
@@ -33,7 +39,7 @@ inline bool cover_is_weather(CoverKind kind) {
            kind == COVER_WEATHER_DAILY;
 }
 inline bool cover_is_dynamic(const CoverElement& element) {
-    return element.time_style || cover_is_weather(element.kind);
+    return element.time_style || cover_is_weather(element.kind) || element.kind == COVER_WORKBENCH;
 }
 inline int cover_weather_count(const CoverElement& e) {
     return e.forecast_count ? e.forecast_count : e.kind == COVER_WEATHER_DAILY ? 5 : 8;
@@ -68,12 +74,26 @@ inline bool boot_cover_geometry_valid(const BootCover& c) {
         case COVER_CIRCLE:
             if(e.radius<1 || e.radius>4096 || e.stroke<1 || e.stroke>e.radius) return false;
             break;
+        case COVER_LOGO:
+            if (e.logo != COVER_LOGO_FANTASY || e.logo_scale < COVER_LOGO_MIN_SCALE ||
+                e.logo_scale > COVER_LOGO_MAX_SCALE || e.logo_hidden < 0 ||
+                e.logo_hidden > COVER_LOGO_PARTS || e.stroke < 1 ||
+                e.stroke > std::max(1, UiLayout{c.width}.px(COVER_LOGO_CROSS_HALF))) return false;
+            break;
         case COVER_WEATHER_NOW:
         case COVER_WEATHER_HOURLY:
         case COVER_WEATHER_DAILY:
             if (e.x < 0 || e.y < 0 || e.width < (e.kind == COVER_WEATHER_NOW ? 320 : 520) ||
                 e.height < (e.kind == COVER_WEATHER_NOW ? 150 : 200) ||
                 e.width > c.width - e.x || e.height > c.height - e.y) return false;
+            break;
+        case COVER_WORKBENCH:
+            if (e.workbench_kind < VP_TODO || e.workbench_kind >= VP_BLOCK_COUNT ||
+                e.workbench_rows < 1 || e.workbench_rows > READER_WORKBENCH_MAX_ROWS ||
+                e.font_size < 16 || e.font_size > 128 || e.x < 0 || e.y < 0 ||
+                e.width < e.font_size * 6 || e.width > c.width - e.x ||
+                reader_workbench_height(e.workbench_kind, e.font_size, e.workbench_rows) > c.height - e.y)
+                return false;
             break;
         case COVER_TEXT: {
             const size_t size=strnlen(e.text,sizeof(e.text));

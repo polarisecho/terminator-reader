@@ -4,6 +4,7 @@
 
 // All entry points run on the app task. Only bounded HTTPS work runs off-task.
 void reader_cloud_init();
+bool reader_cloud_configured();
 bool reader_cloud_offline();
 // Apply only when a previous VP request has finished.
 bool reader_cloud_set_offline(bool enabled);
@@ -14,7 +15,12 @@ void reader_cloud_cancel_binding();
 bool reader_cloud_sync(bool manual,bool full=true);
 // Independently of reading-history upload preferences; reports actual portrait geometry.
 bool reader_cloud_sync_cover(int width, int height);
-void reader_cloud_book_closed(bool primary);
+bool reader_cloud_sync_workbench();
+void reader_cloud_queue_workbench();
+void reader_cloud_refresh_workbench_for_cover();
+struct ReaderWorkbenchSnapshot;
+const ReaderWorkbenchSnapshot* reader_cloud_workbench();
+void reader_cloud_queue_reading_sync(bool primary);
 bool reader_cloud_busy();
 // Includes automatic work queued behind an active request.
 bool reader_cloud_pending();

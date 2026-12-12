@@ -9,7 +9,7 @@
 
 ## 图片来源
 
-源文件是用户提供的 `晨昏线.dwg` 和 `logo_1e.dwg`。AutoCAD Core Console 对工作区副本执行 DXFOUT，未修改 Documents 中的原件。
+源文件是用户提供的 `晨昏线.dwg` 和 `logo_1e.dwg`。在 `tool/epub_font_test/assets/` 中运行 AutoCAD Core Console，通过相应的 `export-*.scr` 脚本将工作区中的 DWG 副本导出为 DXF。
 `render_logos.py` 对导出的 ARC、CIRCLE、ELLIPSE、LINE、LWPOLYLINE、SPLINE 几何作白底黑线栅格化；星芒/星环局部来自原图上部，不是重新设计。行内版本加宽显示线以适应小尺寸。
 
 ## 重建与验证

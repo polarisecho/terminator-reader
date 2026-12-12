@@ -1,6 +1,6 @@
 # 主书架跨设备同步与联网闹钟（2026-10-28）
 
-默认增量同步仅上传阅读器“书架”（/Books/Shelf）当前存在的书籍。全量同步先弹出确认，再包含“待看、书架、完成”（/Books/Inbox、Shelf、Finished）当前存在的书籍；移出这三个目录的历史记录不会重新上传。S2 的书名、文件名、时间、进度、书签、内容均不上传、不恢复；记录读取主书架 data/books 与 reading-days，并按上述现有书籍哈希过滤，S2 数据在 data/s2。书籍文件不上传。
+默认增量同步补传阅读器“书架”和“完成”（/Books/Shelf、Finished）中还未收到确认的时长、进度和书签。全量同步先弹出确认，再包含“待看、书架、完成”（/Books/Inbox、Shelf、Finished）当前存在的书籍。移出这三个目录的历史记录不会重新上传。S2 的书名、文件名、时间、进度、书签、内容均不上传、不恢复。记录读取主书架 data/books 与 reading-days，并按上述现有书籍哈希过滤，S2 数据在 data/s2。书籍文件不上传。
 
 ## 记录身份和升级
 
@@ -13,10 +13,12 @@
 ## 书籍备份与账号书签
 
 每本主书架书保存 cloud.bin 快照：内容哈希、EPUB 标题、累计秒数、页码索引（从 0 起）、总页数、正文 offset/flags、5 个书签位置和参考页码、单来源递增 revision。旧 state.bin 在首次全量扫描时迁移，旧数据的页码暂为 -1；重新打开并退出后补齐标题和分页信息。
-备份按账号、来源、书哈希保存；网页显示从 1 起的参考页数。进度可通过显式下载应用；自动上传不改变本机阅读位置。
+备份按账号、来源、书哈希保存。网页显示已备份的书签槽位。进度可通过显式下载应用；自动上传不改变本机阅读位置。
 共享书签按账号、书哈希保存。新来源首次上传不会覆盖已有共享书签；已知来源只有书签内容实际改变并且 revision 更新时才更新共享书签，单纯阅读时间变化或重试不会覆盖。多个来源离线都改过书签时，以最后成功上传的整组 5 个书签为准。
 上传完成后保存版本回执；书签和阅读位置只在用户选择下载后应用。S2 跳过这一路径。
 同步开始时要求书籍关闭；下载返回时若书籍已打开则停止应用，退出后重试。书签的参考页码随上传设备分页变化，恢复使用 offset/flags。
+
+每次上传也同步主书架三个目录的书籍状态。网站在书签旁显示「待看 / 未开始」「书架 / 阅读中」或「已完成」，包括从未打开的书。状态按账号、卡来源和书籍哈希存储，仅保留最新状态及其变更时间。在阅读器上移动书籍时记录移动时间，可离线保存后补传。首次发现的旧书、电脑移目录和时钟无效时，页面仅显示状态。下载阅读备份时使用卡上现有目录。
 
 ## 设置入口与闹钟
 
@@ -71,11 +73,10 @@ The website book-time panel reads `/api/book-times` from account-owned `reader_b
 - Ordinary upload: compare all local records for books currently in primary
   Shelf, collect changed cloud versions, ask once, then transfer with guarded
   cloud versions. This is a distinct menu entry.
-- Incremental / one-click / automatic book close: select only snapshots whose
-  account receipt is missing or older than the local revision; automatic close
-  additionally restricts to that book. Send `overwrite:true` directly without
-  fetching or comparing cloud heads. Record receipts only after a valid server
-  version response. Daily history still uses its independent idempotent receipts.
+- Incremental / one-click / automatic book close: retry pending snapshots for
+  all books in primary Shelf and Finished. Guard each upload with the last
+  confirmed cloud version and save a receipt after the server confirms. Daily
+  history uses independent receipts for the same folders.
 - Full upload: primary Inbox/Shelf/Finished records overwrite the corresponding
   canonical cloud documents, including lower time/progress and shared bookmarks.
   It does not delete books outside the selected scope. No version comparison.
@@ -98,8 +99,9 @@ an early monthly match for a distant one-time alarm is silently re-armed and
 returns to deep sleep without replacing the display. Hardware wake validation
 remains required.
 
-System Settings -> Cover sleep preserve image (`reader/sleep_cover`, default
-true) skips the shutdown drawing only on the initial boot-cover screen. It
-still powers the panel down, checks the power transition and enters deep sleep.
-Other pages retain the shutdown page, and real alarm wakes retain their alarm
-background/time rendering.
+Settings → Sync → Startup and Standby controls the deep-sleep screen
+source (`reader/sleep_cover`, defaults to the startup cover) and whether to skip
+the startup screen (`reader/skip_boot_cover`, enabled by default). The local
+portal can save a separate standby layout on the SD card. Deep sleep draws the
+selected layout before verifying panel power-down. RTC alarm wakes retain
+their alarm background and time rendering.

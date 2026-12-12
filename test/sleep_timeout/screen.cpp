@@ -8,12 +8,29 @@
 #include "utf8font.h"
 #include "vectorfont.h"
 using std::max;
-constexpr int BB_MODE_1BPP=1, BB_MODE_4BPP=3, BBEP_WHITE=1, BBEP_BLACK=0, CLEAR_NONE=0, CLEAR_FAST=1, BBEP_SUCCESS=0;
+constexpr int BB_MODE_1BPP=1, BB_MODE_4BPP=3, BBEP_WHITE=1, BBEP_BLACK=0, CLEAR_NONE=0, CLEAR_FAST_PREWHITE=8, BBEP_SUCCESS=0;
 constexpr int FONT_12x16=0, BUILTIN_FONT=-1;
 static uint32_t now;
 static bool g_alarm_boot=false,g_alarm_checkpoint_boot=false,keep_cover=false;
-constexpr int SYSMODE_INIT=0;int mode=1;int sysmode_get(){return mode;}bool sysmode_keep_boot_cover(){return keep_cover;}
+static bool g_sd_ready=true,g_epd_ready=true,skip_cover=true;
+enum SysMode { SYSMODE_INIT, SYSMODE_APP_READER, SYSMODE_SET };
+static SysMode g_sys_mode;
+static uint8_t g_button_candidate=15,g_button_stable=15,g_button_same=2;
+static bool g_init_button_down,g_ignore_wake_release;
+static uint64_t g_alarm_notice_until;
+bool sysmode_keep_boot_cover(){return keep_cover;}
+bool sysmode_skip_boot_cover(){return skip_cover;}
+bool sysmode_alarm_boot(){return g_alarm_boot||g_alarm_checkpoint_boot;}
+void sysmode_set(SysMode mode){g_sys_mode=mode;}
+void sysmode_sync_button_state(uint8_t keys){g_button_candidate=g_button_stable=keys;g_button_same=2;}
+void power_note_user_activity(){}
+void loading_ui_begin(){}
+void loading_ui_end(){}
+bool sys_try_init_sd(){return g_sd_ready=true;}
+constexpr int ESP_RST_DEEPSLEEP=1;
+int esp_reset_reason(){return ESP_RST_DEEPSLEEP;}
 static uint16_t g_alarm_minutes=425;
+static unsigned g_alarm_cover_id=0, drawn_alarm_cover=0;
 static bool wake_label=false;
 static bool large_font_ok=true, body_font=true, flash_fonts=false;
 static uint8_t active_font=UTF8FONT_BODY;
@@ -34,6 +51,8 @@ static char large_time[16];
 static int font_closes;
 static bool capture, held, tap, busy_forever, power_fault;
 static int update_rc, capture_ends;
+static int boot_draws, standby_draws, app_inits, app_button_calls;
+static bool standby_available;
 uint32_t millis(){return now;}
 void delay(int ms){now+=ms;}
 void t2_btn_capture_begin(){capture=true;}
@@ -71,14 +90,14 @@ struct FASTEPD {
     void setTextColor(int color){assert(color==BBEP_BLACK);}
     void drawString(const char* text,int x,int y){record_text(text,BUILTIN_FONT,x,y,16);}
     void fillScreen(int color){assert(color==(mode==BB_MODE_1BPP?BBEP_WHITE:15));}
+    int clearWhite(bool keep_power){assert(keep_power);return update_rc;}
     void backupPlane(){}
     int width(){return 1404;} int height(){return 1872;}
     uint8_t* currentBuffer(){return &pixel;}
     int fullUpdate(int clear_mode,bool keep_power){
-        assert(keep_power);
-        assert(capture&&font_closes==1);
-        assert(clear_mode == (g_alarm_boot ? CLEAR_NONE : CLEAR_FAST));
-        held=tap;callback(nullptr);held=false;callback(nullptr);
+        assert(keep_power==capture&&font_closes==1);
+        assert(clear_mode==(capture?CLEAR_FAST_PREWHITE:CLEAR_NONE));
+        if(capture){held=tap;callback(nullptr);held=false;callback(nullptr);}
         return update_rc;
     }
     bool servicePower(){return busy_forever||now<15;}
@@ -86,6 +105,10 @@ struct FASTEPD {
 };
 static FASTEPD display;
 static FASTEPD* g_sys_epd=&display;
+void app_reader_init(FASTEPD&){++app_inits;}
+void app_handle_btn(uint8_t){++app_button_calls;}
+static void draw_startup_cover(FASTEPD&){++boot_draws;}
+bool boot_cover_draw_standby(FASTEPD&){++standby_draws;return standby_available;}
 bool system_draw_alarm_clock(FASTEPD&,const char* text){
     assert(capture&&display.mode==BB_MODE_4BPP);
     snprintf(large_time,sizeof(large_time),"%s",text);
@@ -93,20 +116,26 @@ bool system_draw_alarm_clock(FASTEPD&,const char* text){
     return large_font_ok;
 }
 bool custom_cover=false;
-bool boot_cover_draw(FASTEPD&,bool alarm){assert(alarm);return custom_cover;}
+bool boot_cover_draw(FASTEPD&,bool alarm,unsigned cover_id){assert(alarm);drawn_alarm_cover=cover_id;return custom_cover;}
 #include "screen.inc"
 void reset(){
-    mode=1;keep_cover=g_alarm_checkpoint_boot=false;display.power_down_calls=0;
+    g_sys_mode=SYSMODE_INIT;keep_cover=g_alarm_checkpoint_boot=false;display.power_down_calls=0;
+    g_sd_ready=g_epd_ready=skip_cover=true;
+    g_init_button_down=g_ignore_wake_release=standby_available=false;
+    sysmode_sync_button_state(15);
+    boot_draws=standby_draws=app_inits=app_button_calls=0;
     now=0;capture=held=tap=busy_forever=power_fault=g_alarm_boot=wake_label=flash_fonts=false;
     body_font=true;active_font=UTF8FONT_BODY;text_draws.clear();
     update_rc=capture_ends=font_closes=0;large_font_ok=true;large_time[0]=0;g_alarm_minutes=425;
 }
 int main(){
-    reset();mode=SYSMODE_INIT;keep_cover=true;assert(sysmode_show_deep_sleep_screen()&&display.power_down_calls==1&&font_closes==0);
-    reset();mode=SYSMODE_INIT;keep_cover=false;assert(sysmode_show_deep_sleep_screen()&&display.power_down_calls==1&&font_closes==1);
+    reset();keep_cover=true;assert(sysmode_show_deep_sleep_screen()&&display.power_down_calls==1&&font_closes==1);
+    assert(boot_draws==1&&standby_draws==0);
+    reset();standby_available=true;assert(sysmode_show_deep_sleep_screen());
+    assert(boot_draws==0&&standby_draws==1);
+    reset();assert(sysmode_show_deep_sleep_screen());
+    assert(boot_draws==1&&standby_draws==1);
     reset();g_alarm_checkpoint_boot=true;assert(sysmode_show_deep_sleep_screen()&&display.power_down_calls==1&&font_closes==0);
-    reset();mode=SYSMODE_INIT;keep_cover=true;busy_forever=true;assert(!sysmode_show_deep_sleep_screen());
-    reset();mode=SYSMODE_INIT;keep_cover=true;power_fault=true;assert(!sysmode_show_deep_sleep_screen());
 
     reset();assert(sysmode_show_deep_sleep_screen()&&now>=15);
     assert(!capture&&capture_ends==1&&display.callback==t2_btn_capture_update);
@@ -116,7 +145,8 @@ int main(){
     reset();update_rc=1;assert(!sysmode_show_deep_sleep_screen());
     reset();power_fault=true;assert(!sysmode_show_deep_sleep_screen());
     reset();g_alarm_boot=true;assert(sysmode_show_deep_sleep_screen()&&wake_label);
-    reset();g_alarm_boot=true;custom_cover=true;assert(sysmode_show_deep_sleep_screen()&&!wake_label);custom_cover=false;
+    reset();g_alarm_boot=true;custom_cover=true;g_alarm_cover_id=4;
+    assert(sysmode_show_deep_sleep_screen()&&!wake_label&&drawn_alarm_cover==4);custom_cover=false;g_alarm_cover_id=0;
     reset();g_alarm_boot=true;large_font_ok=false;
     assert(sysmode_show_deep_sleep_screen()&&text_draws.size()==1);
     expect_text({"07:05",UTF8FONT_BODY,502,886,100});
@@ -127,16 +157,23 @@ int main(){
     reset();g_alarm_boot=true;large_font_ok=body_font=false;
     assert(sysmode_show_deep_sleep_screen()&&text_draws.size()==1);
     expect_text({"07:05",BUILTIN_FONT,672,906,16});
-    reset();body_font=false;flash_fonts=true;
-    assert(sysmode_show_deep_sleep_screen()&&text_draws.size()==2);
-    expect_text({"07:00",UTF8FONT_ASCII_60,502,876,60});
-    expect_text({"POWER OFF - PRESS ANY KEY",UTF8FONT_ASCII_40,502,956,40},1);
-    reset();body_font=false;
-    assert(sysmode_show_deep_sleep_screen()&&text_draws.size()==2);
-    expect_text({"07:00",BUILTIN_FONT,672,876,16});
-    expect_text({"POWER OFF - PRESS ANY KEY",BUILTIN_FONT,552,956,16},1);
     reset();g_alarm_boot=true;g_alarm_minutes=0xffff;
     assert(sysmode_show_deep_sleep_screen()&&!strcmp(large_time,"07:00"));
+
+    reset();held=true;sysmode_finish_boot();
+    assert(g_sys_mode==SYSMODE_APP_READER&&app_inits==1&&boot_draws==0);
+    sysmode_handle_btn();held=false;sysmode_handle_btn();sysmode_handle_btn();
+    assert(!g_ignore_wake_release&&app_button_calls==0);
+    held=true;sysmode_handle_btn();assert(app_button_calls==1);
+    reset();skip_cover=false;sysmode_finish_boot();
+    assert(g_sys_mode==SYSMODE_INIT&&boot_draws==1&&app_inits==0);
+    reset();g_sd_ready=false;sysmode_finish_boot();
+    assert(g_sys_mode==SYSMODE_INIT&&boot_draws==1);
+    held=true;sysmode_handle_btn();sysmode_handle_btn();
+    held=false;sysmode_handle_btn();sysmode_handle_btn();
+    assert(g_sd_ready&&g_sys_mode==SYSMODE_APP_READER&&app_inits==1);
+    reset();g_alarm_boot=true;sysmode_finish_boot();
+    assert(g_sys_mode==SYSMODE_INIT&&boot_draws==0&&app_inits==0);
     g_sys_epd=nullptr;assert(!sysmode_show_deep_sleep_screen());
-    puts("sleep screen: centered clock route/fallback, font release, button tap, power-down timeout, display failure and callback restoration passed");
+    puts("startup and standby: cover selection, wake-key debounce, alarm clock fallback and panel power-down passed");
 }

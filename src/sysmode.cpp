@@ -1,9 +1,11 @@
 #include "sysmode.h"
 #include <Preferences.h>
 #include "reader_alarm.h"
+#include "reader_cloud.h"
 #include "btn.h"
 #include "loading_ui.h"
 #include "app_reader.h"
+#include "app_settings.h"
 #include "FastEPD.h"
 #include "utf8font.h"
 #include "vectorfont.h"
@@ -39,6 +41,7 @@ static bool g_sd_ready = false;
 static bool g_sd_mount_attempted = false;
 
 static uint16_t g_alarm_minutes = 0xffff;
+static unsigned g_alarm_cover_id = 0;
 static bool g_alarm_boot = false;
 static bool g_alarm_checkpoint_boot = false;
 static uint64_t g_alarm_notice_until = 0;
@@ -49,6 +52,7 @@ static bool g_alarm_poll_started = false;
 static bool schedule_refresh_alarm();
 
 static bool g_init_button_down = false;
+static bool g_ignore_wake_release = false;
 static uint8_t g_button_stable = 0x0F;
 static uint8_t g_button_candidate = 0x0F;
 static uint8_t g_button_same = 0;
@@ -149,6 +153,10 @@ void sysmode_alarm_poll() {
             (now/60)%1440==h*60+m && !(minute & 0x80) && !(hour & 0x80) && m < 60 && h < 24)
         {
             g_alarm_minutes = h * 60 + m;
+            const int cover = reader_alarm_matching_cover(config, now);
+            g_alarm_cover_id = cover >= 0 ? cover : 0;
+            if (!g_alarm_boot && g_sd_ready && boot_cover_alarm_has_workbench(g_alarm_cover_id))
+                reader_cloud_queue_workbench();
             // A delayed flag must not revive a notice from a previous minute.
             g_alarm_notice_until = now && (now/60)%1440==g_alarm_minutes ? (now/60+1)*60 : 0;
             ++g_alarm_notice_revision;
@@ -223,7 +231,7 @@ static void init_flash_ascii() {
         Serial.println("UI assets: missing or invalid");
         return;
     }
-    for (uint8_t font = UTF8FONT_ASCII_40; font <= UTF8FONT_ASCII_72; ++font) {
+    for (uint8_t font = UTF8FONT_ASCII_40; font <= UTF8FONT_ASCII_120; ++font) {
         const auto id = static_cast<Utf8FontId>(font);
         const int em = utf8font_flash_ascii_size(id);
         char name[16];
@@ -303,6 +311,16 @@ void sysmode_sync_button_state(uint8_t state) {
     g_button_same = 2;
 }
 
+static void open_launcher() {
+    g_alarm_boot = false;
+    g_alarm_notice_until = 0;
+    app_reader_init(*g_sys_epd);
+    const uint8_t keys = t2_btnReadAll() & 0x0f;
+    sysmode_sync_button_state(keys);
+    g_ignore_wake_release = keys != 0x0f;
+    sysmode_set(SYSMODE_APP_READER);
+}
+
 void sysmode_handle_btn() {
     if (!g_epd_ready) return;
     const uint8_t raw = t2_btnReadAll() & 0x0F;
@@ -334,13 +352,14 @@ void sysmode_handle_btn() {
                 if (!ready) break;
             }
 
-            g_alarm_boot = false;
-            g_alarm_notice_until=0;
-            app_reader_init(*g_sys_epd);
-            sysmode_set(SYSMODE_APP_READER);
+            open_launcher();
             break;
         }
-        case SYSMODE_APP_READER: app_handle_btn(btn); break;
+        case SYSMODE_APP_READER:
+            if (g_ignore_wake_release) {
+                if (raw == 0x0f && btn == 0x0f) g_ignore_wake_release = false;
+            } else app_handle_btn(btn);
+            break;
         case SYSMODE_SET:        break;
     }
 }
@@ -393,24 +412,18 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
     }
     g_epd_ready = true;
     epaper.setUpdateCallback(t2_btn_capture_update);
-    loading_ui_init(epaper);
-
     epaper.setRotation(90);
+    loading_ui_init(epaper);
     utf8font_set_display_rotation(90, epaper.height(), epaper.width());
 
     utf8font_set_mode_callback(sys_get_mode);
-    if (sysmode_alarm_boot()) {
+    if (sysmode_alarm_boot())
         Serial.printf("Boot display: %s\n", g_alarm_checkpoint_boot ? "RTC checkpoint, retaining screen" : "RTC alarm");
-        loading_ui_end();
-        return;
-    }
-    // Preserve FreeType's antialiased edge coverage in the Logo page.
+    loading_ui_end();
+}
+
+static void draw_startup_cover(FASTEPD& epaper) {
     epaper.setMode(BB_MODE_4BPP);
-    // Keep power through the framebuffer drawing stage. The following full
-    // update is the final boot operation and owns the power-down request.
-    epd_rc = epaper.clearWhite(true);
-    if (epd_rc != BBEP_SUCCESS)
-        Serial.printf("EPD clearWhite failed rc=%d\n", epd_rc);
     const uint32_t title_started = millis();
     const bool custom_cover = g_sd_ready && boot_cover_draw(epaper);
     if (!custom_cover) epaper.fillScreen(15);
@@ -427,15 +440,27 @@ void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc) {
             epaper.width() - 5, 100, epaper.currentBuffer(), epaper.width(), epaper.height());
         draw_centered_ascii(epaper, UTF8FONT_ASCII_60, "Terminator", title_y + 150);
     }
-    vectorfont_close();
-
     if (!g_sd_ready) {
         draw_centered_ascii(epaper, UTF8FONT_ASCII_40, "NO SD CARD", epaper.height() - 120);
     } else if (!large_title) {
         draw_centered_ascii(epaper, UTF8FONT_ASCII_40, "VECTOR FONT UNAVAILABLE", epaper.height() - 120);
     }
+}
 
-    epd_rc = epaper.fullUpdate(false, false);
+void sysmode_finish_boot() {
+    if (!g_epd_ready || sysmode_alarm_boot()) return;
+    if (g_sd_ready && sysmode_skip_boot_cover()) {
+        open_launcher();
+        return;
+    }
+    FASTEPD& epaper = *g_sys_epd;
+    loading_ui_begin();
+    epaper.setMode(BB_MODE_4BPP);
+    const int clear = epaper.clearWhite(true);
+    if (clear != BBEP_SUCCESS) Serial.printf("EPD clearWhite failed rc=%d\n", clear);
+    draw_startup_cover(epaper);
+    vectorfont_close();
+    const int epd_rc = epaper.fullUpdate(CLEAR_NONE, false);
     if (epd_rc != BBEP_SUCCESS)
         Serial.printf("EPD boot fullUpdate failed rc=%d\n", epd_rc);
     if (esp_reset_reason() == ESP_RST_DEEPSLEEP)
@@ -565,9 +590,17 @@ bool sysmode_keep_boot_cover(){
 bool sysmode_set_keep_boot_cover(bool keep){
  Preferences p;if(!p.begin("reader",false))return false;const bool ok=p.putBool("sleep_cover",keep)==1;p.end();return ok;
 }
+bool sysmode_skip_boot_cover() {
+    Preferences prefs;
+    return !prefs.begin("reader", true) || prefs.getBool("skip_boot_cover", true);
+}
+bool sysmode_set_skip_boot_cover(bool skip) {
+    Preferences prefs;
+    return prefs.begin("reader", false) && prefs.putBool("skip_boot_cover", skip) == 1;
+}
 bool sysmode_show_deep_sleep_screen() {
     if (!g_sys_epd) return false;
-    if(g_alarm_checkpoint_boot||(!g_alarm_boot&&sysmode_get()==SYSMODE_INIT&&sysmode_keep_boot_cover())){
+    if(g_alarm_checkpoint_boot){
         // Preserve the e-paper image, but still complete electrical power-down.
         g_sleep_screen_interrupted = false;
         t2_btn_capture_begin();
@@ -580,14 +613,16 @@ bool sysmode_show_deep_sleep_screen() {
     g_sleep_screen_interrupted = false;
     t2_btn_capture_begin();
     disp.setUpdateCallback(sleep_screen_update);
-    // Big outline text needs grayscale; the ordinary shutdown page is mono.
-    disp.setMode(g_alarm_boot ? BB_MODE_4BPP : BB_MODE_1BPP);
-    disp.fillScreen(g_alarm_boot ? 15 : BBEP_WHITE);
-    if (g_alarm_boot && boot_cover_draw(disp,true)) {
+    disp.setMode(BB_MODE_4BPP);
+    if (!g_alarm_boot) {
+        if (!g_sd_ready || sysmode_keep_boot_cover() || !boot_cover_draw_standby(disp))
+            draw_startup_cover(disp);
+    } else if (boot_cover_draw(disp,true,g_alarm_cover_id)) {
         // Custom image/time layers are painted locally before the single refresh.
-    } else if (g_alarm_boot) {
+    } else {
         // The configured off-state alarm centers its HH:MM in
         // outline text. The Chinese label also exercises the second font.
+        disp.fillScreen(15);
         char wake[16];
         if (g_alarm_minutes < 1440)
             snprintf(wake, sizeof(wake), "%02u:%02u", g_alarm_minutes / 60, g_alarm_minutes % 60);
@@ -608,28 +643,9 @@ bool sysmode_show_deep_sleep_screen() {
                     disp.width() - 5, 100, disp.currentBuffer(), disp.width(), disp.height());
             }
         }
-    } else {
-        char time_text[16];
-        sysmode_format_rtc_time(time_text, sizeof(time_text));
-        if (!utf8font_select_font(UTF8FONT_BODY)) {
-            draw_centered_ascii(disp, UTF8FONT_ASCII_60, time_text, disp.height() / 2 - 60);
-            draw_centered_ascii(disp, UTF8FONT_ASCII_40, "POWER OFF - PRESS ANY KEY", disp.height() / 2 + 20);
-        } else {
-            const char* message = "已关机 · 按任意键开机";
-            const int line_h = 100;
-            const int time_x = max(5, (disp.width() - utf8font_measure_text(time_text)) / 2);
-            const int message_x = max(5, (disp.width() - utf8font_measure_text(message)) / 2);
-            const int first_y = max(5, disp.height() / 2 - line_h);
-            uint8_t* buffer = disp.currentBuffer();
-            utf8font_drawSingleLine_buf(time_text, time_x, first_y, disp.width() - 5,
-                                        line_h, buffer, disp.width(), disp.height());
-            utf8font_drawSingleLine_buf(message, message_x, first_y + line_h,
-                                        disp.width() - 5, line_h, buffer,
-                                        disp.width(), disp.height());
-        }
     }
     vectorfont_close();
-    const int rc = disp.fullUpdate(g_alarm_boot ? CLEAR_NONE : CLEAR_FAST, true);
+    const int rc = disp.fullUpdate(CLEAR_FAST_PREWHITE, true);
     Serial.printf("sleep: shutdown screen fullUpdate rc=%d\n", rc);
     disp.backupPlane();
     const bool powered_off = power_down_sleep_screen(disp);
@@ -693,11 +709,10 @@ int sysmode_battery_percent_from_mv(int mv) {
 
 void sysmode_format_footer_battery(char* out, size_t out_size, int mv) {
     if (!out || out_size == 0) return;
-#if READER_BATTERY_PERCENT_ENABLED
-    snprintf(out, out_size, "%d%%", sysmode_battery_percent_from_mv(mv));
-#else
-    snprintf(out, out_size, "%.2fV", mv / 1000.0f);
-#endif
+    if (app_settings_value(ReaderSetting::FooterBattery))
+        snprintf(out, out_size, "%.2fV", mv / 1000.0);
+    else
+        snprintf(out, out_size, "%d%%", sysmode_battery_percent_from_mv(mv));
 }
 
 // Read the entire calendar in one I2C transaction. The library ignores I2C

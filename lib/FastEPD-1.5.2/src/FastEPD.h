@@ -1,3 +1,5 @@
+// Modified by Terminator Reader for local board and display support.
+
 //
 // FastEPD
 // Copyright (c) 2024 BitBank Software, Inc.
@@ -38,11 +40,13 @@
 enum {
    CLEAR_NONE = 0, // don't clear
    CLEAR_FAST, // 3 darken + 4 lighten passes
-   CLEAR_SLOW, // 4 darken + 8 lighten + 4 darken + 8 lighten passes
+   CLEAR_SLOW_DOUBLE, // Two cycles of 4 darken + 8 lighten passes
    CLEAR_WHITE, // 8 passes to white
    CLEAR_EXTRA_WHITE, // 12 passes to white
    CLEAR_BLACK, // 8 passes to black
    CLEAR_EX_FAST, // 4 passes to white; fastest anti-ghosting clear
+   CLEAR_SLOW, // 4 darken + 8 lighten passes
+   CLEAR_FAST_PREWHITE, // 4 lighten passes before the fast clear
 };
 // 5 possible font sizes: 8x8, 16x32, 6x8, 12x16 (stretched from 6x8 with smoothing), 16x16 (stretched from 8x8) 
 enum {
@@ -215,6 +219,9 @@ typedef struct tag_fastepdstate
     uint8_t *pCurrent; // current pixels
     uint8_t *pPrevious; // 1bpp history; aliases the pCurrent arena
     uint8_t *pVisibleBW; // displayed gray threshold: 0..7 dark, 8..15 light
+    int visibleLeftByte, visibleTop, visiblePitch, visibleHeight;
+    int visibleFooterHeight;
+    int visibleKnownLeftByte, visibleKnownTop, visibleKnownRightByte, visibleKnownBottom;
     uint8_t *pTemp; // 1bpp drive codes; aliases the pCurrent arena (never free separately)
     BBPANELDEF panelDef;
     BB_SET_PIXEL *pfnSetPixel;
@@ -278,8 +285,7 @@ class FASTEPD
     void setKeepPowerAfterRefresh(bool keep) { _keepPowerAfterRefresh = keep; }
     uint32_t refreshSerial(void) const { return _refreshSerial; }
     void deInit(void) {if (_state.pfnIODeInit) (*_state.pfnIODeInit)(&_state);}
-    int fullUpdate(int iClearMode = CLEAR_SLOW, bool bKeepOn = false, BB_RECT *pRect = NULL);
-    const uint8_t *visibleBuffer(void) const { return _state.pVisibleBW; }
+    int fullUpdate(int iClearMode = CLEAR_SLOW_DOUBLE, bool bKeepOn = false, BB_RECT *pRect = NULL);
     uint32_t fullUpdateSerial(void) const { return _state.fullUpdateSerial; }
     // Run the black half of CLEAR_FAST before rendering. Leaves a neutral
     // panel powered on and the framebuffer intact; finish with CLEAR_EX_FAST.
@@ -302,11 +308,11 @@ class FASTEPD
     // grayscale pixels, which partialUpdate() would misread as old 1bpp state.
     void begin1bppOverlay(uint8_t currentColor = BBEP_WHITE,
                           uint8_t previousColor = BBEP_WHITE);
-    // Keep a compact brightness map of physical updates, independent of the
-    // drawing/overlay buffers. Used to contrast loading artwork with its base.
-    bool enableVisibleTracking(void);
-    // Treat black pixels in the current 1bpp plane as artwork. Drive each one
-    // white over a dark base or black over a light base; leave other pixels idle.
+    // Track the whole screen for zero, or the logical bottom strip otherwise.
+    bool enableVisibleTracking(int footerHeight = 0);
+    // Copy a tracked native rectangle into a packed MSB-first 1bpp buffer.
+    bool copyVisibleRegion(uint8_t *pixels, int x, int y, int width, int height) const;
+    // Contrast over a full tracked screen, or outline the artwork in white.
     void apply1bppContrastMask(void);
     // Declare a logical rectangle that was physically black in the preceding
     // 4bpp update. Unregistered pixels are assumed white. Both 1bpp planes are

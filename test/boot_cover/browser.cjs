@@ -1,6 +1,7 @@
-const {chromium}=require('.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
+const {playwright, cloudWebRoot}=require('../browser_config.cjs');
+const {chromium}=playwright();
 const fs=require('node:fs/promises'), http=require('node:http'), assert=require('node:assert/strict');
-const root='cloud-backend/terminator/public';
+const root=cloudWebRoot();
 (async()=>{
  const server=http.createServer(async(req,res)=>{try{const path=new URL(req.url,'http://localhost').pathname;res.setHeader('Content-Type',path.endsWith('.js')?'text/javascript':path.endsWith('.css')?'text/css':path.endsWith('.svg')?'image/svg+xml':'text/html');res.end(await fs.readFile(root+(path==='/'?'/index.html':path)));}catch{res.writeHead(404);res.end();}});
  await new Promise(r=>server.listen(0,'127.0.0.1',r));

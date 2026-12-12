@@ -10,6 +10,7 @@ class PCF8563_Class;
 
 // ── 系统级初始化（硬件、SD、字库、显示屏） ──
 void t2_sys_init(FASTEPD& epaper, PCF8563_Class& rtc);
+void sysmode_finish_boot();
 void sysmode_portrait_size(int& width,int& height);
 
 // ── 系统级模式 ──
@@ -31,11 +32,6 @@ void sysmode_sync_button_state(uint8_t state);
 
 // ── 电池电压（IO4 = ADC1_CH3，分压 2/3，返回毫伏） ──
 int sysmode_read_battery_mv();
-
-// 左下角电池信息：1 显示估算百分比，0 显示原始电压。
-#ifndef READER_BATTERY_PERCENT_ENABLED
-#define READER_BATTERY_PERCENT_ENABLED 1
-#endif
 
 // 4.20V = 100%，3.50V = 0%，中间按锂电池典型放电曲线分段插值。
 int  sysmode_battery_percent_from_mv(int mv);
@@ -66,6 +62,8 @@ bool sysmode_show_deep_sleep_screen();
 bool sysmode_panel_power_off_verified();
 bool sysmode_keep_boot_cover();
 bool sysmode_set_keep_boot_cover(bool keep);
+bool sysmode_skip_boot_cover();
+bool sysmode_set_skip_boot_cover(bool skip);
 
 // Terminal shutdown only; normal wake reinitializes through cold boot.
 bool sysmode_shutdown_sd_for_deep_sleep();

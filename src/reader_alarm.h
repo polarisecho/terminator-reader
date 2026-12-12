@@ -2,8 +2,10 @@
 #include <stdint.h>
 #include <stddef.h>
 constexpr unsigned READER_ALARM_MAX=8;
-struct ReaderAlarmEntry {uint16_t minutes;bool enabled;uint8_t weekdays;uint32_t once_day;
- constexpr ReaderAlarmEntry(uint16_t m=0,bool e=false,uint8_t days=127,uint32_t once=0):minutes(m),enabled(e),weekdays(days),once_day(once){}
+constexpr unsigned READER_ALARM_COVER_MAX=8;
+struct ReaderAlarmEntry {uint16_t minutes;bool enabled;uint8_t weekdays;uint32_t once_day;uint8_t cover_id;
+ constexpr ReaderAlarmEntry(uint16_t m=0,bool e=false,uint8_t days=127,uint32_t once=0,uint8_t cover=0)
+     :minutes(m),enabled(e),weekdays(days),once_day(once),cover_id(cover){}
 };
 struct ReaderAlarmConfig {uint32_t revision;uint16_t minutes;bool enabled,configured;uint8_t count;ReaderAlarmEntry alarms[READER_ALARM_MAX];};
 ReaderAlarmConfig reader_alarm_config();
@@ -27,10 +29,14 @@ inline bool reader_alarm_matches(const ReaderAlarmConfig& c,unsigned minutes){
 }
 // Weekday bits: Monday=bit 0 ... Sunday=bit 6. once_day is a local civil Unix day.
 inline bool reader_alarm_day_matches(const ReaderAlarmEntry& e,uint64_t day){return e.once_day?day==e.once_day:(e.weekdays&(1U<<((day+3)%7)))!=0;}
+inline int reader_alarm_matching_cover(const ReaderAlarmConfig& c,uint64_t now){
+ if(!c.configured||!c.enabled||!now)return -1;
+ if(!c.count)return c.minutes==(now/60)%1440 ? 0 : -1;
+ for(unsigned i=0;i<c.count&&i<READER_ALARM_MAX;++i){const auto& e=c.alarms[i];if(e.enabled&&e.minutes==(now/60)%1440&&reader_alarm_day_matches(e,now/86400))return e.cover_id;}
+ return -1;
+}
 inline bool reader_alarm_matches_at(const ReaderAlarmConfig& c,uint64_t now){
- if(!c.configured||!c.enabled||!now)return false;
- if(!c.count)return c.minutes==(now/60)%1440;
- for(unsigned i=0;i<c.count&&i<READER_ALARM_MAX;++i){const auto& e=c.alarms[i];if(e.enabled&&e.minutes==(now/60)%1440&&reader_alarm_day_matches(e,now/86400))return true;}return false;
+ return reader_alarm_matching_cover(c,now)>=0;
 }
 inline unsigned reader_alarm_day_of_month(uint64_t day){
  const int64_t z=(int64_t)day+719468,era=(z>=0?z:z-146096)/146097;

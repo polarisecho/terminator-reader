@@ -1,3 +1,5 @@
+// Modified by Terminator Reader for progressive grayscale decoding. See LOCAL_PATCHES.md.
+
 //
 // JPEG Decoder
 //
@@ -1059,6 +1061,15 @@ static int JPEGMakeHuffTables_Slow(JPEGIMAGE *pJPEG, int bThumbnail)
     return 0;
 } /* JPEGMakeHuffTables_Slow() */
 #endif // FUTURE
+
+static bool JPEGCanDecodeProgressivePreview(const JPEGIMAGE *pJPEG)
+{
+    return pJPEG->ucMode == 0xc2 &&
+           pJPEG->iScanStart == 0 && pJPEG->iScanEnd == 0 &&
+           pJPEG->cApproxBitsHigh == 0 && pJPEG->cApproxBitsLow <= 13 &&
+           pJPEG->ucComponentsInScan == pJPEG->ucNumComponents;
+}
+
 //
 // Expand the Huffman tables for fast decoding
 // returns 1 for success, 0 for failure
@@ -1176,6 +1187,11 @@ static int JPEGMakeHuffTables(JPEGIMAGE *pJPEG, int bThumbnail)
             }
         } // if table defined
     }
+    // A DC-only preview never uses AC tables, even if the file declares
+    // them before the first scan for use in later scans.
+    if (JPEGCanDecodeProgressivePreview(pJPEG))
+        return 1;
+
     // now do AC components (up to 4 tables of 16-bit codes)
     // We split the codes into a short table (9 bits or less) and a long table (first 5 bits are 1)
     for (iTable = 0; iTable < 4; iTable++)
@@ -4965,9 +4981,7 @@ static int DecodeJPEG(JPEGIMAGE *pJPEG)
         // This decoder emits only the initial DC preview, not the remaining
         // progressive scans. Reject unsupported scan layouts before treating
         // them as interleaved DC data (including refinement-only/AC scans).
-        if (pJPEG->iScanStart != 0 || pJPEG->iScanEnd != 0 ||
-            pJPEG->cApproxBitsHigh != 0 || pJPEG->cApproxBitsLow > 13 ||
-            pJPEG->ucComponentsInScan != pJPEG->ucNumComponents) {
+        if (!JPEGCanDecodeProgressivePreview(pJPEG)) {
             pJPEG->iError = JPEG_UNSUPPORTED_FEATURE;
             return 0;
         }

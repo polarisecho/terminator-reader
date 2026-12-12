@@ -3,6 +3,7 @@
 #include "boot_cover_layer.h"
 #include "FastEPD.h"
 #include "img.h"
+#include "table_image_enhancement.h"
 #include <Arduino.h>
 #include <cJSON.h>
 #include <esp_http_client.h>
@@ -129,15 +130,63 @@ FILE* cover_image_open(const char* id,const char*& media_type){
  return file;
 }
 bool cover_image_draw(FASTEPD& d,const CoverElement& e){
- if(!cover_image_valid(e.asset))return false;char path[160];path_for(e.asset,path);FILE* f=fopen(path,"rb");if(!f)return false;
+ if(!cover_image_valid(e.asset))return false;
+ char path[160];path_for(e.asset,path);
+ FILE* f=fopen(path,"rb");if(!f)return false;
  cover_fill_background(d, e, {e.x, e.y, e.x + e.width, e.y + e.height});
- uint32_t w,h;if(!header(f,w,h)){rewind(f);const bool png=fgetc(f)==137;fclose(f);return img_draw_cover(d,path,png,e.x,e.y,e.width,e.height,e.floyd_steinberg,e.linear_gray,e.image_mask?e.paint:-2);}unsigned char row[2050];int previous=-1;bool ok=true;
- for(int y=std::max(0,e.y);ok&&y<std::min<int>(d.height(),e.y+e.height);++y){unsigned sy=(uint64_t)(y-e.y)*h/e.height;size_t start=(size_t)sy*w;size_t bytes=((start&1)+w+1)/2;
-  if((int)sy!=previous){ok=fseek(f,12+start/2,SEEK_SET)==0&&fread(row,1,bytes,f)==bytes;previous=sy;if(!ok)break;}
-  for(int x=std::max(0,e.x);x<std::min<int>(d.width(),e.x+e.width);++x){size_t sx=(uint64_t)(x-e.x)*w/e.width+(start&1);unsigned gray=(row[sx/2]>>((sx&1)?0:4))&15;
-   if(e.image_mask){if(gray==15)continue;gray=cover_blend(cover_read_gray(d,x,y),e.paint,15-gray);}
-   d.drawPixel(x,y,gray);}
- }fclose(f);return ok;
+ uint32_t w,h;
+ if(!header(f,w,h)){
+  rewind(f);const bool png=fgetc(f)==137;fclose(f);
+  return img_draw_cover(d,path,png,e.x,e.y,e.width,e.height,e.floyd_steinberg,
+                        e.linear_gray,e.image_mask?e.paint:-2,e.thin_line_enhancement);
+ }
+
+ const int left=std::max(0,e.x),right=std::min<int>(d.width(),e.x+e.width);
+ const int top=std::max(0,e.y),bottom=std::min<int>(d.height(),e.y+e.height);
+ if(left>=right||top>=bottom){fclose(f);return true;}
+ const int margin=e.thin_line_enhancement?TableImageEnhancement::kRows-1:0;
+ const int scan_left=std::max(e.x,left-margin),scan_right=std::min(e.x+e.width,right+margin);
+ const int scan_top=std::max(e.y,top-margin),scan_bottom=std::min(e.y+e.height,bottom+margin);
+ const int scan_width=scan_right-scan_left;
+ TableImageEnhancement enhancement;
+ uint8_t* gray_row=nullptr;
+ if(e.thin_line_enhancement){
+  const size_t storage=TableImageEnhancement::storage_size(scan_width);
+  enhancement.storage=(uint8_t*)ps_malloc(storage+scan_width);
+  if(!enhancement.storage){fclose(f);return false;}
+  gray_row=enhancement.storage+storage;
+ }
+ auto draw_pixel=[&](int x,int y,unsigned gray){
+  if(e.image_mask){
+   if(gray==15)return;
+   gray=cover_blend(cover_read_gray(d,x,y),e.paint,15-gray);
+  }
+  d.drawPixel(x,y,gray);
+ };
+ unsigned char row[2050];int previous=-1;bool ok=true;
+ for(int y=scan_top;y<scan_bottom;++y){
+  const unsigned sy=(uint64_t)(y-e.y)*h/e.height;
+  const size_t start=(size_t)sy*w,bytes=((start&1)+w+1)/2;
+  if((int)sy!=previous){
+   ok=fseek(f,12+start/2,SEEK_SET)==0&&fread(row,1,bytes,f)==bytes;
+   if(!ok)break;
+   previous=sy;
+  }
+  for(int x=scan_left;x<scan_right;++x){
+   const size_t sx=(uint64_t)(x-e.x)*w/e.width+(start&1);
+   const unsigned gray=(row[sx/2]>>((sx&1)?0:4))&15;
+   if(gray_row)gray_row[x-scan_left]=gray*17;
+   else draw_pixel(x,y,gray);
+  }
+  if(gray_row)enhancement.push(y-scan_top,scan_width,scan_bottom-scan_top,gray_row,
+    [&](int output_y,const uint8_t* pixels){
+     output_y+=scan_top;
+     if(output_y<top||output_y>=bottom)return;
+     for(int x=left;x<right;++x)draw_pixel(x,output_y,pixels[x-scan_left]/17);
+    });
+ }
+ free(enhancement.storage);
+ fclose(f);return ok;
 }
 bool boot_cover_download_assets(const cJSON* envelope,const char* origin,const char* authorization,char* error,size_t error_size){
  snprintf(error,error_size,"图片配置无效");

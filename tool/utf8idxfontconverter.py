@@ -8,13 +8,31 @@ from PIL import Image, ImageFont, ImageDraw
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
 BASELINE_FONT = os.path.join(TOOL_DIR, "fzyx.otf")
 DEFAULT_OUT_DIR = os.path.join(TOOL_DIR, "SD_MIN", "font")
+DEFAULT_ASCII_DIR = os.path.join(TOOL_DIR, "..", "tmp", "ascii-fonts")
 DEFAULT_COMBINED_NAME = "default_font_80"
-DEFAULT_FONT_SIZES = (40, 60, 80, 100)
+DEFAULT_FONT_SIZES = (40, 60, 72, 80, 100)
+FLASH_SOURCE_SIZES = (40, 60, 80, 100, 120)
 GENERAL_STANDARD_CHINESE = os.path.join(TOOL_DIR, "general_standard_chinese_bmp.txt")
 READER_EXTRA_SYMBOLS = os.path.join(TOOL_DIR, "reader_extra_symbols.txt")
 LATIN_FONT = "zilla-slab.light.ttf"
 LATIN_FALLBACK = "cour.ttf"
 FONT_INDEX_VERSION = 0x0300
+PAGED_INDEX_VERSION = 0x0400
+GLYPH_GROUP_SIZE = 32
+
+# Also keep common traditional forms when they are supplied by systb.
+COMMON_TRADITIONAL = frozenset(map(ord,
+    "臺灣裏裡爲衆眾說讀寫學國體書車馬門風長萬與為廳廠廣關開時對頭會"
+    "畫話點網檔線頁圖片標題號數種總實際從讓應當這個們來過還進連邊選擇"
+    "聽見觀覺識記憶認識屬於則過發現電腦遊戲開啟關閉編輯設定變換轉動運"
+    "漢語華東樂後裡陽陰劉張陳趙楊蕭羅鄧鄭鍾鐘鄒顧歐龐盧韓簡葉蘇馮黃"
+    "龍龜齒齡瑪麗維絲綠紅藍銀鐵鋼錢鎮鎖舊夢齊齋軒軟較輕輛載隨隱顯"
+    "斷續纔繼經濟資產無盡幾麼麼樣願萬歲親愛歡樂喫喝飯飽餓飲鹽醬麵"
+    "臉額頰頸鬍髮鬆鬚襯補襪鞋袋褲襖婦媽嬸孫關係溫濕熱涼凍準確隻隻"
+    "藥療醫癒病癥護壓傷損壞難備體驗證試費財貴賣買貨債責應該許藉"
+    "詩詞該議讓話講譯謝諒誤詐諾諸課導團隊營軍戰鬥爭奪勝敗歲紀傳"
+    "颱滅灑淚淨淺漸滬滯漢灘灌濃濟潔澤澆灣瀾滾濱嶺嶼嶽峽巖巒島"
+))
 
 # Jobs: list of dicts with ranges/font/fallback/name/height. Add more as needed.
 FONT_JOBS = [
@@ -263,12 +281,21 @@ def font_codepoints(font_path: str):
 				start = struct.unpack_from(">H", data, start_base + segment * 2)[0]
 				if start == 0xFFFF:
 					continue
-				codepoints.update(range(start, end + 1))
+				delta, = struct.unpack_from(">h", data, start_base + seg_count * 2 + segment * 2)
+				offset, = struct.unpack_from(">H", data, start_base + seg_count * 4 + segment * 2)
+				if not offset:
+					codepoints.update(cp for cp in range(start, end + 1) if (cp + delta) & 0xFFFF)
+					continue
+				first = start_base + seg_count * 4 + segment * 2 + offset
+				for cp in range(start, end + 1):
+					glyph, = struct.unpack_from(">H", data, first + (cp - start) * 2)
+					if glyph and (glyph + delta) & 0xFFFF:
+						codepoints.add(cp)
 		elif format_number == 12:
 			groups = struct.unpack_from(">I", data, subtable + 12)[0]
 			for group in range(groups):
-				start, end, _ = struct.unpack_from(">III", data, subtable + 16 + group * 12)
-				codepoints.update(range(start, end + 1))
+				start, end, glyph = struct.unpack_from(">III", data, subtable + 16 + group * 12)
+				codepoints.update(range(start + (glyph == 0), end + 1))
 	return codepoints
 
 
@@ -487,7 +514,47 @@ def build(font_path: str, fallback_path: str, name: str, ranges_text: str, heigh
 			print(f"  {start:04X}-{end:04X} ({end - start + 1})")
 
 
-def build_jobs_combined(jobs, out_dir: str, auto_split: bool, dump_ranges: bool):
+def pack_paged_index(glyphs, height, space_advance):
+	if not glyphs or len(glyphs) > 65535 or not 1 <= height <= 255:
+		raise ValueError("Invalid glyph count or height for a paged FDX")
+	directory = [0xffff] * 256
+	pages = bytearray()
+	groups = bytearray()
+	y_offsets = bytearray()
+	exceptions = bytearray()
+	page_count = 0
+
+	for ordinal, (cp, _, _, _, y, _) in enumerate(glyphs):
+		page, low = divmod(cp, 256)
+		if directory[page] == 0xffff:
+			directory[page] = page_count
+			page_count += 1
+			pages.extend(struct.pack("<H", ordinal))
+			pages.extend(bytes(32))
+		pages[-32 + low // 8] |= 1 << (low % 8)
+		y_offsets.append(y)
+
+	for start in range(0, len(glyphs), GLYPH_GROUP_SIZE):
+		mask = 0
+		first_exception = len(exceptions) // 3
+		for bit, (_, _, width, x, _, advance) in enumerate(glyphs[start:start + GLYPH_GROUP_SIZE]):
+			if (width, x, advance) != (height, 0, height):
+				mask |= 1 << bit
+				exceptions.extend((width, x, advance))
+		groups.extend(struct.pack("<IIH", glyphs[start][1], mask, first_exception))
+
+	header = struct.pack("<7H", PAGED_INDEX_VERSION, len(glyphs), height, 4, space_advance,
+		page_count, len(exceptions) // 3)
+	return b"".join((header, struct.pack("<256H", *directory), pages, groups,
+		y_offsets, exceptions))
+
+
+def is_bmp_han(cp):
+	return 0x3400 <= cp <= 0x4dbf or 0x4e00 <= cp <= 0x9fff or 0xf900 <= cp <= 0xfaff
+
+
+def build_jobs_combined(jobs, out_dir: str, auto_split: bool, dump_ranges: bool,
+						paged=False):
 	if not jobs:
 		raise ValueError("FONT_JOBS is empty")
 
@@ -519,26 +586,6 @@ def build_jobs_combined(jobs, out_dir: str, auto_split: bool, dump_ranges: bool)
 		ranges = job_ranges(job)
 		job_entries.append((font, fallback_font, ranges))
 
-	max_glyph_height = 0
-	for font, fallback_font, ranges in job_entries:
-		for start, end in ranges:
-			for cp in range(start, end + 1):
-				gh = measure_glyph_height(font, fallback_font, cp)
-				if gh > max_glyph_height:
-					max_glyph_height = gh
-	if 0 < max_glyph_height < height:
-		height = max_glyph_height
-		job_entries = []
-		for job in jobs:
-			font_path = job["font"]
-			fallback_path = job.get("fallback")
-			font = load_font(font_path, height)
-			fallback_font = None
-			if fallback_path:
-				fallback_font = load_font(fallback_path, height)
-			ranges = job_ranges(job)
-			job_entries.append((font, fallback_font, ranges))
-
 	combined_ranges = []
 	for font, fallback_font, ranges in job_entries:
 		if auto_split:
@@ -560,24 +607,39 @@ def build_jobs_combined(jobs, out_dir: str, auto_split: bool, dump_ranges: bool)
 			combined_ranges.append((start, end, font, fallback_font))
 
 	# Preserve job priority for overlaps, then sort by code point for binary search.
+	keep_han = COMMON_TRADITIONAL.union(
+		cp for path in (GENERAL_STANDARD_CHINESE, READER_EXTRA_SYMBOLS)
+		for start, end in load_codepoint_ranges(path) for cp in range(start, end + 1)
+	) if paged else ()
+	space_source = None
 	glyph_sources = {}
 	for start, end, font, fallback_font in combined_ranges:
 		for cp in range(start, end + 1):
-			if has_glyph(font, fallback_font, cp):
-				glyph_sources.setdefault(cp, (font, fallback_font))
+			if not has_glyph(font, fallback_font, cp) or cp > 0xffff:
+				continue
+			if cp == 0x20 and space_source is None:
+				space_source = (font, fallback_font)
+			if paged and cp < 0x0080:
+				continue
+			glyph_sources.setdefault(cp, (font, fallback_font))
 
 	glyph_infos = []
 	data_blob = bytearray()
 	printed = 0
 	for cp in sorted(glyph_sources):
 		font, fallback_font = glyph_sources[cp]
+		if (paged and is_bmp_han(cp) and cp not in keep_han and
+				fallback_font and os.path.basename(fallback_font.path) == "systb.otf" and
+				not font_has_codepoint(font, cp) and measure_advance(font, fallback_font, cp) == height):
+			continue
 		gw, ox, oy, adv, data = render_glyph(font, fallback_font, cp, height)
 		if not data:
 			continue
-		glyph_infos.append(struct.pack("<HIBBBB", cp, len(data_blob), gw, ox, oy, adv))
+		if paged and len(data) != ((gw + 1) // 2) * height:
+			raise ValueError(f"U+{cp:04X}: paged FDX requires a full-height bitmap")
+		glyph_infos.append((cp, len(data_blob), gw, ox, oy, adv))
 		data_blob.extend(data)
 		printed += 1
-	space_source = glyph_sources.get(0x20)
 	space_advance = measure_advance(*space_source, 0x20) if space_source else 0
 	if not space_advance:
 		space_advance = max(1, height // 2)
@@ -588,10 +650,13 @@ def build_jobs_combined(jobs, out_dir: str, auto_split: bool, dump_ranges: bool)
 	fnt_path = os.path.join(out_dir, f"{name}.fnt")
 
 	with open(fdx_path, "wb") as fdx:
-		fdx.write(header)
-		for gi in glyph_infos:
-			fdx.write(gi)
-		fdx.write(struct.pack("<I", len(data_blob)))
+		if paged:
+			fdx.write(pack_paged_index(glyph_infos, height, space_advance))
+		else:
+			fdx.write(header)
+			for gi in glyph_infos:
+				fdx.write(struct.pack("<HIBBBB", *gi))
+			fdx.write(struct.pack("<I", len(data_blob)))
 
 	with open(fnt_path, "wb") as fnt:
 		fnt.write(data_blob)
@@ -606,6 +671,14 @@ def build_jobs_combined(jobs, out_dir: str, auto_split: bool, dump_ranges: bool)
 			print(f"  {start:04X}-{end:04X} ({end - start + 1})")
 
 
+def build_flash_ascii(height, out_dir):
+	jobs = make_font_jobs(height)[:2]  # Courier digits followed by the Latin font pair.
+	for job in jobs:
+		job["name"] = f"ascii{height}"
+	jobs[1]["ranges"] = "20-7E"
+	build_jobs_combined(jobs, out_dir, True, False)
+
+
 def main():
 	parser = argparse.ArgumentParser(description="UTF-8 font index/data converter")
 	parser.add_argument("--font", help="Path to .ttf/.otf font")
@@ -614,17 +687,24 @@ def main():
 	parser.add_argument("--height", type=int, help="Glyph height in pixels")
 	parser.add_argument("--fallback-font", help="Fallback font for missing glyphs")
 	parser.add_argument("--out", default=DEFAULT_OUT_DIR, help="Output directory")
+	parser.add_argument("--ascii-out", default=DEFAULT_ASCII_DIR, help="Flash ASCII source directory")
+	parser.add_argument("--ascii-only", action="store_true", help="Generate only the Flash ASCII sources")
 	parser.add_argument("--auto-split", action="store_true", help="Auto split ranges by existing glyphs")
 	parser.add_argument("--dump-ranges", action="store_true", help="Print final ranges list")
-	parser.add_argument("--use-jobs", action="store_true", help="Generate the default 40/60/80/100 font set")
+	parser.add_argument("--use-jobs", action="store_true", help="Generate the default font set, or select one size with --height")
 	args = parser.parse_args()
 
-	if args.use_jobs or not (args.font and args.name and args.ranges and args.height):
+	if args.ascii_only or args.use_jobs or not (args.font and args.name and args.ranges and args.height):
+		os.makedirs(args.ascii_out, exist_ok=True)
+		for height in FLASH_SOURCE_SIZES:
+			build_flash_ascii(height, args.ascii_out)
+		if args.ascii_only:
+			return
 		os.makedirs(args.out, exist_ok=True)
-		for height in DEFAULT_FONT_SIZES:
+		for height in (args.height,) if args.use_jobs and args.height else DEFAULT_FONT_SIZES:
 			print(f"\n=== Building default_font_{height} ===")
 			# Batch fonts always omit code points that neither source font can draw.
-			build_jobs_combined(make_font_jobs(height), args.out, True, args.dump_ranges)
+			build_jobs_combined(make_font_jobs(height), args.out, True, args.dump_ranges, paged=True)
 		return
 
 	os.makedirs(args.out, exist_ok=True)

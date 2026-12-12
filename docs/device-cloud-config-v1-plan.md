@@ -14,7 +14,7 @@
 
 ## 2. 当前实现与本规划的差异
 
-已检查 `cloud-backend/terminator/public/index.html`、`terminator/worker.ts`、`db/reader.ts` 和本项目 `src/sysmode.cpp`。
+已检查后端工程的 `terminator/public/index.html`、`terminator/worker.ts`、`db/reader.ts` 和本项目 `src/sysmode.cpp`。
 
 - 第一阶段已改为阅读记录／闹钟配置／系统配置；默认按设备查看阅读记录，可切换全部设备汇总。闹钟入口暂为占位。
 - 当前设备身份由 AUTH 保存；已有型号、固件标签、设备名称，但尚无完整屏幕能力协议。

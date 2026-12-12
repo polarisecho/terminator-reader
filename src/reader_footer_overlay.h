@@ -1,5 +1,10 @@
 #pragma once
 
+constexpr int READER_VISIBLE_FOOTER_PX = 112;
+constexpr int READER_ALARM_FOOTER_PX = 102;
+static_assert(READER_VISIBLE_FOOTER_PX >= READER_ALARM_FOOTER_PX,
+              "Visible footer must cover the entire alarm overlay");
+
 class FASTEPD;
 
 // Reserved footer slot; never borrows either complete page buffer. Erasure

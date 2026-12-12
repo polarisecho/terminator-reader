@@ -1,3 +1,5 @@
+// Modified by Terminator Reader on 2026-11-19 for bounded HTTP request-body reads.
+
 /*
   Parsing.cpp - HTTP request parsing.
 

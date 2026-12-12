@@ -1,3 +1,5 @@
+// Modified by Terminator Reader for the local FastEPD API.
+
 #include <stdio.h>
 #include <JPEGDEC.h>
 #include "esp_sleep.h"
@@ -43,7 +45,7 @@ int rc;
         if (JPEG_openRAM(&jpeg, (uint8_t *)it_cartoon, sizeof(it_cartoon), JPEGDraw)) {
             jpeg.ucPixelType = EIGHT_BIT_GRAYSCALE;
             JPEG_decode(&jpeg, 0, 0, 0);
-            bbepFullUpdate(&epaper, CLEAR_SLOW, 0, NULL);
+            bbepFullUpdate(&epaper, CLEAR_SLOW_DOUBLE, 0, NULL);
         }
     }
     while (1) {

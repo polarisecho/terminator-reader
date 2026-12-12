@@ -4,6 +4,7 @@
 #include "app_reader.h"
 #include "btn.h"
 #include "power.h"
+#include "reader_storage.h"
 #include "screenshot_browser.h"
 #include "sysmode.h"
 #include "utf8font.h"
@@ -392,6 +393,7 @@ void handle_upload_stream(UploadKind kind) {
         }
         g_upload_temp[0] = 0;
         g_upload_active = false;
+        if (kind == UPLOAD_BOOK) reader_storage_invalidate_shelf_index();
         // Rename preserves the temporary file timestamp. Stamp the final path
         // from the RTC explicitly so all gallery modes see uploads as newest.
         const uint64_t uploaded_at = sysmode_rtc_timestamp();
@@ -703,6 +705,7 @@ void handle_raw_upload_chunk() {
         }
         g_upload_temp[0] = 0;
         g_upload_active = false;
+        if (g_chunk_kind == UPLOAD_BOOK) reader_storage_invalidate_shelf_index();
         const uint64_t uploaded_at = sysmode_rtc_timestamp();
         if (uploaded_at) {
             utimbuf times = {};
@@ -1315,6 +1318,7 @@ void stop_radio() {
 }  // namespace
 
 void init() {
+    if (g_wifi_prefs_ready) return;
     WiFi.persistent(false);
     g_wifi_prefs_ready = g_wifi_prefs.begin("reader", false);
     if (sysmode_rtc_needs_sync() && saved_wifi().ssid[0]) {
@@ -1347,6 +1351,10 @@ void close_ui() {
 void acquire_cloud_wifi() {
     g_cloud_wifi_lease = true;
     start_saved_station();
+}
+
+bool can_use_saved_station() {
+    return station_connected() || ((!g_wifi_ui || !g_hotspot_only) && saved_wifi().ssid[0]);
 }
 
 void release_cloud_wifi() {

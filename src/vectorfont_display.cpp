@@ -14,6 +14,18 @@ void display_span(void* user, int x, int y, int length, uint8_t color) {
 }
 }
 
+bool vectorfont_draw_glyph(FASTEPD& display, uint32_t cp, int em, int x, int baseline,
+                           uint8_t background) {
+    DisplayTarget target = {&display, display.getMode() == BB_MODE_1BPP};
+    VectorFontSurface surface{};
+    surface.context = &target;
+    surface.width = display.width();
+    surface.height = display.height();
+    surface.span = display_span;
+    surface.background = background;
+    return vectorfont_draw_glyph(cp, em, x, baseline, surface);
+}
+
 bool vectorfont_draw_text(FASTEPD& display, VectorFont font, int size, const char* text,
                           int x, int baseline, VectorFontMetrics* metrics,
                           uint8_t foreground, uint8_t background) {

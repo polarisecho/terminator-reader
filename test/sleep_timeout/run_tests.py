@@ -25,7 +25,8 @@ with tempfile.TemporaryDirectory(prefix='sleep-timeout-') as temp:
     (temp / 'production.inc').write_text(body, encoding='utf-8')
     screen = 'static bool g_sleep_screen_interrupted=false;\n'
     screen += '\n'.join(extract.function(rtc, name) for name in (
-        'draw_centered_ascii', 'sleep_screen_update', 'power_down_sleep_screen', 'sysmode_show_deep_sleep_screen'))
+        'draw_centered_ascii', 'sleep_screen_update', 'power_down_sleep_screen', 'sysmode_show_deep_sleep_screen',
+        'open_launcher', 'sysmode_handle_btn', 'sysmode_finish_boot'))
     (temp / 'screen.inc').write_text(screen, encoding='utf-8')
     for enabled in (1, 0):
         exe = temp / f'sleep-{enabled}.exe'
@@ -64,7 +65,7 @@ with tempfile.TemporaryDirectory(prefix='sleep-timeout-') as temp:
                         str(HERE / 'shutdown.cpp'), '-o', str(exe)], check=True)
         subprocess.run([str(exe)], check=True, timeout=20)
 
-    alarm = "static uint16_t g_alarm_minutes=0xffff;\nstatic bool g_alarm_boot=false,g_alarm_checkpoint_boot=false,g_alarm_armed=false,g_alarm_poll_started=false;\nstatic uint32_t g_alarm_poll_at=0, g_alarm_notice_revision=0, g_alarm_notice_serial=0;\nstatic uint64_t g_alarm_notice_until=0;\n"
+    alarm = "static uint16_t g_alarm_minutes=0xffff;\nstatic unsigned g_alarm_cover_id=0;\nstatic bool g_alarm_boot=false,g_alarm_checkpoint_boot=false,g_alarm_armed=false,g_alarm_poll_started=false;\nstatic uint32_t g_alarm_poll_at=0, g_alarm_notice_revision=0, g_alarm_notice_serial=0;\nstatic uint64_t g_alarm_notice_until=0;\n"
     alarm += '\n'.join(extract.function(rtc, name) for name in ('schedule_refresh_alarm', 'sysmode_alarm_pending', 'sysmode_alarm_boot', 'sysmode_alarm_format', 'sysmode_alarm_poll', 'sysmode_alarm_update_footer'))
     (temp / 'alarm.inc').write_text(alarm, encoding='utf-8')
     exe = temp / 'alarm.exe'

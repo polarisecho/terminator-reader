@@ -1,7 +1,6 @@
 # 阅读器端 VP 对接实现
 
-按 `cloud-backend/docs/terminator-reader.md` 的网站端 v1 实现，接口固定为
-`https://auth.example.invalid/api/reader/v1/`。固件标签联动同时修改了网站工程，部署状态需另行确认。
+固件对接网站端的 v1 协议，接口路径为 `/api/reader/v1/`。认证站点和编辑器地址由[本地配置](../README.md#可选的本地配置)提供。固件标签联动同时修改了网站工程，部署状态需另行确认。
 
 ## 操作
 

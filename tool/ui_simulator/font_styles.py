@@ -11,10 +11,12 @@ source = re.sub(r'^#include[^\n]*', '', source, flags=re.M)
 prelude = (ROOT / 'test/glyph_cache/test.cpp').read_text(encoding='utf-8').split('static void fixture')[0]
 (OUT / 'font_under_test.inc').write_text(source, encoding='utf-8')
 main = r''' 
+#include "host_flash_fonts.h"
 static int mode = 3;
 static int get_mode() { return mode; }
 int main(int argc, char** argv) {
     assert(argc == 2);
+    assert(load_host_flash_fonts("tmp/ui_assets.bin"));
     const int w=1300, h=1040;
     std::vector<uint8_t> pixels(w*h/2, 255);
     utf8font_set_display_rotation(0,w,h);
@@ -68,7 +70,7 @@ int main(int argc, char** argv) {
 '''
 cpp=OUT/'preview.cpp'; cpp.write_text(prelude+main, encoding='utf-8')
 exe=OUT/'preview.exe'
-subprocess.run(['g++','-std=c++11','-O2','-I'+str(ROOT/'src'),'-I'+str(OUT),str(cpp),'-o',str(exe)],check=True)
+subprocess.run(['g++','-std=c++11','-O2','-I'+str(ROOT/'src'),'-I'+str(ROOT/'tool'),'-I'+str(OUT),str(cpp),'-o',str(exe)],check=True)
 pgm=OUT/'comparison.pgm'
 subprocess.run([str(exe),str(pgm)],cwd=ROOT,check=True)
 im=Image.open(pgm).convert('RGB'); draw=ImageDraw.Draw(im)

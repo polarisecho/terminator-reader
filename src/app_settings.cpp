@@ -2,6 +2,7 @@
 #include "boot_cover.h"
 #include "app_settings.h"
 #include "app_reader.h"
+#include "app_reader_txt.h"
 
 #include "FastEPD.h"
 #include "btn.h"
@@ -13,6 +14,7 @@
 #include "local_network.h"
 #include "reader_storage.h"
 #include "reader_cloud.h"
+#include "reader_document.h"
 #include "reader_alarm.h"
 #include "reader_weather.h"
 #include "network_time.h"
@@ -39,6 +41,8 @@ enum View : uint8_t {
     VIEW_READING_DETAIL,
     VIEW_FOOTER_RIGHT,
     VIEW_FOOTER_CENTER,
+    VIEW_FOOTER_CENTER_FORMAT,
+    VIEW_FOOTER_BATTERY,
     VIEW_FONT,
     VIEW_GALLERY,
     VIEW_GALLERY_TYPE,
@@ -71,9 +75,12 @@ enum View : uint8_t {
     VIEW_BOOK_SYNC_DETAIL,
     VIEW_SYNC_ADVANCED,
     VIEW_ALARM_PREVIEW,
+    VIEW_DEBUG_THIN_LINES,
 };
 
 bool g_cover_alarm=false;
+CoverPurpose g_cover_preview = CoverPurpose::Alarm;
+int g_cover_preview_parent_row = 4;
 bool g_has_uploads=false;
 int g_network_job=0,g_compare_index=0;
 ReaderBookSnapshot* g_compare_books=nullptr;
@@ -161,8 +168,14 @@ void format_reading_day(uint32_t day_number, char* out, size_t out_size) {
 }
 
 ReaderFooterRightMode g_footer_right = READER_FOOTER_RIGHT_ALTERNATE;
-ReaderFooterCenterMode g_footer_center = READER_FOOTER_CENTER_TOTAL_PAGES;
+ReaderFooterCenterMode g_footer_center = READER_FOOTER_CENTER_BOOK_PAGES;
+constexpr const char* FOOTER_CENTER_LABELS[] = {"章节/书本", "章节", "书本"};
+constexpr const char* FOOTER_CENTER_FORMAT_LABELS[] = {"绝对页数", "百分比"};
+constexpr const char* FOOTER_BATTERY_LABELS[] = {"百分比", "电压"};
+bool g_footer_center_percent = false;
+bool g_footer_battery_voltage = false;
 uint8_t g_font_pair = 0;
+bool g_reader_table_enhancement = true;
 uint8_t g_gallery_type = 0;
 bool g_gallery_show_filename = false;
 // The calibrated OC1 LUT no longer needs the old shadow-lifting workaround.
@@ -179,12 +192,12 @@ const char* title() {
         case VIEW_PRIVACY: return "阅读记录";
         case VIEW_SYNC: return "阅读同步选项";
         case VIEW_SYNC_ADVANCED: return "高级同步";
-        case VIEW_DEVICE_CLOUD:return "开机封面";
+        case VIEW_DEVICE_CLOUD:return "开机与待机";
         case VIEW_NETWORK: return g_direct_section ? "传书与同步" : "同步";
         case VIEW_COVER_IMAGES:return g_cover_alarm?"闹钟图片（本地本版本）":"开机图片（本地本版本）";
         case VIEW_COVER_SYNC: return "同步开机封面";
         case VIEW_TIMING: return "闹钟";
-        case VIEW_ALARM_PREVIEW: return "本机闹钟预览";
+        case VIEW_ALARM_PREVIEW: return "查看封面";
         case VIEW_SYNC_DOWNLOAD_CONFIRM:return "从云端恢复到本机";
         case VIEW_SYNC_CONFLICT:return "云端记录有变化";
         case VIEW_SYNC_FULL_CONFIRM:return "用本机覆盖云端";
@@ -204,6 +217,8 @@ const char* title() {
         case VIEW_READING_DETAIL: return "阅读详情";
         case VIEW_FOOTER_RIGHT: return "页脚右侧";
         case VIEW_FOOTER_CENTER: return "页脚中间";
+        case VIEW_FOOTER_CENTER_FORMAT: return "页脚中间格式";
+        case VIEW_FOOTER_BATTERY: return "电量显示";
         case VIEW_FONT: return "阅读字号";
         case VIEW_SLEEP_TIMEOUT: return "定时息屏（无操作后）";
         case VIEW_GALLERY: return "图库设置";
@@ -214,6 +229,7 @@ const char* title() {
         case VIEW_MISC: return "其他设置";
         case VIEW_DEBUG: return "高级";
         case VIEW_DEBUG_GRAYSCALE: return "灰阶测试";
+        case VIEW_DEBUG_THIN_LINES: return "细线测试";
     }
     return "设置";
 }
@@ -227,7 +243,7 @@ int item_count() {
         case VIEW_SYNC_ADVANCED: return 5;
         case VIEW_ROOT: return 6;
         case VIEW_NETWORK: return g_direct_section ? 6 : 8;
-        case VIEW_DEVICE_CLOUD:return 4;
+        case VIEW_DEVICE_CLOUD:return 7;
         case VIEW_COVER_SYNC: return 2;
         case VIEW_TIMING: return 5+reader_alarm_config().count;
         case VIEW_ALARM_PREVIEW: return 1;
@@ -244,13 +260,16 @@ int item_count() {
         case VIEW_CARD_RESET: return 2;
         case VIEW_NETWORK_TRANSFER: return 2;
         case VIEW_SYSTEM: return 4;
-        case VIEW_COVER_IMAGES:return 2+2*boot_cover_image_count(g_cover_alarm);
-        case VIEW_READER: return 6;
+        case VIEW_COVER_IMAGES:
+            return 2+int(CoverImageOption::Count)*boot_cover_image_count(g_cover_alarm);
+        case VIEW_READER: return 9;
         case VIEW_SLEEP_TIMEOUT: return 1 + SLEEP_TIMEOUT_COUNT;
         case VIEW_READING_STATS: return 2 + (int)g_daily_record_count;
         case VIEW_READING_DETAIL: return 1;
         case VIEW_FOOTER_RIGHT: return 3;
-        case VIEW_FOOTER_CENTER: return 4;
+        case VIEW_FOOTER_CENTER: return READER_FOOTER_CENTER_BOOK_PAGES + 1;
+        case VIEW_FOOTER_CENTER_FORMAT:
+        case VIEW_FOOTER_BATTERY: return 2;
         case VIEW_FONT: return 3;
         case VIEW_GALLERY: return 7;
         case VIEW_GALLERY_TYPE: return 3;
@@ -258,8 +277,9 @@ int item_count() {
         case VIEW_GALLERY_SIZE: return 2;
         case VIEW_FOLDER:
         case VIEW_MISC: return 1;
-        case VIEW_DEBUG: return 3;
+        case VIEW_DEBUG: return 4;
         case VIEW_DEBUG_GRAYSCALE: return 1;
+        case VIEW_DEBUG_THIN_LINES: return 1;
     }
     return 1;
 }
@@ -292,7 +312,7 @@ const char* item_text(int index, char* out, size_t out_size) {
             }
             if (index < 5) return v[index];
             if (index == 6) return "闹钟与休眠";
-            if (index == 7) return "开机封面";
+            if (index == 7) return "开机与待机";
             char status[160];
             snprintf(status, sizeof(status), "%s · %s",
                      g_direct_section ? "登录状态" : "账号", reader_cloud_account());
@@ -303,7 +323,12 @@ const char* item_text(int index, char* out, size_t out_size) {
             if (index == 0) return "返回";
             if (index == 1) return "同步开机封面";
             if (index == 2) return "开机封面图片";
-            snprintf(out, out_size, "封面休眠保留画面 [%s]", sysmode_keep_boot_cover() ? "开" : "关");
+            if (index == 5) return "查看开机封面";
+            if (index == 6) return "查看待机封面";
+            if (index == 3)
+                snprintf(out, out_size, "待机画面 [%s]", sysmode_keep_boot_cover() ? "沿用开机封面" : "自定义");
+            else
+                snprintf(out, out_size, "跳过开机页面 [%s]", sysmode_skip_boot_cover() ? "开" : "关");
             return out;
         case VIEW_COVER_SYNC:
             return index == 0 ? "返回" : (reader_cloud_busy() ? "同步进行中…" : "重新同步");
@@ -312,13 +337,13 @@ const char* item_text(int index, char* out, size_t out_size) {
             if(index==1){snprintf(out,out_size,"本机闹钟开关  [%s]",reader_alarm_local_enabled()?"开":"关");return out;}
             if(index==2)return "同步网站闹钟";
             if(index==3)return "闹钟背景图片";
-            if(index==4)return "预览本机闹钟画面";
+            if(index==4)return "查看默认闹钟封面";
             auto c=reader_alarm_config();const auto& a=c.alarms[index-5];char repeat[40]={};
             if(a.once_day)snprintf(repeat,sizeof(repeat),"一次性%s",a.once_day*86400ULL+a.minutes*60<=sysmode_rtc_timestamp()?"·已到期":"");
             else if(a.weekdays==127)strcpy(repeat,"每天");else{strcpy(repeat,"周");const char* day[]={"一","二","三","四","五","六","日"};for(int i=0;i<7;++i)if(a.weekdays&(1<<i))strcat(repeat,day[i]);}
             snprintf(out,out_size,"闹钟 %d %02u:%02u %s [%s]",index-4,a.minutes/60,a.minutes%60,repeat,a.enabled&&c.enabled?"开":"关");return out;
         }
-        case VIEW_ALARM_PREVIEW: return "没有可预览的本机闹钟画面，确认返回";
+        case VIEW_ALARM_PREVIEW: return "没有可预览的自定义封面，确认返回";
         case VIEW_SYNC_DOWNLOAD_CONFIRM:return index==0?"取消 / 返回":"确认下载覆盖待看、书架、完成";
         case VIEW_SYNC_CONFLICT:return index==0?"暂不处理（保留两边）":index==1?(reader_cloud_conflict_is_batch()?"全部上传本地记录":"上传本地记录"):(reader_cloud_conflict_is_batch()?"全部下载云端记录":"下载云端记录");
         case VIEW_SYNC_FULL_CONFIRM:return index==0?"取消 / 返回":"确认上传待看、书架、完成";
@@ -370,10 +395,15 @@ const char* item_text(int index, char* out, size_t out_size) {
             return network.has_saved_wifi ? "改用同一 Wi-Fi" : "正在使用设备热点";
         }
         case VIEW_COVER_IMAGES:{
-            if(index==0)return "返回";const int count=boot_cover_image_count(g_cover_alarm);
-            if(index==1+count*2)return "恢复手机配置";
-            bool fs=false,linear=false;const int image=(index-1)/2;boot_cover_image_options(g_cover_alarm,image,fs,linear);
-            snprintf(out,out_size,"图片 %d · %s [%s]",image+1,index%2?"FS 抖动":"线性灰阶",(index%2?fs:linear)?"开":"关");return out;
+            if(index==0)return "返回";
+            const int options=int(CoverImageOption::Count);
+            if(index==1+boot_cover_image_count(g_cover_alarm)*options)return "恢复手机配置";
+            const int image=(index-1)/options,option=(index-1)%options;
+            const char* labels[]={"FS 抖动","线性灰阶","细线增强"};
+            bool enabled[int(CoverImageOption::Count)]={};
+            boot_cover_image_options(g_cover_alarm,image,enabled[0],enabled[1],enabled[2]);
+            snprintf(out,out_size,"图片 %d · %s [%s]",image+1,labels[option],enabled[option]?"开":"关");
+            return out;
         }
         case VIEW_SYSTEM:
             if (index == 0) return "返回";
@@ -388,14 +418,19 @@ const char* item_text(int index, char* out, size_t out_size) {
             return out;
         case VIEW_READER: {
             static const char* const right[] = {"时间/阅读时间", "时间", "阅读时间"};
-            static const char* const center[] = {"总页码", "章节页码", "总百分比", "章节百分比"};
             static const char* const fonts[] = {"大", "中", "小"};
             if (index == 0) return "返回";
             if (index == 1) snprintf(out, out_size, "页脚右侧  [%s]", right[(int)g_footer_right]);
-            if (index == 2) snprintf(out, out_size, "页脚中间  [%s]", center[(int)g_footer_center]);
-            if (index == 3) snprintf(out, out_size, "阅读字号  [%s]", fonts[g_font_pair]);
-            if (index == 4) return "阅读记录";
-            if (index == 5) return "存储管理";
+            if (index == 2) snprintf(out, out_size, "页脚中间  [%s]", FOOTER_CENTER_LABELS[g_footer_center]);
+            if (index == 3)
+                snprintf(out, out_size, "页脚中间格式  [%s]", FOOTER_CENTER_FORMAT_LABELS[g_footer_center_percent]);
+            if (index == 4)
+                snprintf(out, out_size, "电量显示  [%s]", FOOTER_BATTERY_LABELS[g_footer_battery_voltage]);
+            if (index == 5) snprintf(out, out_size, "阅读字号  [%s]", fonts[g_font_pair]);
+            if (index == 6) return "阅读记录";
+            if (index == 7) return "存储管理";
+            if (index == 8)
+                snprintf(out, out_size, "表格增强  [%s]", g_reader_table_enhancement ? "开" : "关");
             return out;
         }
         case VIEW_SLEEP_TIMEOUT: {
@@ -422,7 +457,7 @@ const char* item_text(int index, char* out, size_t out_size) {
                 format_duration(record.reading_seconds, duration,
                                 sizeof(duration));
                 snprintf(out, out_size, "%s  %s  · %s", date,
-                         record.title, duration);
+                         record.title[0] ? record.title : record.filename, duration);
                 return out;
             }
             return "暂无记录";
@@ -434,8 +469,18 @@ const char* item_text(int index, char* out, size_t out_size) {
             return out;
         }
         case VIEW_FOOTER_CENTER: {
-            static const char* const v[] = {"总页码", "章节内页码", "总百分比", "章节百分比"};
-            snprintf(out, out_size, "[%c] %s", index == (int)g_footer_center ? 'x' : ' ', v[index]);
+            snprintf(out, out_size, "[%c] %s", index == g_footer_center ? 'x' : ' ',
+                     FOOTER_CENTER_LABELS[index]);
+            return out;
+        }
+        case VIEW_FOOTER_CENTER_FORMAT: {
+            snprintf(out, out_size, "[%c] %s", index == g_footer_center_percent ? 'x' : ' ',
+                     FOOTER_CENTER_FORMAT_LABELS[index]);
+            return out;
+        }
+        case VIEW_FOOTER_BATTERY: {
+            snprintf(out, out_size, "[%c] %s", index == g_footer_battery_voltage ? 'x' : ' ',
+                     FOOTER_BATTERY_LABELS[index]);
             return out;
         }
         case VIEW_FONT: {
@@ -486,9 +531,11 @@ const char* item_text(int index, char* out, size_t out_size) {
         case VIEW_DEBUG:
             if (index == 0) return "返回";
             if (index == 1) return "灰阶测试";
+            if (index == 3) return "细线测试";
             snprintf(out, out_size, "整数5分钟触发闹钟 [%s]", reader_alarm_test_enabled() ? "开" : "关");
             return out;
         case VIEW_DEBUG_GRAYSCALE:
+        case VIEW_DEBUG_THIN_LINES:
             return "返回";
     }
     return "";
@@ -566,6 +613,7 @@ int bar_w() { return g_line_h * 6 / 10; }
 int bar_x() { return g_x - bar_w() - g_ui.px(12); }
 bool choice_panel() {
     return g_view == VIEW_UNBIND || g_view == VIEW_FOOTER_RIGHT || g_view == VIEW_FOOTER_CENTER ||
+           g_view == VIEW_FOOTER_CENTER_FORMAT || g_view == VIEW_FOOTER_BATTERY ||
            g_view == VIEW_FONT || g_view == VIEW_GALLERY_TYPE ||
            g_view == VIEW_GALLERY_GRAY || g_view == VIEW_GALLERY_SIZE;
 }
@@ -754,7 +802,8 @@ void render() {
             const int gap = g_line_h / 4;
             const int name_x = g_x + utf8font_measure_text(date) + gap;
             const int duration_x = g_right - utf8font_measure_text(duration);
-            ui_fit_text(record.title, name, sizeof(name), duration_x - gap - name_x);
+            ui_fit_text(record.title[0] ? record.title : record.filename,
+                        name, sizeof(name), duration_x - gap - name_x);
             utf8font_drawSingleLine_buf(date, g_x, row_y(i), name_x - gap,
                                         g_line_h, buf, w, h);
             utf8font_drawSingleLine_buf(name, name_x, row_y(i), duration_x - gap,
@@ -816,21 +865,42 @@ void render() {
     if(g_view==VIEW_SYNC_FULL_CONFIRM){int y=row_y(item_count())+g_line_h/2;draw_wrapped_row("覆盖待看、书架、完成对应的云端书籍快照。每日时长按原规则合并。保留云端其他书籍，S2不参与。",g_x,g_right,5,&y,g_line_h,buf,w,h);}
     if(g_view==VIEW_NETWORK && (reader_cloud_offline() || reader_cloud_bound())){
         int info_y=row_y(min(item_count(),(g_page+1)*rows_per_page()))+g_line_h/2;
-        const char* status=reader_cloud_offline()?"离线模式已开启":g_has_uploads?"书架有未上传的记录或进度":"书架记录已上传（按本地确认回执）";
+        const char* status=reader_cloud_offline()?"离线模式已开启":g_has_uploads?"有未上传的书籍状态或阅读记录":"书籍状态与阅读记录已上传";
         draw_wrapped_row(status,g_x,g_right,2,&info_y,g_line_h,buf,w,h);
     }
-    if(g_view==VIEW_BOOK_SYNC_DETAIL&&g_compare_books&&g_compare_index<(int)g_compare_count){
-        const auto& b=g_compare_books[g_compare_index];ReaderBookReceipt receipt={};
-        bool known=reader_storage_book_receipt(reader_cloud_user_id(),b.book_id,&receipt);int info_y=row_y(1)+g_line_h/2;char line[256],duration[64];
-        draw_wrapped_row(b.title[0]?b.title:b.book_id,g_x,g_right,2,&info_y,g_line_h,buf,w,h);
-        format_duration(b.state.reading_seconds,duration,sizeof(duration));snprintf(line,sizeof(line),"本地累计时长：%s",duration);draw_wrapped_row(line,g_x,g_right,2,&info_y,g_line_h,buf,w,h);
-        if(known){format_duration(receipt.reading_seconds,duration,sizeof(duration));snprintf(line,sizeof(line),"云端确认时长：%s",duration);}else snprintf(line,sizeof(line),"云端：尚无确认记录");
-        draw_wrapped_row(line,g_x,g_right,2,&info_y,g_line_h,buf,w,h);
-        for(int i=0;i<2;++i){uint64_t stamp=i?receipt.synced_at:reader_storage_book_updated(b.book_id);char date[20];format_reading_day(stamp/86400,date,sizeof(date));
-            if(stamp)snprintf(line,sizeof(line),"%s：%s %02u:%02u",i?"云端确认时间":"本地更新时间",date,(unsigned)(stamp/3600%24),(unsigned)(stamp/60%60));else snprintf(line,sizeof(line),"%s：未知",i?"云端确认时间":"本地更新时间");
-            draw_wrapped_row(line,g_x,g_right,2,&info_y,g_line_h,buf,w,h);
+    if (g_view == VIEW_BOOK_SYNC_DETAIL && g_compare_books &&
+        g_compare_index < static_cast<int>(g_compare_count)) {
+        const auto& book = g_compare_books[g_compare_index];
+        ReaderBookReceipt receipt = {};
+        const bool known = reader_storage_book_receipt(reader_cloud_user_id(), book.book_id, &receipt);
+        int info_y = row_y(1) + g_line_h / 2;
+        char line[256], duration[64];
+        draw_wrapped_row(book.title[0] ? book.title : book.book_id,
+                         g_x, g_right, 2, &info_y, g_line_h, buf, w, h);
+        format_duration(book.state.reading_seconds, duration, sizeof(duration));
+        snprintf(line, sizeof(line), "本地  %s", duration);
+        draw_wrapped_row(line, g_x, g_right, 2, &info_y, g_line_h, buf, w, h);
+        if (known) {
+            format_duration(receipt.reading_seconds, duration, sizeof(duration));
+            snprintf(line, sizeof(line), "云端  %s", duration);
+        } else {
+            snprintf(line, sizeof(line), "云端暂无记录");
         }
-        draw_wrapped_row(known&&receipt.revision>=b.revision?"本地与最近确认版本一致":"本地有更新，等待增量同步",g_x,g_right,2,&info_y,g_line_h,buf,w,h);
+        draw_wrapped_row(line, g_x, g_right, 2, &info_y, g_line_h, buf, w, h);
+        const uint64_t timestamps[] = {reader_storage_book_updated(book.book_id), receipt.synced_at};
+        for (int i = 0; i < 2; ++i) {
+            const uint64_t timestamp = timestamps[i];
+            if (!timestamp) continue;
+            char date[20];
+            format_reading_day(timestamp / 86400, date, sizeof(date));
+            snprintf(line, sizeof(line), "%s  %s %02u:%02u",
+                     i ? "云端确认" : "本地更新", date,
+                     static_cast<unsigned>(timestamp / 3600 % 24),
+                     static_cast<unsigned>(timestamp / 60 % 60));
+            draw_wrapped_row(line, g_x, g_right, 2, &info_y, g_line_h, buf, w, h);
+        }
+        if (!known || receipt.revision < book.revision)
+            draw_wrapped_row("待同步", g_x, g_right, 2, &info_y, g_line_h, buf, w, h);
     }
     if(g_view==VIEW_CARD_RESET||g_view==VIEW_SCHEDULE){
         int info_y=row_y(item_count())+g_line_h/2;
@@ -866,17 +936,9 @@ void render() {
                                   link, "扫码打开绑定页\n登录 VP 后确认");
         }
     }
-    if (g_view == VIEW_PRIVACY || g_view == VIEW_SYNC) {
+    if (g_view == VIEW_SYNC && g_sync_result) {
         int note_y = row_y(item_count()) + g_line_h / 2;
-        if (g_view == VIEW_PRIVACY) {
-            draw_wrapped_row("不足5分钟的每日记录保留，仅隐藏显示。", g_x, g_right,
-                             2, &note_y, g_line_h, buf, w, h);
-        } else {
-            draw_wrapped_row(g_sync_result ? g_sync_result : "同步书架中有变化的阅读数据。遇到云端进度冲突时跳过这本，其余继续。",
-                             g_x, g_right, 2, &note_y, g_line_h, buf, w, h);
-            draw_wrapped_row("退出普通书籍时上传书架中所有待上传更新。S2不参与。", g_x, g_right,
-                             2, &note_y, g_line_h, buf, w, h);
-        }
+        draw_wrapped_row(g_sync_result, g_x, g_right, 2, &note_y, g_line_h, buf, w, h);
     }
 
     if (g_view == VIEW_FOLDER || g_view == VIEW_MISC) {
@@ -910,18 +972,10 @@ void render() {
         format_reading_day(record.day_number, date, sizeof(date));
         format_duration(record.reading_seconds, duration, sizeof(duration));
         int detail_y = row_y(0) + g_line_h * 3 / 2;
-        snprintf(detail_line, sizeof(detail_line),
-                 "日期：%s（凌晨5点结算）", date);
-        draw_wrapped_row(detail_line, g_x, g_right, 2, &detail_y, g_line_h,
-                         buf, w, h);
-        snprintf(detail_line, sizeof(detail_line), "TITLE：%s", record.title);
-        draw_wrapped_row(detail_line, g_x, g_right, 2, &detail_y, g_line_h,
-                         buf, w, h);
-        snprintf(detail_line, sizeof(detail_line), "文件名：%s",
-                 record.filename);
-        draw_wrapped_row(detail_line, g_x, g_right, 2, &detail_y, g_line_h,
-                         buf, w, h);
-        snprintf(detail_line, sizeof(detail_line), "阅读时间：%s", duration);
+        draw_wrapped_row(record.title[0] ? record.title : record.filename,
+                         g_x, g_right, 2, &detail_y, g_line_h, buf, w, h);
+        draw_wrapped_row(date, g_x, g_right, 1, &detail_y, g_line_h, buf, w, h);
+        snprintf(detail_line, sizeof(detail_line), "阅读时间  %s", duration);
         draw_wrapped_row(detail_line, g_x, g_right, 1, &detail_y, g_line_h,
                          buf, w, h);
     }
@@ -944,17 +998,83 @@ void render() {
                              footer_y, w - 5, g_line_h);
 }
 
+void draw_thin_line_test(FASTEPD& display) {
+    display.setMode(BB_MODE_4BPP);
+    display.fillScreen(15);
+
+    const uint8_t previous_font = utf8font_current_font();
+    utf8font_select_font(UTF8FONT_ASCII_60);
+    const int font_h = utf8font_font_height(utf8font_current_font());
+    const int width = display.width(), height = display.height();
+    const int margin = max(12, min(width, height) / 36);
+    const int chart_x = 2 * margin + utf8font_measure_text("GRAY");
+    const int chart_w = width - chart_x - margin;
+    const int chart_y = margin + font_h + margin / 2;
+    const int footer_y = height - margin - font_h;
+    const int row_h = (footer_y - margin / 2 - chart_y) / 16;
+    const bool rings = row_h >= 60 && chart_w / 6 >= utf8font_measure_text("RING") + margin / 2;
+    const int cell_w = chart_w / (rings ? 6 : 5);
+    const int sample_w = cell_w * 3 / 5;
+    auto label = [&](const char* text, int x, int y, int right) {
+        utf8font_drawSingleLine_buf(text, x, y, right, font_h, display.currentBuffer(), width, height);
+    };
+    auto column_label = [&](const char* text, int column) {
+        const int left = chart_x + column * cell_w;
+        label(text, left + (cell_w - utf8font_measure_text(text)) / 2, margin, left + cell_w);
+    };
+
+    label("GRAY", margin, margin, chart_x);
+    for (int thickness = 1; thickness <= 5; ++thickness) {
+        const char text[] = {char('0' + thickness), ' ', 'p', 'x', '\0'};
+        column_label(text, thickness - 1);
+    }
+    if (rings) column_label("RING", 5);
+
+    const int radius = min(row_h / 5, cell_w / 4);
+    for (int gray = 0; gray < 16; ++gray) {
+        const int center_y = chart_y + gray * row_h + row_h / 2;
+        char text[4];
+        snprintf(text, sizeof(text), "%d", gray);
+        label(text, margin, center_y - font_h / 2, chart_x);
+        // The white sample needs a contrasting field to be visible.
+        if (gray == 15)
+            display.fillRect(chart_x, center_y - row_h / 3, chart_w, 2 * (row_h / 3), 8);
+        for (int thickness = 1; thickness <= 5; ++thickness) {
+            const int x = chart_x + (thickness - 1) * cell_w + (cell_w - sample_w) / 2;
+            display.fillRect(x, center_y - thickness / 2, sample_w, thickness, gray);
+        }
+        if (rings) display.drawCircle(chart_x + 5 * cell_w + cell_w / 2, center_y, radius, gray);
+    }
+    label("15 ON GRAY 8 / OK: BACK", margin, footer_y, width - margin);
+    utf8font_select_font(previous_font);
+}
+
 void refresh_full() {
     if (!g_disp) return;
     if (g_view == VIEW_ALARM_PREVIEW) {
         t2_btn_capture_begin();
-        if (boot_cover_preview_local_alarm(*g_disp)) {
+        bool drawn = false;
+        if (boot_cover_is_alarm(g_cover_preview))
+            drawn = boot_cover_draw(*g_disp, true, boot_cover_alarm_id(g_cover_preview));
+        else if (g_cover_preview != CoverPurpose::Standby || sysmode_keep_boot_cover())
+            drawn = boot_cover_draw(*g_disp);
+        else
+            drawn = boot_cover_draw_standby(*g_disp) || boot_cover_draw(*g_disp);
+        if (drawn) {
             g_disp->fullUpdate(CLEAR_NONE, false);
             g_disp->backupPlane();
             t2_btn_capture_end();
             return;
         }
         t2_btn_capture_end();
+    }
+    if (g_view == VIEW_DEBUG_THIN_LINES) {
+        t2_btn_capture_begin();
+        draw_thin_line_test(*g_disp);
+        g_disp->fullUpdate(CLEAR_FAST, false);
+        g_disp->backupPlane();
+        t2_btn_capture_end();
+        return;
     }
     if (g_view == VIEW_DEBUG_GRAYSCALE) {
         t2_btn_capture_begin();
@@ -1236,7 +1356,7 @@ View parent_view() {
         case VIEW_NETWORK: return VIEW_ROOT;
         case VIEW_COVER_SYNC: return VIEW_DEVICE_CLOUD;
         case VIEW_TIMING: return VIEW_SYSTEM;
-        case VIEW_ALARM_PREVIEW: return VIEW_TIMING;
+        case VIEW_ALARM_PREVIEW: return boot_cover_is_alarm(g_cover_preview) ? VIEW_TIMING : VIEW_DEVICE_CLOUD;
         case VIEW_SCHEDULE: return VIEW_TIMING;
         case VIEW_STORAGE: return VIEW_READER;
         case VIEW_CARD_RESET: return VIEW_STORAGE;
@@ -1259,6 +1379,8 @@ View parent_view() {
         case VIEW_READING_DETAIL: return VIEW_READING_STATS;
         case VIEW_FOOTER_RIGHT:
         case VIEW_FOOTER_CENTER:
+        case VIEW_FOOTER_CENTER_FORMAT:
+        case VIEW_FOOTER_BATTERY:
         case VIEW_FONT: return VIEW_READER;
         case VIEW_GALLERY: return VIEW_ROOT;
         case VIEW_GALLERY_TYPE:
@@ -1268,6 +1390,7 @@ View parent_view() {
         case VIEW_MISC:
         case VIEW_DEBUG: return VIEW_ROOT;
         case VIEW_DEBUG_GRAYSCALE: return VIEW_DEBUG;
+        case VIEW_DEBUG_THIN_LINES: return VIEW_DEBUG;
         case VIEW_ROOT: return VIEW_ROOT;
     }
     return VIEW_ROOT;
@@ -1278,7 +1401,7 @@ View parent_view() {
 bool app_settings_blocks_deep_sleep_timeout() {
     return local_network::status().radio_enabled || g_view == VIEW_NETWORK_TRANSFER ||
            g_view == VIEW_DEBUG ||
-           g_view == VIEW_DEBUG_GRAYSCALE;
+           g_view == VIEW_DEBUG_GRAYSCALE || g_view == VIEW_DEBUG_THIN_LINES;
 }
 
 bool app_settings_log_refresh_active() {
@@ -1310,8 +1433,18 @@ void app_settings_init(FASTEPD& disp, int x, int y, int max_w, int line_h) {
         g_hide_short_records = g_prefs.getBool("hide_short", true);
         g_sync_enabled = g_prefs.getBool("sync_reading", true);
         g_footer_right = (ReaderFooterRightMode)min(2, (int)g_prefs.getUChar("foot_right", 0));
-        g_footer_center = (ReaderFooterCenterMode)min(3, (int)g_prefs.getUChar("foot_center", 0));
+        // Use the combined legacy setting as the default for each separate control.
+        const uint8_t legacy_center = g_prefs.getUChar("foot_center", 0);
+        const uint8_t default_center = (legacy_center == 1 || legacy_center == 3)
+            ? READER_FOOTER_CENTER_CHAPTER_PAGES : READER_FOOTER_CENTER_BOOK_PAGES;
+        const uint8_t footer_center = g_prefs.getUChar("foot_page_mode", default_center);
+        g_footer_center = footer_center <= READER_FOOTER_CENTER_BOOK_PAGES
+            ? static_cast<ReaderFooterCenterMode>(footer_center)
+            : static_cast<ReaderFooterCenterMode>(default_center);
+        g_footer_center_percent = g_prefs.getBool("foot_page_pct", legacy_center == 2 || legacy_center == 3);
+        g_footer_battery_voltage = g_prefs.getBool("foot_bat_volt", false);
         g_font_pair = min(2, (int)g_prefs.getUChar("font_pair", 0));
+        g_reader_table_enhancement = g_prefs.getBool("table_enhance", true);
         g_gallery_type = min(2, (int)g_prefs.getUChar("gallery_type", 0));
         g_gallery_show_filename = g_prefs.getBool("gallery_name", false);
         g_gallery_linear_gray = g_prefs.getBool("gallery_linear", true);
@@ -1403,11 +1536,11 @@ int parent_selection(){
         case VIEW_SYSTEM: return 6;
         case VIEW_DEVICE_CLOUD: return 7;
         case VIEW_TIMING:return 3;
-        case VIEW_ALARM_PREVIEW:return 4;
-        case VIEW_PRIVACY: return 4;
+        case VIEW_ALARM_PREVIEW:return g_cover_preview_parent_row;
+        case VIEW_PRIVACY: return 6;
         case VIEW_READING_STATS: return 1;
         case VIEW_READING_DETAIL: return static_cast<int>(g_daily_detail_index) + 2;
-        case VIEW_STORAGE: return 5;
+        case VIEW_STORAGE: return 7;
         case VIEW_SYNC: return 3;
         case VIEW_ACCOUNT: return 5;
         case VIEW_NETWORK_TRANSFER: return 1;
@@ -1429,6 +1562,7 @@ int parent_selection(){
                 default: return 2;
             }
         case VIEW_DEBUG_GRAYSCALE: return 1;
+        case VIEW_DEBUG_THIN_LINES: return 3;
         default:return 0;
     }
 }
@@ -1504,6 +1638,13 @@ bool app_settings_enter() {
             } else if (g_select == 3) {
                 app_settings_set(ReaderSetting::KeepBootCover, !sysmode_keep_boot_cover());
                 refresh_item_line(3);
+            } else if (g_select == 4) {
+                app_settings_set(ReaderSetting::SkipBootCover, !sysmode_skip_boot_cover());
+                refresh_item_line(4);
+            } else if (g_select == 5 || g_select == 6) {
+                g_cover_preview = g_select == 5 ? CoverPurpose::Boot : CoverPurpose::Standby;
+                g_cover_preview_parent_row = g_select;
+                set_view(VIEW_ALARM_PREVIEW);
             }
             break;
         case VIEW_COVER_SYNC:
@@ -1517,7 +1658,12 @@ bool app_settings_enter() {
             if(g_select==1){app_settings_set(ReaderSetting::AlarmEnabled,!reader_alarm_local_enabled());refresh_partial_page();}
             else if(g_select==2){g_network_job=4;reader_cloud_sync_alarm(g_disp->width(),g_disp->height());set_view(VIEW_NETWORK_LOG);}
             else if (g_select == 3) { g_cover_alarm = true; set_view(VIEW_COVER_IMAGES); }
-            else if (g_select == 4) set_view(VIEW_ALARM_PREVIEW);
+            else if (g_select >= 4) {
+                const auto config = reader_alarm_config();
+                g_cover_preview = boot_cover_alarm_purpose(g_select == 4 ? 0 : config.alarms[g_select - 5].cover_id);
+                g_cover_preview_parent_row = g_select;
+                set_view(VIEW_ALARM_PREVIEW);
+            }
             break;
         case VIEW_ALARM_PREVIEW: break;
         case VIEW_NETWORK_LOG:
@@ -1557,7 +1703,7 @@ bool app_settings_enter() {
             break;
         case VIEW_ACCOUNT:
             if (g_select == 1) {
-                if (reader_cloud_bound()) open_choice_panel(VIEW_UNBIND, 1);
+                if (reader_cloud_configured() && reader_cloud_bound()) open_choice_panel(VIEW_UNBIND, 1);
                 else if (!reader_cloud_busy()) reader_cloud_start_binding();
             }
             break;
@@ -1604,8 +1750,12 @@ bool app_settings_enter() {
         case VIEW_SYNC_FULL_CONFIRM:g_network_job=3;reader_cloud_sync(true);set_view(VIEW_NETWORK_LOG);break;
         case VIEW_COVER_IMAGES:
             if(!reader_cloud_busy()){
-                if(g_select==1+2*boot_cover_image_count(g_cover_alarm))boot_cover_reset_image_options(g_cover_alarm);
-                else if(!boot_cover_toggle_image_option(g_cover_alarm,(g_select-1)/2,g_select%2==1))Serial.println("cover: local image setting save failed");
+                const int options=int(CoverImageOption::Count),selected=g_select-1;
+                if(selected==options*boot_cover_image_count(g_cover_alarm))
+                    boot_cover_reset_image_options(g_cover_alarm);
+                else if(!boot_cover_toggle_image_option(g_cover_alarm,selected/options,
+                            static_cast<CoverImageOption>(selected%options)))
+                    Serial.println("cover: local image setting save failed");
                 refresh_partial_page();
             }break;
         case VIEW_SYSTEM:
@@ -1624,9 +1774,16 @@ bool app_settings_enter() {
         case VIEW_READER:
             if (g_select == 1) open_choice_panel(VIEW_FOOTER_RIGHT, (int)g_footer_right);
             else if (g_select == 2) open_choice_panel(VIEW_FOOTER_CENTER, (int)g_footer_center);
-            else if (g_select == 3) open_choice_panel(VIEW_FONT, g_font_pair);
-            else if (g_select == 4) set_view(VIEW_PRIVACY);
-            else if (g_select == 5) set_view(VIEW_STORAGE);
+            else if (g_select == 3) open_choice_panel(VIEW_FOOTER_CENTER_FORMAT, g_footer_center_percent);
+            else if (g_select == 4) open_choice_panel(VIEW_FOOTER_BATTERY, g_footer_battery_voltage);
+            else if (g_select == 5) open_choice_panel(VIEW_FONT, g_font_pair);
+            else if (g_select == 6) set_view(VIEW_PRIVACY);
+            else if (g_select == 7) set_view(VIEW_STORAGE);
+            else if (g_select == 8) {
+                save_toggle("table_enhance", g_reader_table_enhancement,
+                            !g_reader_table_enhancement);
+                refresh_item_line(8);
+            }
             break;
         case VIEW_SLEEP_TIMEOUT:
             if (g_select > 0) {
@@ -1652,6 +1809,14 @@ bool app_settings_enter() {
             break;
         case VIEW_FOOTER_CENTER:
             app_settings_set(ReaderSetting::FooterCenter, g_select);
+            close_choice_panel();
+            break;
+        case VIEW_FOOTER_CENTER_FORMAT:
+            app_settings_set(ReaderSetting::FooterCenterFormat, g_select);
+            close_choice_panel();
+            break;
+        case VIEW_FOOTER_BATTERY:
+            app_settings_set(ReaderSetting::FooterBattery, g_select);
             close_choice_panel();
             break;
         case VIEW_FONT:
@@ -1705,6 +1870,7 @@ bool app_settings_enter() {
         case VIEW_DEBUG:
             if (g_select == 0) set_view(VIEW_ROOT);
             else if (g_select == 1) set_view(VIEW_DEBUG_GRAYSCALE);
+            else if (g_select == 3) set_view(VIEW_DEBUG_THIN_LINES);
             else if (reader_alarm_set_test_enabled(!reader_alarm_test_enabled())) {
                 sysmode_alarm_reconfigure();
                 refresh_item_line(g_select);
@@ -1713,6 +1879,8 @@ bool app_settings_enter() {
         case VIEW_DEBUG_GRAYSCALE:
             set_view(VIEW_DEBUG);
             break;
+        case VIEW_DEBUG_THIN_LINES:
+            return app_settings_back();
     }
     return false;
 }
@@ -1777,8 +1945,9 @@ void app_settings_poll() {
 
 ReaderFooterRightMode app_settings_footer_right_mode() { return g_footer_right; }
 ReaderFooterCenterMode app_settings_footer_center_mode() { return g_footer_center; }
-int app_settings_reader_body_font_size() { static const int v[] = {80, 60, 40}; return v[g_font_pair]; }
-int app_settings_reader_heading_font_size() { static const int v[] = {100, 80, 60}; return v[g_font_pair]; }
+int app_settings_reader_body_font_size() { return READER_BODY_FONT_PX; }
+int app_settings_reader_heading_font_size() { return READER_TITLE_FONT_PX; }
+bool app_settings_reader_table_enhancement() { return g_reader_table_enhancement; }
 int app_settings_gallery_display_type() { return g_gallery_type; }
 bool app_settings_gallery_show_filename() { return g_gallery_show_filename; }
 bool app_settings_gallery_default_linear_gray() { return g_gallery_linear_gray; }
@@ -1789,28 +1958,11 @@ bool app_settings_gallery_update_thumbnail_on_edit() {
 }
 
 bool app_settings_apply_reader_fonts() {
-    const int body = app_settings_reader_body_font_size();
-    const int heading = app_settings_reader_heading_font_size();
-    if (utf8font_font_height(UTF8FONT_BODY) == body &&
-        utf8font_font_height(UTF8FONT_HEADING) == heading) return true;
-    char body_idx[64], body_fnt[64], heading_idx[64], heading_fnt[64];
-    snprintf(body_idx, sizeof(body_idx), "/sdcard/font/default_font_%d.fdx", body);
-    snprintf(body_fnt, sizeof(body_fnt), "/sdcard/font/default_font_%d.fnt", body);
-    snprintf(heading_idx, sizeof(heading_idx), "/sdcard/font/default_font_%d.fdx", heading);
-    snprintf(heading_fnt, sizeof(heading_fnt), "/sdcard/font/default_font_%d.fnt", heading);
-    if (!SD_MMC.exists(body_idx + 7) || !SD_MMC.exists(body_fnt + 7) ||
-        !SD_MMC.exists(heading_idx + 7) || !SD_MMC.exists(heading_fnt + 7)) {
-        Serial.printf("settings: reader font files missing %d/%d\n", body, heading);
+    if (utf8font_font_height(UTF8FONT_BODY) != READER_BODY_FONT_PX &&
+        !utf8font_init("/sdcard/font/default_font_80.fdx", "/sdcard/font/default_font_80.fnt"))
         return false;
-    }
-    if (!utf8font_init(body_idx, body_fnt)) return false;
-    if (!utf8font_load_font(UTF8FONT_HEADING, heading_idx, heading_fnt)) {
-        Serial.printf("settings: heading font load failed %d\n", heading);
-        return false;
-    }
     utf8font_select_font(UTF8FONT_BODY);
-    Serial.printf("settings: reader fonts applied %d/%d\n", body, heading);
-    return true;
+    return utf8font_load_reader_small();
 }
 
 bool app_settings_daily_stats_enabled() { return g_daily_stats_enabled; }
@@ -1822,6 +1974,8 @@ uint8_t app_settings_value(ReaderSetting setting) {
         case ReaderSetting::Font: return g_font_pair;
         case ReaderSetting::FooterRight: return g_footer_right;
         case ReaderSetting::FooterCenter: return g_footer_center;
+        case ReaderSetting::FooterCenterFormat: return g_footer_center_percent;
+        case ReaderSetting::FooterBattery: return g_footer_battery_voltage;
         case ReaderSetting::GalleryLayout: return g_gallery_type;
         case ReaderSetting::GalleryLinear: return g_gallery_linear_gray;
         case ReaderSetting::GalleryFullscreen: return g_gallery_fullscreen;
@@ -1834,6 +1988,7 @@ uint8_t app_settings_value(ReaderSetting setting) {
         case ReaderSetting::AutoSleep: return power_auto_sleep_enabled();
         case ReaderSetting::SleepMinutes: return power_sleep_timeout_minutes();
         case ReaderSetting::KeepBootCover: return sysmode_keep_boot_cover();
+        case ReaderSetting::SkipBootCover: return sysmode_skip_boot_cover();
         case ReaderSetting::AlarmEnabled: return reader_alarm_local_enabled();
         case ReaderSetting::Offline: return reader_cloud_offline();
     }
@@ -1847,7 +2002,7 @@ ReaderSettingResult app_settings_set(ReaderSetting setting, uint8_t value) {
         case ReaderSetting::Font:
         case ReaderSetting::FooterRight:
         case ReaderSetting::GalleryLayout: maximum = 2; break;
-        case ReaderSetting::FooterCenter: maximum = 3; break;
+        case ReaderSetting::FooterCenter: maximum = READER_FOOTER_CENTER_BOOK_PAGES; break;
         case ReaderSetting::SleepMinutes:
             if (normalize_sleep_timeout(value) != value) return Result::Invalid;
             maximum = value;
@@ -1865,7 +2020,14 @@ ReaderSettingResult app_settings_set(ReaderSetting setting, uint8_t value) {
             if ((saved = persist("foot_right", value))) g_footer_right = static_cast<ReaderFooterRightMode>(value);
             break;
         case ReaderSetting::FooterCenter:
-            if ((saved = persist("foot_center", value))) g_footer_center = static_cast<ReaderFooterCenterMode>(value);
+            if ((saved = persist("foot_page_mode", value)))
+                g_footer_center = static_cast<ReaderFooterCenterMode>(value);
+            break;
+        case ReaderSetting::FooterCenterFormat:
+            saved = save_toggle("foot_page_pct", g_footer_center_percent, value);
+            break;
+        case ReaderSetting::FooterBattery:
+            saved = save_toggle("foot_bat_volt", g_footer_battery_voltage, value);
             break;
         case ReaderSetting::GalleryLayout:
             if ((saved = persist("gallery_type", value))) g_gallery_type = value;
@@ -1906,6 +2068,9 @@ ReaderSettingResult app_settings_set(ReaderSetting setting, uint8_t value) {
         case ReaderSetting::KeepBootCover:
             saved = sysmode_set_keep_boot_cover(value);
             break;
+        case ReaderSetting::SkipBootCover:
+            saved = sysmode_set_skip_boot_cover(value);
+            break;
         case ReaderSetting::AlarmEnabled:
             saved = reader_alarm_set_local_enabled(value);
             if (saved) sysmode_alarm_reconfigure();
@@ -1914,6 +2079,12 @@ ReaderSettingResult app_settings_set(ReaderSetting setting, uint8_t value) {
             if (value && reader_cloud_busy()) return Result::Busy;
             saved = reader_cloud_set_offline(value);
             break;
+    }
+    if (saved && (setting == ReaderSetting::FooterCenter ||
+                  setting == ReaderSetting::FooterCenterFormat ||
+                  setting == ReaderSetting::FooterBattery)) {
+        reader_txt_invalidate_pre_render();
+        reader_document_invalidate_current_frame();
     }
     return saved ? Result::Saved : Result::StorageError;
 }

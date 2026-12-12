@@ -5,6 +5,7 @@
 #include "epub_metadata.h"
 #include "FastEPD.h"
 #include "img.h"
+#include "reader_cloud.h"
 #include "reader_storage.h"
 #include "page_screenshot.h"
 #include "sysmode.h"
@@ -591,7 +592,12 @@ bool move_to(const char* folder) {
         return false;
     }
     const bool ok = rename(g_path, target) == 0;
-    if (ok && !reader_storage_is_secondary()) reader_storage_invalidate_shelf_index();
+    if (ok && !reader_storage_is_secondary()) {
+        reader_storage_invalidate_shelf_index();
+        if (g_book_id[0] && !reader_storage_note_book_move(g_book_id, folder, sysmode_rtc_timestamp()))
+            Serial.printf("file-set: could not save status change for %s\n", g_book_id);
+        reader_cloud_queue_reading_sync(true);
+    }
     Serial.printf("file-set: move %s -> %s status=%s\n", g_path, target,
                   ok ? "ok" : "fail");
     return ok;

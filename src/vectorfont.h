@@ -53,6 +53,11 @@ const char* vectorfont_error_string(VectorFontError error);
 // Packed 4bpp, white=15. An em-by-em cell aligned to the shipped bitmap
 // font's reference baseline. Consume before the next call or font close.
 const uint8_t* vectorfont_reader_glyph(uint32_t codepoint, int em);
+int vectorfont_glyph_advance(uint32_t codepoint, int em);
+bool vectorfont_draw_glyph(uint32_t codepoint, int em, int x, int baseline_y,
+                           const VectorFontSurface& surface);
+bool vectorfont_draw_glyph(FASTEPD& display, uint32_t codepoint, int em,
+                           int x, int baseline_y, uint8_t background = 15);
 
 // pixel_size is the scalable em size (1..4096), not exact visible ink height.
 // UTF-8 supports full Unicode scalar values. One horizontal line, no shaping,

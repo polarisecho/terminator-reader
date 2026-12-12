@@ -39,9 +39,47 @@ void circle_test() {
     assert(screen.pixels[ring.y * screen.width() + ring.x] == 0);
     puts("PASS thick circle ring: continuous outline, transparent center, full radius");
 }
+void logo_test() {
+    CoverElement logo{};
+    logo.kind = COVER_LOGO;
+    logo.x = 950;
+    logo.y = 1000;
+    logo.logo_scale = 100;
+    logo.stroke = 4;
+    constexpr int size = 2070;
+    const auto geometry = cover_logo_geometry(UiLayout{size}, logo.logo_scale, logo.stroke);
+    assert(geometry.x[0] == 591 && geometry.y[0] == 104);
+    assert(geometry.x[1] == -386 && geometry.y[1] == 460);
+    assert(geometry.x[2] == -205 && geometry.y[2] == -564);
+    assert(geometry.radius == 50 && geometry.cross_half == 25);
+    for (int visible = 0; visible < 4; ++visible) {
+        Surface display(size, size);
+        logo.logo_hidden = COVER_LOGO_PARTS ^ (1 << visible);
+        boot_cover_shape(display, logo);
+        const auto at = [&](int x, int y) { return display.pixels[y * size + x]; };
+        for (int i = 0; i < 3; ++i) {
+            const int x = logo.x + geometry.x[i], y = logo.y + geometry.y[i];
+            assert(at(x, y) == 15);
+            assert(at(x + 46, y) == 15);
+            for (int edge = 47; edge <= 50; ++edge) assert(at(x + edge, y) == (visible == i ? 0 : 15));
+        }
+        for (int dy = -2; dy < 2; ++dy) assert(at(logo.x + 24, logo.y + dy) == (visible == 3 ? 0 : 15));
+        assert(at(logo.x + 24, logo.y + 2) == 15);
+    }
+    const auto enlarged = cover_logo_geometry(UiLayout{size}, 200, logo.stroke);
+    assert(enlarged.radius == 100 && enlarged.cross_half == 50 && enlarged.stroke == 8);
+    Surface cropped(100, 100);
+    logo.x = logo.y = 0;
+    logo.stroke = 1;
+    logo.logo_hidden = 0;
+    boot_cover_shape(cropped, logo);
+    assert(cropped.pixels[0] == 0 && cropped.pixels[99] == 15);
+    puts("PASS logo geometry: boot angles, shared stroke, independent visibility, scale and clipping");
+}
 int main() {
     raster_test();
     circle_test();
+    logo_test();
     ReaderCoverLog log;
     auto measure = [](const char* line) { return strchr(line, '\n') ? 2 : 1; };
     log.append("connect");
@@ -97,6 +135,13 @@ int main() {
     ++hours.forecast_count;assert(!boot_cover_geometry_valid(c));--hours.forecast_count;
     ++days.forecast_count;assert(!boot_cover_geometry_valid(c));--days.forecast_count;
     e.width=INT_MAX;assert(!boot_cover_geometry_valid(c));e.width=400;
+    c.count=1;
+    e={};e.kind=COVER_WORKBENCH;e.workbench_kind=VP_DAILY;e.font_size=40;e.width=300;e.workbench_rows=4;
+    e.y=c.height-reader_workbench_height(e.workbench_kind,e.font_size,e.workbench_rows);
+    assert(cover_is_dynamic(e)&&boot_cover_geometry_valid(c));
+    ++e.y;assert(!boot_cover_geometry_valid(c));--e.y;
+    e.workbench_rows=9;assert(!boot_cover_geometry_valid(c));e.workbench_rows=4;
+    e.width=239;assert(!boot_cover_geometry_valid(c));e.width=300;
     c.width=1280;c.height=825;assert(!boot_cover_geometry_valid(c));
     puts("PASS cover geometry: inclusive edges, overflow, portrait, UTF-8 and font bounds");
 }

@@ -1,0 +1,10 @@
+{
+  "cloud": {
+    "auth_origin": "",
+    "editor_url": ""
+  },
+  "browser_tests": {
+    "web_root": "",
+    "playwright_module": ""
+  }
+}

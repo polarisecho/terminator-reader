@@ -67,9 +67,11 @@ bool reader_document_toc_jump(int index);
 
 void reader_document_render();
 void reader_document_render_screenshot();
+void reader_document_set_reading_screen(bool active);
 // Retain only successfully displayed 4bpp pages before the work arena is
 // reused for pre-rendering/menus/overlays. Released when closing the book.
 void reader_document_capture_current_frame();
+bool reader_document_release_current_frame();
 const uint8_t* reader_document_current_frame();
 bool reader_document_restore_current_frame();
 void reader_document_invalidate_current_frame();
@@ -85,6 +87,11 @@ void reader_document_poll();
 
 int reader_document_current_page();
 int reader_document_total_pages();
+inline int reader_page_progress_percent(int page, int page_count) {
+    if (page < 0 || page >= page_count) return -1;
+    if (page_count == 1) return 100;
+    return static_cast<int>(static_cast<int64_t>(page) * 100 / (page_count - 1));
+}
 // Current EPUB cover/image-page source, or an empty string on text pages.
 const char* reader_document_current_image_path();
 uint32_t reader_document_reading_time_sec();

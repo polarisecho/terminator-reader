@@ -11,10 +11,9 @@ enum ReaderFooterRightMode : uint8_t {
 };
 
 enum ReaderFooterCenterMode : uint8_t {
-    READER_FOOTER_CENTER_TOTAL_PAGES = 0,
+    READER_FOOTER_CENTER_ALTERNATE = 0,
     READER_FOOTER_CENTER_CHAPTER_PAGES,
-    READER_FOOTER_CENTER_TOTAL_PERCENT,
-    READER_FOOTER_CENTER_CHAPTER_PERCENT,
+    READER_FOOTER_CENTER_BOOK_PAGES,
 };
 
 enum AppSettingsSection : uint8_t {
@@ -50,6 +49,7 @@ ReaderFooterRightMode app_settings_footer_right_mode();
 ReaderFooterCenterMode app_settings_footer_center_mode();
 int app_settings_reader_body_font_size();
 int app_settings_reader_heading_font_size();
+bool app_settings_reader_table_enhancement();
 int app_settings_gallery_display_type(); // 0=text, 1=small, 2=large
 bool app_settings_gallery_show_filename();
 // Default gray mapping for gallery thumbnails and images without a per-image
@@ -76,7 +76,7 @@ enum class ReaderSetting : uint8_t {
     Font, FooterRight, FooterCenter,
     GalleryLayout, GalleryLinear, GalleryFullscreen, GalleryNames, GalleryDither, GalleryRefreshThumbnails,
     DailyStats, HideShortRecords, AutoSync, AutoSleep, SleepMinutes, KeepBootCover, AlarmEnabled,
-    Offline,
+    Offline, SkipBootCover, FooterBattery, FooterCenterFormat,
 };
 
 enum class ReaderSettingResult { Saved, Invalid, Busy, StorageError };

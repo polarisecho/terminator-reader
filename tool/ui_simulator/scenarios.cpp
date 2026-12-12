@@ -4,7 +4,8 @@ static void check(bool ok,const char* message){
     if(!ok){fprintf(stderr,"FAIL %s: %s\n",page_name.c_str(),message);++failures;}
 }
 int main(int argc,char** argv){
-    assert(argc==5);
+    assert(argc==6);
+    assert(load_host_flash_fonts(argv[5]));
     const std::string fonts=argv[1], out=argv[2];
     const int width=std::stoi(argv[3]), height=std::stoi(argv[4]);
     trace_file=fopen((out+"/text-trace.tsv").c_str(),"wb");assert(trace_file);
@@ -111,6 +112,13 @@ int main(int argc,char** argv){
                     check(utf8font_measure_text(t)<=g_right-left,t);
                 }
             }
+            char battery[16];
+            sysmode_format_footer_battery(battery, sizeof(battery), 4100);
+            check(!strcmp(battery, "90%"), "Default footer battery displays a percent");
+            g_footer_battery_voltage = true;
+            sysmode_format_footer_battery(battery, sizeof(battery), 4100);
+            check(!strcmp(battery, "4.10V"), "Footer battery displays voltage when selected");
+            g_footer_battery_voltage = false;
             g_view=VIEW_NETWORK;g_page=0;g_direct_section=true;
             begin("transfer-menu");render();draw_bar(0,0);save();
             g_direct_section=false;
@@ -260,7 +268,9 @@ int main(int argc,char** argv){
             for(int gray=0;gray<16;++gray)
                 d.fillRect(gray*d.width()/16,0,(gray+1)*d.width()/16-gray*d.width()/16,d.height(),gray);
             capture_update_path=out+"/"+page_name+".pgm";
-            draw_long_page(LOADING_UI_BOOK_INDEX,"深色刷白，浅色刷黑；三个圆圈和文字逐像素反色.epub");
+            d.enableVisibleTracking(112);
+            draw_long_page(LOADING_UI_BOOK_INDEX,"白边黑字在深浅底图上均可见.epub");
+            d.enableVisibleTracking();
             capture_update_path.clear();record_frame();
             // draw_long_page clears its buffer after the panel update; a
             // standalone rectangle below checks the shared bounded renderer.

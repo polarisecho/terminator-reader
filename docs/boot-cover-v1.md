@@ -4,7 +4,7 @@
 
 ## 使用流程
 
-1. 后端先应用 `cloud-backend/terminator/migrations/0002_reader_boot_cover.sql`，再部署 AUTH 和晨昏线站点。迁移属于 READER_DB 对应的业务数据库，使用 reader_migrations，不是认证库的 drizzle 迁移。
+1. 后端先应用 `terminator/migrations/0002_reader_boot_cover.sql`，再部署 AUTH 和晨昏线站点。迁移属于 READER_DB 对应的业务数据库，使用 reader_migrations，不是认证库的 drizzle 迁移。
 2. 已绑定设备的固件标签为 ED115OC1 或 ED103TC2 时，网页可直接按型号确定尺寸，无需先同步；其他型号须先用阅读器「网络 → 同步开机封面」上报尺寸。实际设备上报后优先使用上报值。
 3. 网页选择该设备，进入「系统配置」，刷新配置。设备默认显示固件标签，可改名；名称留空保存恢复固件名称。
 4. 添加文字、线条、方框、圆，编辑像素属性或导入 JSON，点击「发布到当前设备」。
@@ -50,22 +50,18 @@ SD 卡 `/t2/config/boot-cover-0.bin`、`boot-cover-1.bin` 交替写入，包含�
 
 ## 本地验证
 
-- `cloud-backend`：`node scripts/test-reader.mjs`，35 项本地 D1 集成场景（其中 5 项封面场景）。
+- 在后端工程运行 `node scripts/test-reader.mjs`，包含 35 项本地 D1 集成场景（其中 5 项封面场景）。
 - AUTH `npm run build`；晨昏线 `npm run reader:build`（dry-run，不部署）。
 - `python test/boot_cover/run_tests.py`：真实固件几何校验头文件，覆盖边界、整数溢出、方向、UTF-8、字号。
-- `node test/boot_cover/browser.cjs`：本机 Edge + Playwright，真实网页静态文件、模拟 API，1280px/390px 编辑发布与改名检查。Playwright 路径为本机工具路径，其他机器需调整。
+- `node test/boot_cover/browser.cjs`：本机 Edge + Playwright，真实网页静态文件、模拟 API，1280px/390px 编辑发布与改名检查。网页目录和 Playwright 路径见[本地配置](../README.md#可选的本地配置)。
 - PlatformIO esp32s3-n16r8 编译成功。
 
 仍需实机确认 SD 卡断电/损坏恢复、字体实际排版、Wi-Fi 同步和墨水屏刷新。本地接口、浏览器和编译成功不替代这些验证。
 
 ## 2026-10-28 上线记录
 
-- AUTH：REDACTED-DEPLOYMENT-ID。
-- 晨昏线：REDACTED-DEPLOYMENT-ID。
 - 业务迁移 0002_reader_boot_cover.sql 已应用，前后确认 AUTH 无待应用迁移。
-- 迁移前业务库备份位于 cloud-backend/.local/reader-backup.sql（Git 忽略目录）。
-- 可回退的先前 Worker 版本：AUTH REDACTED-DEPLOYMENT-ID；晨昏线 REDACTED-DEPLOYMENT-ID。新增表不需删除即可回退旧 Worker。
-- 正式域名 15 项冒烟检查通过：新版 HTML；三份 JS/CSS 与本地 SHA-256 一致；入口跳转；服务绑定匿名状态；封面获取/发布、改名、设备同步/确认的匿名 401；原认证/管理/Time Ocean/晨昏线管理域名可达。
+- 正式环境的入口跳转、静态资源和 API 匿名访问检查通过。
 - 未使用真实账号发布测试封面；登录后编辑、设备下载与实际显示仍需实机联调。
 
 ## 2026-10-28 编辑器交互更新
@@ -74,7 +70,7 @@ SD 卡 `/t2/config/boot-cover-0.bin`、`boot-cover-1.bin` 交替写入，包含�
 - 复制当前元素（同位置副本）、指定像素全部下移（整体越界则拒绝）、预览鼠标/触摸拖动与选中框。直线拖动同时移动两个端点。
 - 发布按钮显示进度，POST 后再 GET 回读，文档与版本一致才提示成功；按钮旁显示错误，失败不丢草稿。
 - 线上只读检查时未发现 revision>0 的封面，因此不能证明此前实际点击已保存。真实 D1 发布/确认回归通过，浏览器模拟 API 验证失败提示、重试、回读、刷新及新交互。
-- 35 项 D1 集成测试通过；1280px 鼠标与 390px 触摸测试通过。站点版本：REDACTED-DEPLOYMENT-ID。
+- 35 项 D1 集成测试通过；1280px 鼠标与 390px 触摸测试通过。
 
 ## 2026-10-28 裁切与同步日志
 
@@ -116,6 +112,8 @@ The private account gallery accepts JPG/PNG in the browser, converts to 16-level
 JSON image layer: `{"type":"image","asset":"<64 hex SHA-256>","x":0,"y":0,"width":1404,"height":1872}`. Width and height encode scale; partial overflow clips. Images are inserted at the bottom by default. Only owned assets may be published; referenced images cannot be deleted.
 
 Alarm designs use the same editor with `purpose: "alarm"`, independent revision/binding and `reader_alarm_covers`. All alarms on the selected device share this background. A design may contain no clock. Optional clock: `{"type":"time","x":100,"y":300,"font_size":200,"font":"auto","style":"digits"}`; `style: "chinese"` displays digit-for-digit Chinese HH:MM. The stored JSON has no fixed time. The reader fills it from local RTC when drawing. Existing rotation, alignment, vertical text and layer color apply to clock text.
+
+The local portal also offers clock and weather layers in the boot and standby editors. Standby has a device-local layout with `purpose=standby`. Deep sleep draws the configured boot cover by default. Selecting the custom standby design enables its separate layout, with the boot cover as the fallback for missing or disabled designs. The weather layer uses the reader's cached forecast, and the clock shows the RTC time at drawing.
 
 ### 本机闹钟天气测试
 
@@ -168,10 +166,12 @@ is resized. Asset IDs remain SHA-256 of the download bytes. Existing RG04
 assets remain readable but cannot recover original color or dithering detail.
 Re-upload the original to use the new image processing path.
 
-Image elements optionally carry `floyd_steinberg` and `linear_gray` booleans
-(default false). The reader decodes, resizes to the exact JSON rectangle,
-clips without changing that rectangle, then applies grayscale/FS using the
-existing image renderer. Original bytes remain under `/t2/config/images`.
+Image elements optionally carry `floyd_steinberg`, `linear_gray`, and
+`thin_line_enhancement` booleans (default false). The reader decodes and resizes
+to the exact JSON rectangle. Thin-line enhancement runs at that size before
+grayscale quantization and FS. Legacy RG04 assets can also use thin-line
+enhancement, using their stored gray levels. Original bytes remain under
+`/t2/config/images`.
 
 Settings -> System -> Cover image settings offers boot/alarm image options.
 Local edits use those same fields in a local JSON document, bound to the

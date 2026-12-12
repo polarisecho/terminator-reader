@@ -1,3 +1,5 @@
+// Modified by Terminator Reader for local board and display support.
+
 //
 // FastEPD
 // Copyright (c) 2024 BitBank Software, Inc.
@@ -64,14 +66,79 @@ void FASTEPD::begin1bppOverlay(uint8_t currentColor, uint8_t previousColor)
     bbepBegin1bppOverlay(&_state, currentColor, previousColor);
 }
 
-bool FASTEPD::enableVisibleTracking(void)
+bool FASTEPD::enableVisibleTracking(int footerHeight)
 {
-    if (_state.pVisibleBW) return true;
-    const size_t size = (_state.native_width / 8) * _state.native_height;
-    if (!size) return false;
-    _state.pVisibleBW = (uint8_t *)heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
-    if (!_state.pVisibleBW) return false;
-    memset(_state.pVisibleBW, 0xff, size);
+    if (footerHeight < 0 || _state.native_width < 8 || _state.native_height <= 0 ||
+        (_state.native_width & 7)) return false;
+    int left = 0, top = 0, right = _state.native_width, height = _state.native_height;
+    if (footerHeight > 0) {
+        if (_state.rotation == 90) {
+            left = right - min(footerHeight, right);
+        } else if (_state.rotation == 270) {
+            right = min(footerHeight, right);
+        } else {
+            const int rows = min(footerHeight, height);
+            if (_state.rotation == 0) top = height - rows;
+            height = rows;
+        }
+    }
+    const int leftByte = left / 8;
+    const int pitch = (right + 7) / 8 - leftByte;
+    if (_state.pVisibleBW && _state.visibleLeftByte == leftByte && _state.visibleTop == top &&
+        _state.visiblePitch == pitch && _state.visibleHeight == height) {
+        _state.visibleFooterHeight = footerHeight;
+        return true;
+    }
+    const size_t size = (size_t)pitch * height;
+    uint8_t *visible = (uint8_t *)heap_caps_malloc(size, MALLOC_CAP_SPIRAM);
+    if (!visible) return false;
+    memset(visible, 0xff, size);
+    int knownLeft = max(leftByte, _state.visibleKnownLeftByte);
+    int knownRight = min(leftByte + pitch, _state.visibleKnownRightByte);
+    int knownTop = max(top, _state.visibleKnownTop);
+    int knownBottom = min(top + height, _state.visibleKnownBottom);
+    if (_state.pVisibleBW && knownLeft < knownRight && knownTop < knownBottom) {
+        for (int y = knownTop; y < knownBottom; ++y) {
+            const uint8_t *src = _state.pVisibleBW + (y - _state.visibleTop) * _state.visiblePitch;
+            uint8_t *dst = visible + (y - top) * pitch;
+            memcpy(dst + (knownLeft - leftByte), src + (knownLeft - _state.visibleLeftByte),
+                   knownRight - knownLeft);
+        }
+    } else {
+        knownLeft = knownRight = knownTop = knownBottom = 0;
+    }
+    free(_state.pVisibleBW);
+    _state.pVisibleBW = visible;
+    _state.visibleLeftByte = leftByte;
+    _state.visibleTop = top;
+    _state.visiblePitch = pitch;
+    _state.visibleHeight = height;
+    _state.visibleFooterHeight = footerHeight;
+    _state.visibleKnownLeftByte = knownLeft;
+    _state.visibleKnownTop = knownTop;
+    _state.visibleKnownRightByte = knownRight;
+    _state.visibleKnownBottom = knownBottom;
+    return true;
+}
+
+bool FASTEPD::copyVisibleRegion(uint8_t *pixels, int x, int y, int width, int height) const
+{
+    if (!pixels || !_state.pVisibleBW || width <= 0 || height <= 0 ||
+        x < _state.visibleKnownLeftByte * 8 || y < _state.visibleKnownTop ||
+        x > _state.visibleKnownRightByte * 8 || width > _state.visibleKnownRightByte * 8 - x ||
+        y > _state.visibleKnownBottom || height > _state.visibleKnownBottom - y) return false;
+    const int pitch = (width + 7) / 8;
+    for (int row = 0; row < height; ++row) {
+        const uint8_t *src = _state.pVisibleBW +
+            (y + row - _state.visibleTop) * _state.visiblePitch;
+        uint8_t *dst = pixels + row * pitch;
+        memset(dst, 0xff, pitch);
+        for (int col = 0; col < width; ++col) {
+            const int nx = x + col;
+            if (!(src[nx / 8 - _state.visibleLeftByte] & (0x80 >> (nx & 7))))
+                dst[col / 8] &= (uint8_t)~(0x80 >> (col & 7));
+        }
+    }
     return true;
 }
 
@@ -79,12 +146,35 @@ void FASTEPD::apply1bppContrastMask(void)
 {
     if (_state.mode != BB_MODE_1BPP || !_state.pCurrent ||
         !_state.pPrevious) return;
-    const size_t size = (_state.native_width / 8) * _state.native_height;
-    for (size_t i = 0; i < size; ++i) {
-        const uint8_t ink = (uint8_t)~_state.pCurrent[i];
-        const uint8_t base = _state.pVisibleBW ? _state.pVisibleBW[i] : 0xff;
-        _state.pPrevious[i] = (uint8_t)~(ink & (uint8_t)~base);
-        _state.pCurrent[i] = (uint8_t)~(ink & base);
+    const int pitch = _state.native_width / 8;
+    const int height = _state.native_height;
+    if (_state.pVisibleBW && _state.visibleKnownLeftByte == 0 && _state.visibleKnownTop == 0 &&
+        _state.visibleKnownRightByte == pitch && _state.visibleKnownBottom == height) {
+        const size_t size = (size_t)pitch * height;
+        for (size_t i = 0; i < size; ++i) {
+            const uint8_t ink = (uint8_t)~_state.pCurrent[i];
+            const uint8_t base = _state.pVisibleBW[i];
+            _state.pPrevious[i] = (uint8_t)~(ink & (uint8_t)~base);
+            _state.pCurrent[i] = (uint8_t)~(ink & base);
+        }
+        return;
+    }
+    // The centre has no saved background with footer tracking. Pulse black
+    // for the artwork and white for a two-pixel border, leaving other pixels idle.
+    for (int y = 0; y < height; ++y) {
+        for (int bx = 0; bx < pitch; ++bx) {
+            unsigned ink = 0;
+            for (int yy = max(0, y - 2); yy <= min(height - 1, y + 2); ++yy) {
+                const uint8_t *row = _state.pCurrent + yy * pitch;
+                if (bx > 0) ink |= (unsigned)(uint8_t)~row[bx - 1] << 16;
+                ink |= (unsigned)(uint8_t)~row[bx] << 8;
+                if (bx + 1 < pitch) ink |= (uint8_t)~row[bx + 1];
+            }
+            const uint8_t expanded = (uint8_t)((ink | (ink << 1) | (ink << 2) |
+                (ink >> 1) | (ink >> 2)) >> 8);
+            const size_t i = (size_t)y * pitch + bx;
+            _state.pPrevious[i] = (uint8_t)~(expanded & _state.pCurrent[i]);
+        }
     }
 }
 
@@ -188,7 +278,10 @@ void FASTEPD::setUpdateCallback(BB_UPDATE_CALLBACK *pfn, void *pUser)
 
 int FASTEPD::setRotation(int iAngle)
 {
-    return bbepSetRotation(&_state, iAngle);
+    const int rc = bbepSetRotation(&_state, iAngle);
+    if (rc == BBEP_SUCCESS && _state.visibleFooterHeight > 0)
+        enableVisibleTracking(_state.visibleFooterHeight);
+    return rc;
 }
 void FASTEPD::drawPixel(int x, int y, uint8_t color)
 {
@@ -223,7 +316,8 @@ void FASTEPD::freeSprite(void)
     if (_state.pCurrent) {
         free(_state.pCurrent);
     }
-    memset(&_state, 0, sizeof(FASTEPD));
+    free(_state.pVisibleBW);
+    memset(&_state, 0, sizeof(_state));
 } /* freeSprite() */
 
 int FASTEPD::initSprite(int iWidth, int iHeight)
@@ -493,8 +587,7 @@ int FASTEPD::clearWhite(bool bKeepOn)
     if (rc != BBEP_SUCCESS) return bbepUpdateError(&_state, rc);
     fillScreen((_state.mode == BB_MODE_1BPP) ? BBEP_WHITE : 0xf);
     backupPlane(); // previous buffer set to the same color
-    if (_state.pVisibleBW)
-        memset(_state.pVisibleBW, 0xff, (_state.native_width / 8) * _state.native_height);
+    bbepClearVisible(&_state, 0xff);
     if (!bKeepOn && !_keepPowerAfterRefresh) bbepEinkPower(&_state, 0);
     return finishRefresh(BBEP_SUCCESS);
 } /* clearWhite() */
@@ -509,8 +602,7 @@ int FASTEPD::clearBlack(bool bKeepOn)
     if (rc != BBEP_SUCCESS) return bbepUpdateError(&_state, rc);
     fillScreen(BBEP_BLACK);
     backupPlane(); // previous buffer set to the same color
-    if (_state.pVisibleBW)
-        memset(_state.pVisibleBW, 0, (_state.native_width / 8) * _state.native_height);
+    bbepClearVisible(&_state, 0);
     if (!bKeepOn && !_keepPowerAfterRefresh) bbepEinkPower(&_state, 0);
     return finishRefresh(BBEP_SUCCESS);
 } /* clearBlack() */
@@ -523,8 +615,7 @@ int FASTEPD::prepareFastUpdate(void)
     // End active driving before the potentially long CPU/SD rendering stage.
     if (rc == BBEP_SUCCESS) rc = bbepClear(&_state, BB_CLEAR_NEUTRAL, 1, NULL);
     if (rc != BBEP_SUCCESS) return bbepUpdateError(&_state, rc);
-    if (_state.pVisibleBW)
-        memset(_state.pVisibleBW, 0, (_state.native_width / 8) * _state.native_height);
+    bbepClearVisible(&_state, 0);
     return finishRefresh(BBEP_SUCCESS);
 }
 

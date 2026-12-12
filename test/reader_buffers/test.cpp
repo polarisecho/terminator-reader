@@ -7,17 +7,21 @@
 #include <map>
 #include <string>
 #include <vector>
+#include "app_settings.h"
 #include "reader_page_buffer.h"
+#include "reader_footer_overlay.h"
+#include "vectorfont.h"
 using std::min; using std::max;
 #undef assert
 #define assert(c) do { if (!(c)) { fprintf(stderr,"FAIL line %d: %s\n",__LINE__,#c); std::exit(1); } } while(0)
 constexpr int BB_MODE_1BPP=1, BB_MODE_4BPP=3, BBEP_BLACK=0, BBEP_WHITE=15;
 constexpr int BBEP_SUCCESS=0, CLEAR_FAST=1, CLEAR_EX_FAST=2;
-struct {template<class... T> void printf(const char*,T...) {}} Serial;
+struct {template<class... T> void printf(const char*,T...) {} void println(const char*) {}} Serial;
 static std::map<void*,size_t> allocations;
 static bool fail_alloc;
 static int trims;
 static size_t largest_allocation;
+static size_t free_psram, trim_recovers;
 static void* ps_malloc(size_t bytes) {
     if (fail_alloc) return nullptr;
     void* p=std::malloc(bytes); assert(p); allocations[p]=bytes;
@@ -26,13 +30,15 @@ static void* ps_malloc(size_t bytes) {
 static void test_free(void* p) {
     if (p) { assert(allocations.erase(p)==1); std::free(p); }
 }
-static void utf8font_trim_glyph_cache() {++trims;}
+static void utf8font_trim_glyph_cache() {++trims; free_psram += trim_recovers;}
 class FASTEPD {
 public:
     int w=80,h=64,rotation=90,mode=BB_MODE_4BPP,update_result=0,updates=0;
+    int tracked_footer = 0;
     std::vector<uint8_t> work=std::vector<uint8_t>(w*h/2,0xff), shown;
     int width(){return w;} int height(){return h;} int getRotation(){return rotation;}
     int getMode(){return mode;} void setMode(int m){mode=m;}
+    bool enableVisibleTracking(int footer){tracked_footer=footer; return true;}
     uint8_t* currentBuffer(){return work.data();}
     void fillScreen(int c){std::fill(work.begin(),work.end(),uint8_t(c*17));}
     int prepareFastUpdate(){return 0;}
@@ -45,6 +51,50 @@ public:
 #include "page_buffer.inc"
 #undef free
 #include "screenshot_pixel.inc"
+
+static ReaderPageBuffer g_current_frame;
+static bool g_keep_current_frame;
+static FASTEPD* g_frame_display;
+static bool g_reading_screen;
+static constexpr int MALLOC_CAP_SPIRAM = 1;
+static size_t heap_caps_get_free_size(int) { return free_psram; }
+static size_t heap_caps_get_largest_free_block(int) { return free_psram; }
+static bool reader_txt_has_vector_styles() { return true; }
+VectorFontMemory vectorfont_memory() { return {}; }
+#include "current_frame_policy.inc"
+
+static void vector_memory_priority_checks() {
+    FASTEPD display;
+    g_frame_display = &display;
+    const size_t frame = display.work.size();
+    const size_t need = frame + 2 * 1024 * 1024;
+    free_psram = need - 100;
+    trim_recovers = 99;
+    const int previous_trims = trims;
+    const auto next_frame = display.work;
+    reader_document_set_reading_screen(true);
+    assert(trims == previous_trims + 1 && !g_keep_current_frame && allocations.empty());
+    assert(display.work == next_frame && display.tracked_footer == 0);
+    trim_recovers = 100;
+    free_psram = need - 100;
+    reader_document_set_reading_screen(true);
+    assert(g_keep_current_frame && allocations.size() == 1 &&
+           display.tracked_footer == READER_VISIBLE_FOOTER_PX);
+    assert(g_current_frame.capture(display, 2));
+    const auto* retained = g_current_frame.get(display, 2);
+    assert(retained);
+    reader_document_set_reading_screen(false);
+    assert(display.tracked_footer == 0 && g_keep_current_frame &&
+           g_current_frame.get(display, 2) == retained);
+    reader_document_set_reading_screen(true);
+    assert(display.tracked_footer == READER_VISIBLE_FOOTER_PX &&
+           g_current_frame.get(display, 2) == retained);
+    assert(reader_document_release_current_frame() && !reader_document_release_current_frame());
+    assert(allocations.empty() && display.work == next_frame && display.tracked_footer == 0);
+    g_frame_display = nullptr;
+    g_reading_screen = false;
+    trim_recovers = 0;
+}
 
 static void memory_checks() {
     FASTEPD d; ReaderPageBuffer buffer;
@@ -88,7 +138,10 @@ static ReaderPageBuffer buffer;
 static int g_cur_page=0,g_pre_rendered_page=-1,g_select,g_select_prev;
 static uint32_t g_total_pages=48;
 static int chapters=0,indicators=0;
-static bool g_shift=false,g_footer_show_rtc=false,g_skip_pre_render_once=false,pending=false;
+static bool g_shift=false,g_footer_alternate_phase=false,g_skip_pre_render_once=false,pending=false;
+static ReaderFooterCenterMode footer_mode = READER_FOOTER_CENTER_BOOK_PAGES;
+static bool footer_percent = false;
+static std::vector<int> toc_pages;
 static bool g_txt_file=true,g_page_offsets=true;
 static uint32_t g_last_turn_ms;
 static int renders,pre_renders,saves;
@@ -117,6 +170,7 @@ static bool t2_btn_capture_pending(){return pending;}
 static bool app_is_shift(){return g_shift;}
 static bool is_external_page(int p){return p==external_page;}
 static bool pre_render_should_abort();
+static void format_footer_center(char*, size_t, bool);
 static void render_page_content(int p){
     if(g_in_pre_render){
         ++pre_renders;
@@ -124,6 +178,12 @@ static void render_page_content(int p){
         if(pre_render_should_abort())return;
     }else ++renders;
     std::fill(display.work.begin(),display.work.end(),uint8_t(p+10));
+    if (footer_mode == READER_FOOTER_CENTER_ALTERNATE) {
+        char label[32] = {};
+        format_footer_center(label, sizeof(label), g_footer_alternate_phase);
+        memcpy(display.work.data(), label, sizeof(label));
+        if (!g_in_pre_render) g_footer_alternate_phase = !g_footer_alternate_phase;
+    }
     // Model an interrupt arriving during footer drawing, after the renderer's
     // last cancellation hook. The page is complete at this point.
     if(g_in_pre_render && interrupt_phase==AFTER_BODY)g_pre_abort=true;
@@ -150,6 +210,9 @@ static void sysmode_refresh_shift_indicator(FASTEPD&){++indicators;}
 static void turn_page(int);
 static void reader_txt_move_pages(int);
 static int reader_document_total_pages(){return g_total_pages;}
+static ReaderFooterCenterMode app_settings_footer_center_mode(){return footer_mode;}
+static int reader_document_toc_count(){return static_cast<int>(toc_pages.size());}
+static int reader_document_toc_page(int index){return toc_pages[index];}
 static int reader_document_chapter_count(){return chapters;}
 static void reader_document_move_pages(int delta){reader_txt_move_pages(delta);}
 static bool reader_document_move_chapters(int delta){
@@ -163,6 +226,51 @@ static bool page_screenshot_save(FASTEPD&,const uint8_t* frame,const char*,int,c
     screenshot_finished=true;return save_result;
 }
 #include "reader_actions.inc"
+static void footer_page_label_checks() {
+    toc_pages = {0, 12, 24};
+    g_cur_page = 12;
+    char label[32];
+    format_footer_center(label, sizeof(label), false);
+    assert(!strcmp(label, "13 / 48 B"));
+    footer_percent = true;
+    format_footer_center(label, sizeof(label), false);
+    assert(!strcmp(label, "25% B"));
+    footer_percent = false;
+    footer_mode = READER_FOOTER_CENTER_CHAPTER_PAGES;
+    format_footer_center(label, sizeof(label), true);
+    assert(!strcmp(label, "1 / 12 C"));
+    toc_pages.clear();
+    format_footer_center(label, sizeof(label), false);
+    assert(!strcmp(label, "13 / 48 C"));
+
+    toc_pages = {0, 12, 13, 24};
+    footer_percent = true;
+    format_footer_center(label, sizeof(label), false);
+    assert(!strcmp(label, "100% C"));
+
+    toc_pages = {0, 12, 24};
+    footer_mode = READER_FOOTER_CENTER_ALTERNATE;
+    for (const bool percent : {false, true}) {
+        footer_percent = percent;
+        g_footer_alternate_phase = false;
+        g_pre_rendered_page = -1;
+        g_shift = pending = g_skip_pre_render_once = false;
+        turn_page(12);
+        assert(!strcmp(reinterpret_cast<const char*>(display.shown.data()), percent ? "0% C" : "1 / 12 C"));
+        assert(g_pre_rendered_page == 13);
+        const int before = renders;
+        turn_page(13);
+        assert(renders == before);
+        assert(!strcmp(reinterpret_cast<const char*>(display.shown.data()), percent ? "27% B" : "14 / 48 B"));
+        assert(g_pre_rendered_page == 14);
+        turn_page(14);
+        assert(renders == before);
+        assert(!strcmp(reinterpret_cast<const char*>(display.shown.data()), percent ? "18% C" : "3 / 12 C"));
+    }
+    footer_percent = false;
+    footer_mode = READER_FOOTER_CENTER_BOOK_PAGES;
+    buffer.release();
+}
 static void check() {
     pending=false; turn_page(0); assert(renders==1 && pre_renders==1);
     assert(buffer.get(display,0)[0]==10 && display.work[0]==11);
@@ -300,6 +408,12 @@ static void pre_render_interrupt_checks() {
     puts("PASS: completed pre-render survives late IRQ; real cancellation and retry, last/external page exclusions");
 }
 }
+
+uint8_t app_settings_value(ReaderSetting setting) {
+    assert(setting == ReaderSetting::FooterCenterFormat);
+    return actions::footer_percent;
+}
+
 namespace footer {
 static int utf8font_footer_ascii_height() { return 0; }
 static int utf8font_footer_height(int line_height) { return line_height; }
@@ -334,19 +448,19 @@ struct FASTEPD {
     uint32_t serial=1;
     std::vector<uint8_t> current,previous,visible,driven;
     FASTEPD(int width,int height):w(width),h(height),current(w*h,1),previous(w*h,1),visible(w*h,1),driven(w*h,0){}
-    std::vector<uint8_t> native_visible;
-    const uint8_t* visibleBuffer(){
-        const int nw=(rot==90||rot==270)?h:w;
-        const int nh=(rot==90||rot==270)?w:h;
-        native_visible.assign((nw/8)*nh+1,255);
-        for(int y=0;y<h;++y)for(int x=0;x<w;++x){
-            int nx=x,ny=y;
-            if(rot==90){nx=y;ny=w-1-x;}
-            else if(rot==180){nx=w-1-x;ny=h-1-y;}
-            else if(rot==270){nx=h-1-y;ny=x;}
-            if(!visible[y*w+x])native_visible[ny*(nw/8)+nx/8]&=~(0x80>>(nx&7));
+    bool copyVisibleRegion(uint8_t* pixels, int left, int top, int width, int height) {
+        const int pitch = (width + 7) / 8;
+        memset(pixels, 0xff, (size_t)pitch * height);
+        for (int row=0; row<height; ++row) for (int col=0; col<width; ++col) {
+            const int nx=left+col, ny=top+row;
+            int x=nx, y=ny;
+            if(rot==90){x=w-1-ny;y=nx;}
+            else if(rot==180){x=w-1-nx;y=h-1-ny;}
+            else if(rot==270){x=ny;y=h-1-nx;}
+            if(y < h-READER_VISIBLE_FOOTER_PX || y >= h || x < 0 || x >= w) return false;
+            if(!visible[y*w+x]) pixels[row*pitch+col/8]&=~(0x80>>(col&7));
         }
-        return native_visible.data();
+        return true;
     }
     uint32_t fullUpdateSerial(){return serial;}
     int width(){return w;}int height(){return h;}int getRotation(){return rot;}int getMode(){return mode;}
@@ -459,4 +573,4 @@ static void alarm_check(){
     puts("alarm footer: Chinese white-on-black, all rotations, body/frame preservation and OOM passed");
 }
 }
-int main(){memory_checks();actions::check();actions::navigation_checks();actions::screenshot_sequence_checks();actions::screenshot_interrupted_pre_render_checks();actions::pre_render_interrupt_checks();footer::check();footer::alarm_check();puts("PASS: retained pages, MID restore, screenshot cache hit, SHIFT chapter/10-page jumps, OOM/failure, all rotations, real-font footer cleanup");}
+int main(){memory_checks();vector_memory_priority_checks();actions::check();actions::navigation_checks();actions::screenshot_sequence_checks();actions::screenshot_interrupted_pre_render_checks();actions::pre_render_interrupt_checks();actions::footer_page_label_checks();footer::check();footer::alarm_check();puts("PASS: retained pages, vector memory priority, screenshot cache, SHIFT navigation, OOM/failure and footer cleanup");}

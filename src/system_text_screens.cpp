@@ -1,6 +1,7 @@
 #include "system_text_screens.h"
 #include "vectorfont.h"
 #include "FastEPD.h"
+#include "cover_logo_geometry.h"
 #include "ui_layout.h"
 #include <algorithm>
 #include <cmath>
@@ -18,15 +19,13 @@ struct BootMark {
 BootMark boot_mark(FASTEPD& display) {
     const UiLayout ui = ui_layout(display.width(), display.height());
     BootMark mark{};
-    const int orbit = ui.px(600);
-    mark.radius = std::max(2, ui.px(50));
+    const int orbit = ui.px(COVER_LOGO_ORBIT);
+    mark.radius = std::max(2, ui.px(COVER_LOGO_RADIUS));
     mark.inner_radius = std::min(mark.radius - 1, std::max(1, ui.px(48)));
-    mark.cross_half = std::max(1, ui.px(25));
+    mark.cross_half = std::max(1, ui.px(COVER_LOGO_CROSS_HALF));
     mark.cross_stroke = std::max(1, ui.px(4));
     for (int i = 0; i < 3; ++i) {
-        const float angle = (10.0f + i * 120.0f) * 3.14159265358979323846f / 180.0f;
-        mark.x[i] = (int)std::lround(std::cos(angle) * orbit);
-        mark.y[i] = (int)std::lround(std::sin(angle) * orbit);
+        cover_logo_circle_offset(orbit, i, mark.x[i], mark.y[i]);
         const int left = mark.x[i] - mark.radius, right = mark.x[i] + mark.radius + 1;
         const int top = mark.y[i] - mark.radius, bottom = mark.y[i] + mark.radius + 1;
         if (!i) { mark.left = left; mark.right = right; mark.top = top; mark.bottom = bottom; }

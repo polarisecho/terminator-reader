@@ -1,3 +1,5 @@
+// Modified by Terminator Reader on 2026-11-19 for bounded HTTP request-body reads.
+
 /*
   WebServer.h - Dead simple web-server.
   Supports only one simultaneous client, knows how to handle GET and POST.

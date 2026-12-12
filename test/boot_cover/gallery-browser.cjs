@@ -1,6 +1,7 @@
-const {chromium}=require('.cache/codex-runtimes/codex-primary-runtime/dependencies/node/node_modules/playwright');
+const {playwright, cloudWebRoot}=require('../browser_config.cjs');
+const {chromium}=playwright();
 const fs=require('node:fs/promises'),http=require('node:http'),assert=require('node:assert/strict');
-(async()=>{const root='cloud-backend/terminator/public',asset='a'.repeat(64);const server=http.createServer(async(req,res)=>{try{let path=new URL(req.url,'http://localhost').pathname;res.setHeader('Content-Type',path.endsWith('.js')?'text/javascript':path.endsWith('.css')?'text/css':'text/html');res.end(await fs.readFile(root+(path==='/'?'/index.html':path)));}catch{res.writeHead(404);res.end();}});await new Promise(r=>server.listen(0,'127.0.0.1',r));const browser=await chromium.launch({headless:true,channel:'msedge'});
+(async()=>{const root=cloudWebRoot(),asset='a'.repeat(64);const server=http.createServer(async(req,res)=>{try{let path=new URL(req.url,'http://localhost').pathname;res.setHeader('Content-Type',path.endsWith('.js')?'text/javascript':path.endsWith('.css')?'text/css':'text/html');res.end(await fs.readFile(root+(path==='/'?'/index.html':path)));}catch{res.writeHead(404);res.end();}});await new Promise(r=>server.listen(0,'127.0.0.1',r));const browser=await chromium.launch({headless:true,channel:'msedge'});
 try{for(const width of [390,1280]){const page=await browser.newPage({viewport:{width,height:1200}}),errors=[];page.on('pageerror',e=>errors.push(e.message));let images=[],states={boot:{binding_id:'boot',revision:0,width:1404,height:1872,compatible:true},alarm:{binding_id:'alarm',revision:0,width:1404,height:1872,compatible:true}},published,uploadedBytes;
 await page.route('**/api/**',async route=>{const req=route.request(),u=new URL(req.url()),p=u.pathname;let data={};
 if(p==='/api/me')data={authenticated:true,user:{id:1}};

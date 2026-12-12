@@ -1,3 +1,5 @@
+// Modified by Terminator Reader for local display, refresh and power handling.
+
 //
 // C core functions for bb_epdiy
 // Written by Larry Bank (bitbank@pobox.com)
@@ -2210,10 +2212,41 @@ int bbepSmoothUpdate(FASTEPDSTATE *pState, bool bKeepOn, uint8_t u8Color)
 //
 // Remember only the deep/light distinction needed by a contrast overlay.
 // These are native buffer coordinates, before hardware mirror flags apply.
+static bool bbepClipVisible(const FASTEPDSTATE *pState, int &left, int &top,
+                           int &right, int &bottom)
+{
+    if (!pState->pVisibleBW) return false;
+    left = max(left, pState->visibleLeftByte * 8);
+    right = min(right, (pState->visibleLeftByte + pState->visiblePitch) * 8 - 1);
+    top = max(top, pState->visibleTop);
+    bottom = min(bottom, pState->visibleTop + pState->visibleHeight - 1);
+    return left <= right && top <= bottom;
+}
+
+static uint8_t *bbepVisibleRow(FASTEPDSTATE *pState, int y)
+{
+    return pState->pVisibleBW + (y - pState->visibleTop) * pState->visiblePitch;
+}
+
+static void bbepMarkVisibleKnown(FASTEPDSTATE *pState)
+{
+    pState->visibleKnownLeftByte = pState->visibleLeftByte;
+    pState->visibleKnownTop = pState->visibleTop;
+    pState->visibleKnownRightByte = pState->visibleLeftByte + pState->visiblePitch;
+    pState->visibleKnownBottom = pState->visibleTop + pState->visibleHeight;
+}
+
+static void bbepClearVisible(FASTEPDSTATE *pState, uint8_t color)
+{
+    if (!pState->pVisibleBW) return;
+    memset(pState->pVisibleBW, color, (size_t)pState->visiblePitch * pState->visibleHeight);
+    bbepMarkVisibleKnown(pState);
+}
+
 static void bbepRememberVisible(FASTEPDSTATE *pState, int left, int top,
                                 int right, int bottom)
 {
-    if (!pState->pVisibleBW) return;
+    if (!bbepClipVisible(pState, left, top, right, bottom)) return;
     const int pitch = pState->native_width / 8;
     for (int y = top; y <= bottom; ++y) {
         for (int bx = left / 8; bx <= right / 8; ++bx) {
@@ -2234,10 +2267,14 @@ static void bbepRememberVisible(FASTEPDSTATE *pState, int left, int top,
             uint8_t mask = 0xff;
             if (bx == left / 8) mask &= 0xff >> (left & 7);
             if (bx == right / 8) mask &= 0xff << (7 - (right & 7));
-            uint8_t *dst = &pState->pVisibleBW[y * pitch + bx];
+            uint8_t *dst = bbepVisibleRow(pState, y) + (bx - pState->visibleLeftByte);
             *dst = (*dst & (uint8_t)~mask) | (light & mask);
         }
     }
+    if (left == pState->visibleLeftByte * 8 &&
+        right == (pState->visibleLeftByte + pState->visiblePitch) * 8 - 1 &&
+        top == pState->visibleTop && bottom == top + pState->visibleHeight - 1)
+        bbepMarkVisibleKnown(pState);
 }
 
 int bbepFullUpdate(FASTEPDSTATE *pState, int iClearMode, bool bKeepOn, BB_RECT *pRect)
@@ -2257,13 +2294,20 @@ int bbepFullUpdate(FASTEPDSTATE *pState, int iClearMode, bool bKeepOn, BB_RECT *
     BBEP_TRY_UPDATE(bbepWaitDMA());
     if (bbepEinkPower(pState, 1) != BBEP_SUCCESS) return BBEP_IO_ERROR;
     switch (iClearMode) {
-        case CLEAR_SLOW:
+        case CLEAR_SLOW_DOUBLE:
             BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_DARKEN, 4, pRect));
             BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_LIGHTEN, 8, pRect));
             BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_DARKEN, 4, pRect));
             BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_LIGHTEN, 8, pRect));
             break;
+        case CLEAR_SLOW:
+            BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_DARKEN, 4, pRect));
+            BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_LIGHTEN, 8, pRect));
+            break;
         case CLEAR_FAST:
+        case CLEAR_FAST_PREWHITE:
+            if (iClearMode == CLEAR_FAST_PREWHITE)
+                BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_LIGHTEN, 4, pRect));
             BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_DARKEN, 3, pRect));
             BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_LIGHTEN, 4, pRect));
             break;
@@ -2599,12 +2643,14 @@ int bbepPartialUpdateRegion(FASTEPDSTATE *pState, const uint8_t *pixels,
     BBEP_TRY_UPDATE(bbepScanPartialRows(pState, y, y + height - 1, pixels, x, width, mask));
     // Preserve the mandatory final discharge scan, including outside the slot.
     BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_NEUTRAL, 1, NULL));
-    if (pState->pVisibleBW) {
-        const int pitch = pState->native_width / 8, regionPitch = (width + 7) / 8;
-        for (int row = 0; row < height; ++row) for (int col = 0; col < width; ++col) {
+    int left = x, right = x + width - 1, top = y, bottom = y + height - 1;
+    if (bbepClipVisible(pState, left, top, right, bottom)) {
+        const int regionPitch = (width + 7) / 8;
+        for (int ny = top; ny <= bottom; ++ny) for (int nx = left; nx <= right; ++nx) {
+            const int row = ny - y, col = nx - x;
             if (mask && !(mask[row * regionPitch + col / 8] & (0x80 >> (col & 7)))) continue;
-            uint8_t *dst = pState->pVisibleBW + (y + row) * pitch + (x + col) / 8;
-            const uint8_t bit = 0x80 >> ((x + col) & 7);
+            uint8_t *dst = bbepVisibleRow(pState, ny) + (nx / 8 - pState->visibleLeftByte);
+            const uint8_t bit = 0x80 >> (nx & 7);
             if (pixels[row * regionPitch + col / 8] & (0x80 >> (col & 7)))
                 *dst |= bit;
             else
@@ -2662,13 +2708,14 @@ int bbepPartialUpdate(FASTEPDSTATE *pState, bool bKeepOn, int iStartLine, int iE
     BBEP_TRY_UPDATE(bbepClear(pState, BB_CLEAR_NEUTRAL, 1, NULL));
     // Unchanged overlay bits are transparent: preserve the underlying gray
     // classification instead of replacing it with the overlay's white canvas.
-    if (pState->pVisibleBW) {
-        const int pitch = pState->native_width / 8;
-        for (int offset = originalStart * pitch; offset < (originalEnd + 1) * pitch; ++offset) {
+    int left = 0, right = pState->native_width - 1, top = originalStart, bottom = originalEnd;
+    if (bbepClipVisible(pState, left, top, right, bottom)) {
+        for (int y = top; y <= bottom; ++y) for (int bx = left / 8; bx <= right / 8; ++bx) {
+            const int offset = y * pitch + bx;
             const uint8_t current = pState->pCurrent[offset];
             const uint8_t changed = current ^ pState->pPrevious[offset];
-            pState->pVisibleBW[offset] =
-                (pState->pVisibleBW[offset] & (uint8_t)~changed) | (current & changed);
+            uint8_t *dst = bbepVisibleRow(pState, y) + (bx - pState->visibleLeftByte);
+            *dst = (*dst & (uint8_t)~changed) | (current & changed);
         }
     }
 

@@ -5,6 +5,7 @@
 #include <stddef.h>
 
 class FASTEPD;
+struct VectorFontSurface;
 
 struct FontIndexHeader {
 	uint16_t version;        
@@ -33,8 +34,18 @@ enum Utf8FontId : uint8_t {
     UTF8FONT_ASCII_60 = 3,
     UTF8FONT_ASCII_80 = 4,
     UTF8FONT_ASCII_72 = 5,
+    UTF8FONT_ASCII_100 = 6,
+    UTF8FONT_ASCII_120 = 7,
+    UTF8FONT_SMALL = 8,
+    UTF8FONT_COVER = 9,
 };
 
+constexpr int READER_BODY_FONT_PX = 80;
+constexpr int READER_SMALL_FONT_PX = 72;
+constexpr int READER_TITLE_FONT_PX = 100;
+constexpr int READER_MAX_VECTOR_FONT_PX = 240;
+
+bool utf8font_load_reader_small();
 int utf8font_flash_ascii_size(Utf8FontId font_id);
 // Register immutable, memory-mapped FDX/FNT data before loading the SD fonts.
 bool utf8font_register_flash_ascii(Utf8FontId font_id, const uint8_t* index,
@@ -62,6 +73,11 @@ uint8_t utf8font_current_font();
 bool utf8font_font_loaded(uint8_t font_id);
 int utf8font_font_height(uint8_t font_id);
 
+void utf8font_prepare_cover_bitmap(int em);
+// With a null surface, only measure. A negative result means no usable bitmap.
+int utf8font_cover_bitmap(uint32_t cp, int em, int x, int baseline,
+                          const VectorFontSurface* surface);
+
 // Release glyph caches and the vector face while keeping the bitmap .fdx index
 // and data handle. Image decoders use this to make room in PSRAM.
 void utf8font_trim_glyph_cache();
@@ -72,7 +88,7 @@ bool utf8font_is_line_break(uint32_t cp);
 bool utf8font_is_ignorable(uint32_t cp);
 
 const FontIndexHeader* utf8font_header();
-const GlyphInfo* utf8font_find_glyph(uint32_t cp);
+bool utf8font_find_glyph(uint32_t cp, GlyphInfo* out = nullptr);
 uint8_t get_glyph_adv_width(uint32_t cp);
 int utf8font_measure_text(const char* str);
 bool utf8font_read_glyph(uint32_t cp, uint8_t* out_buf, size_t buf_len, GlyphInfo* out_info);

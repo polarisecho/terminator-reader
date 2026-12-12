@@ -9,6 +9,7 @@
 #include "network_time.h"
 #include "reader_alarm.h"
 #include "reader_cloud.h"
+#include "reader_local_config.h"
 #include "reader_storage.h"
 #include "reader_weather.h"
 #include "sysmode.h"
@@ -41,6 +42,8 @@ constexpr PortalSetting settings[] = {
     {"font", ReaderSetting::Font},
     {"footerRight", ReaderSetting::FooterRight},
     {"footerCenter", ReaderSetting::FooterCenter},
+    {"footerCenterFormat", ReaderSetting::FooterCenterFormat},
+    {"footerBattery", ReaderSetting::FooterBattery},
     {"galleryLayout", ReaderSetting::GalleryLayout},
     {"galleryLinear", ReaderSetting::GalleryLinear},
     {"galleryFullscreen", ReaderSetting::GalleryFullscreen},
@@ -53,6 +56,7 @@ constexpr PortalSetting settings[] = {
     {"autoSleep", ReaderSetting::AutoSleep},
     {"sleepMinutes", ReaderSetting::SleepMinutes},
     {"keepBootCover", ReaderSetting::KeepBootCover},
+    {"skipBootCover", ReaderSetting::SkipBootCover},
     {"alarmEnabled", ReaderSetting::AlarmEnabled},
     {"offline", ReaderSetting::Offline},
 };
@@ -128,6 +132,8 @@ void send_state(WebServer& server) {
     cJSON_AddNumberToObject(state.get(), "clock", sysmode_rtc_timestamp());
     cJSON_AddBoolToObject(state.get(), "ntpPending", network_time_pending());
     cJSON_AddBoolToObject(state.get(), "ntpSynced", network_time_succeeded());
+    cJSON_AddBoolToObject(state.get(), "cloudEnabled", reader_cloud_configured());
+    cJSON_AddStringToObject(state.get(), "cloudEditorUrl", kReaderCloudEditorUrl);
     cJSON_AddBoolToObject(state.get(), "cloudBound", reader_cloud_bound());
     cJSON_AddBoolToObject(state.get(), "cloudBusy", reader_cloud_busy());
     cJSON_AddStringToObject(state.get(), "cloudAccount", reader_cloud_account());
@@ -160,10 +166,29 @@ void sync_phone_time(WebServer& server) {
     server.send(204);
 }
 
-void add_cover(cJSON* response, const char* name, bool local, bool alarm, int width, int height) {
+bool cover_request_purpose(WebServer& server, CoverPurpose& purpose) {
+    const String value = server.arg("purpose");
+    if (!value.length() || value == "boot") purpose = CoverPurpose::Boot;
+    else if (value == "alarm") {
+        const String id = server.arg("cover_id");
+        if (id.length() && (id.length() != 1 || id[0] < '0' || id[0] > '0' + READER_ALARM_COVER_MAX)) {
+            failure(server, 400, "闹钟封面编号无效");
+            return false;
+        }
+        purpose = boot_cover_alarm_purpose(id.length() ? id[0] - '0' : 0);
+    }
+    else if (value == "standby") purpose = CoverPurpose::Standby;
+    else {
+        failure(server, 400, "封面类型无效");
+        return false;
+    }
+    return true;
+}
+
+void add_cover(cJSON* response, const char* name, bool local, CoverPurpose purpose, int width, int height) {
     auto* version = cJSON_AddObjectToObject(response, name);
     int revision;
-    auto* document = boot_cover_version(local, alarm, width, height, revision);
+    auto* document = boot_cover_version(local, purpose, width, height, revision);
     cJSON_AddNumberToObject(version, "revision", revision);
     if (document) {
         if (!cJSON_AddItemToObject(version, "document", document)) cJSON_Delete(document);
@@ -173,19 +198,26 @@ void add_cover(cJSON* response, const char* name, bool local, bool alarm, int wi
 }
 
 void send_cover(WebServer& server) {
-    const bool alarm = server.arg("purpose") == "alarm";
+    CoverPurpose purpose;
+    if (!cover_request_purpose(server, purpose)) return;
     int width, height;
     sysmode_portrait_size(width, height);
     Json response(cJSON_CreateObject(), cJSON_Delete);
-    cJSON_AddBoolToObject(response.get(), "useLocal", boot_cover_uses_local(alarm));
-    add_cover(response.get(), "local", true, alarm, width, height);
-    add_cover(response.get(), "cloud", false, alarm, width, height);
+    add_cover(response.get(), "local", true, purpose, width, height);
+    if (purpose == CoverPurpose::Standby) {
+        cJSON_AddBoolToObject(response.get(), "useBoot", sysmode_keep_boot_cover());
+    } else {
+        cJSON_AddBoolToObject(response.get(), "useLocal", boot_cover_uses_local(boot_cover_is_alarm(purpose)));
+        add_cover(response.get(), "cloud", false, purpose, width, height);
+    }
     send_json(server, response.get());
 }
 
 void save_cover(WebServer& server) {
     const auto body = request_json(server);
     if (!body) return;
+    CoverPurpose purpose;
+    if (!cover_request_purpose(server, purpose)) return;
     uint32_t revision;
     const auto* document = field(body.get(), "document");
     if (!unsigned_field(body.get(), "revision", INT32_MAX, revision) || !cJSON_IsObject(document)) {
@@ -195,8 +227,7 @@ void save_cover(WebServer& server) {
     int width, height;
     sysmode_portrait_size(width, height);
     char message[128] = {};
-    const bool alarm = server.arg("purpose") == "alarm";
-    if (!boot_cover_save_local(document, revision, width, height, message, sizeof(message), alarm)) {
+    if (!boot_cover_save_local(document, revision, width, height, message, sizeof(message), purpose)) {
         failure(server, 409, message);
         return;
     }
@@ -289,7 +320,9 @@ void add_alarm(cJSON* response, const char* name, bool local) {
         cJSON_AddBoolToObject(alarm, "enabled", entry.enabled);
         cJSON_AddNumberToObject(alarm, "weekdays", entry.weekdays);
         cJSON_AddNumberToObject(alarm, "once_day", entry.once_day);
+        cJSON_AddNumberToObject(alarm, "cover_id", entry.cover_id);
     }
+    cJSON_AddItemToObject(version, "covers", boot_cover_alarm_names(local));
 }
 
 void send_alarm(WebServer& server) {
@@ -317,15 +350,16 @@ void save_alarm(WebServer& server) {
     for (int i = 0; i < count; ++i) {
         const auto* alarm = cJSON_GetArrayItem(alarms, i);
         const auto* active = field(alarm, "enabled");
-        uint32_t minutes, days, date;
+        uint32_t minutes, days, date, cover_id = 0;
         if (!unsigned_field(alarm, "minutes", 1439, minutes) ||
             !unsigned_field(alarm, "weekdays", 127, days) ||
             !unsigned_field(alarm, "once_day", 47481, date) ||
+            (field(alarm, "cover_id") && !unsigned_field(alarm, "cover_id", READER_ALARM_COVER_MAX, cover_id)) ||
             !cJSON_IsBool(active) || (date ? days || date < 18262 : !days)) {
             failure(server, 400, "请检查闹钟时间和重复日期");
             return;
         }
-        entries[i] = ReaderAlarmEntry(minutes, cJSON_IsTrue(active), days, date);
+        entries[i] = ReaderAlarmEntry(minutes, cJSON_IsTrue(active), days, date, cover_id);
     }
     if (reader_alarm_version(true).revision != revision) {
         failure(server, 409, "本机闹钟版本已变化，请刷新后重试");
@@ -366,6 +400,17 @@ void select_source(WebServer& server) {
 void sync_cloud(WebServer& server) {
     const auto body = request_json(server);
     if (!body) return;
+    const bool workbench = cJSON_IsTrue(field(body.get(), "workbench"));
+    CoverPurpose purpose = CoverPurpose::Boot;
+    if (!workbench && !cover_request_purpose(server, purpose)) return;
+    if (!workbench && purpose == CoverPurpose::Standby) {
+        failure(server, 400, "待机页面保存在本机");
+        return;
+    }
+    if (!reader_cloud_configured()) {
+        failure(server, 409, "未配置云端服务");
+        return;
+    }
     if (reader_cloud_offline()) {
         failure(server, 409, "离线模式已开启，VP 连接已暂停");
         return;
@@ -380,7 +425,7 @@ void sync_cloud(WebServer& server) {
     }
     int width, height;
     sysmode_portrait_size(width, height);
-    const bool started = server.arg("purpose") == "alarm"
+    const bool started = workbench ? reader_cloud_sync_workbench() : boot_cover_is_alarm(purpose)
         ? reader_cloud_sync_alarm(width, height) : reader_cloud_sync_cover(width, height);
     if (started) server.send(202);
     else failure(server, 503, reader_cloud_message());

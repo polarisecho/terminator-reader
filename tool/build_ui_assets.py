@@ -1,4 +1,4 @@
-"""Pack the shipped bitmap fonts and optional UI assets for the raw Flash partition."""
+"""Pack the standalone ASCII bitmaps and optional UI assets for Flash."""
 import argparse
 import csv
 import struct
@@ -10,7 +10,11 @@ HEADER = struct.Struct("<8sIII")
 ENTRY = struct.Struct("<16sII")
 FDX_HEADER = struct.Struct("<5H")
 GLYPH = struct.Struct("<HIBBBB")
-SIZES = (40, 60, 72, 80)
+SIZES = (40, 60, 72, 80, 100, 120)
+LAUNCHER_ICONS = (
+    "bookshelf.bmp", "gallery.bmp", "folder.bmp",
+    "bookshelf_s.bmp", "gallery_s.bmp", "folder_s.bmp",
+)
 
 
 def partition(table=ROOT / "partitions_terminator_16mb.csv"):
@@ -22,7 +26,7 @@ def partition(table=ROOT / "partitions_terminator_16mb.csv"):
 
 
 def ascii_font(font_dir, size):
-    source = font_dir / f"default_font_{size}"
+    source = font_dir / f"ascii{size}"
     index = source.with_suffix(".fdx").read_bytes()
     version, count, em, bpp, space = FDX_HEADER.unpack_from(index)
     if (version, em, bpp) != (0x0300, size, 4) or not 0 < space <= size:
@@ -88,12 +92,11 @@ def resize_gray4(bitmap, width, height, new_width, new_height):
 
 
 def ascii_72(font_dir, source_80):
-    prefix = font_dir / "default_font_72"
+    prefix = font_dir / "ascii72"
     if prefix.with_suffix(".fdx").exists() or prefix.with_suffix(".fnt").exists():
         return ascii_font(font_dir, 72)
 
-    # 72px is a UI size. Derive it from the matching 80px SD glyphs without
-    # adding a font rasterizer dependency to the PlatformIO asset task.
+    # Keep the existing 72px footer's area-resampled 80px glyphs.
     index, pixels = source_80
     version, count, em, bpp, space = FDX_HEADER.unpack_from(index)
     records = list(GLYPH.iter_unpack(index[FDX_HEADER.size:-4]))
@@ -113,6 +116,25 @@ def ascii_72(font_dir, source_80):
                                    new_width, max(1, scale(height)))
     new_index += struct.pack("<I", len(new_pixels))
     return new_index, new_pixels
+
+
+def trim_ascii_rows(index, pixels):
+    records = list(GLYPH.iter_unpack(index[FDX_HEADER.size:-4]))
+    trimmed_index = bytearray(index[:FDX_HEADER.size])
+    trimmed_pixels = bytearray()
+    for i, (cp, offset, width, x, y, advance) in enumerate(records):
+        end = records[i + 1][1] if i + 1 < len(records) else len(pixels)
+        pitch = (width + 1) // 2
+        while end - offset > pitch:
+            row = pixels[end - pitch:end]
+            last = row[-1] | (0x0f if width & 1 else 0)
+            if last != 0xff or any(v != 0xff for v in row[:-1]):
+                break
+            end -= pitch
+        trimmed_index += GLYPH.pack(cp, len(trimmed_pixels), width, x, y, advance)
+        trimmed_pixels += pixels[offset:end]
+    trimmed_index += struct.pack("<I", len(trimmed_pixels))
+    return trimmed_index, trimmed_pixels
 
 
 def build_image(assets, limit):
@@ -136,14 +158,14 @@ def build_image(assets, limit):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--font-dir", type=Path, default=ROOT / "tool/SD_MIN/font")
+    parser.add_argument("--font-dir", type=Path, default=ROOT / "tmp/ascii-fonts")
     parser.add_argument("--out", type=Path, default=ROOT / "tmp/ui_assets.bin")
     parser.add_argument("--asset", action="append", default=[], metavar="NAME=FILE",
                         help="include a named resource, such as logo.png=path/to/logo.png")
     args = parser.parse_args()
     try:
         address, limit = partition()
-        assets = {}
+        assets = {name: (ROOT / "ui" / name).read_bytes() for name in LAUNCHER_ICONS}
         source_80 = ascii_font(args.font_dir, 80)
         for size in SIZES:
             if size == 72:
@@ -152,6 +174,7 @@ def main():
                 index, pixels = source_80
             else:
                 index, pixels = ascii_font(args.font_dir, size)
+            index, pixels = trim_ascii_rows(index, pixels)
             assets[f"ascii{size}.fdx"] = index
             assets[f"ascii{size}.fnt"] = pixels
             print(f"ASCII {size}px: {len(index) + len(pixels):,} bytes")
@@ -166,7 +189,8 @@ def main():
         print(f"{args.out}: {len(image):,} / {limit:,} bytes at 0x{address:x}, "
               f"{limit - len(image):,} bytes free")
     except (OSError, ValueError, struct.error) as exc:
-        parser.exit(1, f"{exc}\nGenerate the SD bitmap fonts with tool/utf8idxfontconverter.py if needed.\n")
+        parser.exit(1, f"{exc}\nGenerate the ASCII sources with "
+                       "tool/utf8idxfontconverter.py --ascii-only.\n")
 
 
 if __name__ == "__main__":

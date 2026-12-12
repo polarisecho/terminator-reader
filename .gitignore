@@ -3,16 +3,81 @@
 .vscode/c_cpp_properties.json
 .vscode/launch.json
 .vscode/ipch
+/.vscode/iar-vsc.json
+
+# 本地工作区（包括 .local/config.json）、Cloudflare 缓存和环境配置
+/.local/
+/.wrangler/
+.env
+.env.*
+!.env.example
+!.env.sample
+.dev.vars
+.dev.vars.*
+!.dev.vars.example
+!.dev.vars.sample
 
 # 临时文件
 /tmp/
 
-# 嘉立创备份文件夹
-hadrware/*_backup/
+# 硬件设计源文件
+/hadrware/
+/hardware/
+/3dmodel/
+*.eprj
+*.eprj2
+*.eprj3
+*.epro
+*.epro2
+*.elib
+*.elibz
+*.elibz2
+*.esch
+*.esch2
+*.epcb
+*.epcb2
+*.epan
+*.epan2
+*.enet
+*.sldprt
+*.sldasm
+*.slddrw
 
-# 字体二进制文件
+# 字体原件和点阵产物，FastEPD 上游字体除外
+*.[ot]t[fc]
+*.woff
+*.woff2
 *.fnt
 *.fdx
+*.fon
+*.bdf
+*.pcf
+*.psf
+*.pfa
+*.pfb
+*.afm
+!/lib/FastEPD-*/**/*.[ot]t[fc]
+!/lib/FastEPD-*/**/*.woff
+!/lib/FastEPD-*/**/*.woff2
+!/lib/FastEPD-*/**/*.fnt
+!/lib/FastEPD-*/**/*.fdx
+!/lib/FastEPD-*/**/*.fon
+!/lib/FastEPD-*/**/*.bdf
+!/lib/FastEPD-*/**/*.pcf
+!/lib/FastEPD-*/**/*.psf
+!/lib/FastEPD-*/**/*.pfa
+!/lib/FastEPD-*/**/*.pfb
+!/lib/FastEPD-*/**/*.afm
+
+# 导出的固件及 Flash 资源镜像
+*.bin
+*.elf
+*.hex
+*.uf2
+*.map
+*.o
+*.a
+*.exe
 
 # tool 文件夹中的图片
 tool/*.png
@@ -25,6 +90,7 @@ __pycache__/
 *.py[cod]
 
 # Local test images; keep generators and test source in Git
+/test/image-diagnostics/
 /test/**/*.png
 /test/**/*.jpg
 /test/**/*.jpeg
