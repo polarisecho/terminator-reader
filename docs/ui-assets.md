@@ -27,14 +27,19 @@ VS Code 左侧打开 **PlatformIO → Project Tasks → esp32s3-n16r8**。
 先核对设备的分区表。标准上传流程可以保留 NVS 配置，无需整片擦除。只更新资源时，
 运行两个 Custom 任务即可。
 
-命令行可运行同一组任务。将 `COMx` 换为板子的实际端口。
+请先按 [字体准备说明](../README.md#生成和安装字体) 将自备字体放入 `tool/`，安装 Inkscape 并确保命令行可执行。命令行可运行同一组任务。将 `COMx` 换为板子的实际端口。
 
 ```powershell
+python -m pip install Pillow
 python tool/utf8idxfontconverter.py --use-jobs
+python tool/prepare_vector_fonts.py
+python tool/build_launcher_icons.py
 pio run -e esp32s3-n16r8 -t upload --upload-port COMx
 pio run -e esp32s3-n16r8 -t build_ui_assets
 pio run -e esp32s3-n16r8 -t upload_ui_assets --upload-port COMx
 ```
+
+将 `tool/SD_MIN/font/` 文件夹复制到 TF 卡根目录，确认卡上能直接看到 `/font/default_font_80.fdx` 和 `/font/default_font_80.fnt`。
 
 `--use-jobs` 同时生成 SD 点阵和 `tmp/ascii-fonts` 内的独立 Flash ASCII 源。
 只重建 Flash 字体时可用 `--ascii-only`。打包器默认读取 `tmp/ascii-fonts`，

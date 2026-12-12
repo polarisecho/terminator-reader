@@ -1,6 +1,59 @@
 # Terminator Reader
 
-Terminator Reader 是晨昏线电子纸阅读器的 ESP32-S3 固件，支持 EPUB 和 TXT 阅读、JPEG 和 PNG 图片显示、书架与书签、Wi-Fi 传书、自定义封面和闹钟。用手机连接阅读器热点或同一局域网，即可在浏览器里传书和调整设置。
+**简体中文** · [English](README.en.md)
+
+晨昏线是基于 ESP32-S3 的电子纸阅读器。固件支持 EPUB 和 TXT 阅读、JPEG 和 PNG 图片显示、书架与书签、Wi-Fi 传书、自定义封面和闹钟。手机连上阅读器热点或同一局域网后，就能用浏览器传书和调整设置。
+
+**设备界面目前仅有中文。** 正文支持中文、英文及其他以空格分词的字母语言混排。中文按字换行，英文等尽量保留完整单词。能显示哪些字符取决于你准备的字体。阅读器所需字体需自行提供。
+
+[生成和安装字体](#生成和安装字体) · [本地连接](#本地连接) · [存储目录](#sdflash-和备份) · [许可证与上游项目](#许可证与上游项目)
+
+## 生成和安装字体
+
+首次使用要准备两组资源。TF 卡保存正文点阵和矢量字体，主板 Flash 的 `ui_assets` 分区保存常用 ASCII 字形与菜单图标。更换字体时请一起更新这两组资源。
+
+### 1. 准备字体
+
+在电脑上安装 Python 3、PlatformIO 和 Inkscape。将有权使用的字体文件放进仓库的 `tool/` 目录。下表是默认脚本和固件使用的文件名，可以把兼容的字体副本按这些名称放好。字体的实际格式须受转换器和 FreeType 支持，建议使用独立的静态 OTF 或 TTF 文件。
+
+| 放在电脑上的文件 | 用途 |
+| --- | --- |
+| `tool/fzyx.otf` | 中文主字体，也用作混排基线 |
+| `tool/systb.otf` | 中文缺字回退，建议选汉字覆盖较广的字体 |
+| `tool/zilla-slab.light.ttf` | 英文和拉丁扩展字符 |
+| `tool/cour.ttf` | 数字、部分字母和符号的点阵转换及回退，仅在电脑上使用 |
+
+### 2. 生成字库并复制到 TF 卡
+
+在仓库根目录运行以下命令。`python` 需要指向安装了 Pillow 的同一个解释器。
+
+```powershell
+python -m pip install Pillow
+python tool/utf8idxfontconverter.py --use-jobs
+python tool/prepare_vector_fonts.py
+```
+
+把电脑上 `tool/SD_MIN/font/` 整个文件夹复制到 TF 卡根目录。若卡上已有 `font/`，先备份，再将生成的内容合并进去。以 80 像素字号为例，卡上的路径应为 `/font/default_font_80.fdx` 和 `/font/default_font_80.fnt`。无需在卡上创建 `SD_MIN` 或 `sdcard` 目录。
+
+默认生成 40、60、72、80、100 像素共五对 `.fdx` 索引和 `.fnt` 字形文件，并复制前三个矢量字体，合计 13 个文件。每个字号的两个文件应来自同一次转换。
+
+### 3. 生成并写入 Flash 资源
+
+`--use-jobs` 还会生成 `tmp/ascii-fonts/`。首次从源码构建时，先将菜单 SVG 导出为 BMP，再打包 ASCII 字形和图标。请让 `inkscape` 在 PATH 中可用，或为图标脚本添加 `--inkscape "Inkscape 命令行程序的完整路径"`。
+
+```powershell
+python tool/build_launcher_icons.py
+python tool/build_ui_assets.py
+```
+
+输出文件是 `tmp/ui_assets.bin`。首次烧录时，用 USB 连接设备，先写入固件和分区表，再写入资源。下面以 ED115OC1 为例，ED103TC2 请将两条命令的环境名都换成 `esp32s3-n16r8-ed103tc2`。将 `COMx` 换成实际串口。
+
+```powershell
+pio run -e esp32s3-n16r8 -t upload --upload-port COMx
+pio run -e esp32s3-n16r8 -t upload_ui_assets --upload-port COMx
+```
+
+只更新资源且设备分区表已匹配时，可直接执行第二条上传命令。更多细节见 [Flash 资源说明](docs/ui-assets.md) 和 [矢量字体回退](docs/vector-fonts.md)。
 
 ## 图片浏览与灰阶显示
 
@@ -47,7 +100,7 @@ Terminator Reader 是晨昏线电子纸阅读器的 ESP32-S3 固件，支持 EPU
 
 ## 本地连接
 
-- 从阅读器的「传书与同步 → 本地连接」或「设置 → Wi-Fi 与账号 → 本地连接」打开服务。局域网模式用屏幕上的地址，热点模式连 `Terminator-V2` 后访问 `http://192.168.4.1`。网页从左到右是 Wi-Fi 配置、本地传书、封面与闹钟、设备设置。退出阅读器的本地连接页面会关闭服务。
+- 从阅读器的「传书与同步 → 本地连接」或「设置 → 同步 → 本地连接」打开服务。局域网模式用屏幕上的地址，热点模式连 `Terminator-V2` 后访问 `http://192.168.4.1`。网页从左到右是 Wi-Fi 配置、本地传书、封面与闹钟、设备设置。退出阅读器的本地连接页面会关闭服务。
 - 局域网模式使用 SNTP 授时。热点网页打开时使用浏览器时间写入 RTC。界面显示校时结果，闹钟按北京时间调度。
 - 「封面与闹钟」可编辑开机封面、最多 8 个闹钟及闹钟背景。本机封面和背景保存到 TF 卡，本机闹钟保存到 NVS。开机封面与闹钟分别选择使用本机版或云端版，闹钟背景跟随闹钟。云端版在原网站发布，在本地网页或阅读器上同步，用已缓存的版本即可离线运行。
 - 「设备设置」即时保存阅读、图库和电源等设置。离线模式暂停 VP 请求，设备热点和局域网仍可用。存储维护可清空单图设置、可重建缓存，或删除 S2 三栏中的 TXT、EPUB 及专属缓存。S2 的阅读进度和书签仍在 TF 卡上。
