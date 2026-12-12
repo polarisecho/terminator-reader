@@ -1,6 +1,14 @@
 # Terminator Reader
 
-本仓库包含 ESP32-S3 阅读器固件、随固件提供的局域网页、测试和构建工具。VP 账号网页与云端接口在独立的后端工程中维护，涉及两端的改动从 [VP 固件对接](docs/vp-reader-firmware.md) 查起。
+Terminator Reader 是晨昏线电子纸阅读器的 ESP32-S3 固件，支持 EPUB 和 TXT 阅读、书架与书签、灰阶插图、Wi-Fi 传书、自定义封面和闹钟。用手机连接阅读器热点或同一局域网，即可在浏览器里传书和调整设置。
+
+## 硬件与显示驱动
+
+目前固件面向 Terminator 自制主板，提供 ED115OC1 和 ED103TC2 两种屏幕的构建配置。主板设计源自 [EPDiy V7](https://github.com/vroland/epdiy-hardware/tree/main/epdiy-v7)。移植到其他 EPDiy 板卡时，请先核对引脚、屏幕参数和电源时序。
+
+感谢 Larry Bank 的 [FastEPD](https://github.com/bitbank2/FastEPD) 和 EPDiy 社区。项目对 [FastEPD 本地副本](lib/FastEPD-1.5.2/src/) 做了较大改动，涉及板级适配、灰阶波形、局部刷新和电子纸电源管理。构建时请使用仓库中的驱动。
+
+本仓库还包含局域网页、测试和构建工具。VP 账号网页与云端接口在独立的后端工程中维护，详见 [VP 固件对接](docs/vp-reader-firmware.md)。
 
 ## 从开机到阅读
 
@@ -99,8 +107,16 @@ python tool/ui_simulator/run.py
 
 以当前代码与专项文档的最新实现段落为准。[设备配置规划](docs/device-cloud-config-v1-plan.md) 和 [定时唤醒设计](tool/scheduled-wake-design.md) 保留了早期设计背景。
 
-## 第三方组件许可
+## 上游项目与第三方许可
 
-- FastEPD 和 JPEGDEC 保留上游 Apache-2.0 许可与著作权声明。见 [FastEPD](lib/FastEPD-1.5.2/LICENSE)、[FastEPD 字体](lib/FastEPD-1.5.2/Fonts/LICENSE.txt) 和 [JPEGDEC](lib/JPEGDEC/LICENSE)。
-- Arduino-ESP32 WebServer 的项目内副本保留 [LGPL-2.1](lib/WebServer/COPYING.LESSER) 和上游源文件声明。
-- FreeType 项目内副本使用 [FreeType License](lib/FreeType/upstream/docs/FTL.TXT)。
+| 项目 | 用途与本地改动 | 许可 |
+| --- | --- | --- |
+| [FastEPD](https://github.com/bitbank2/FastEPD) | 电子纸显示驱动，适配 Terminator 主板、屏幕和刷新波形 | [Apache-2.0](lib/FastEPD-1.5.2/LICENSE) · [随库字体](lib/FastEPD-1.5.2/Fonts/LICENSE.txt) |
+| [Arduino-ESP32](https://github.com/espressif/arduino-esp32) | 固件框架，项目内的 [WebServer](lib/WebServer/README.reader.md) 改用分块读取 HTTP 请求体 | WebServer 采用 [LGPL-2.1-or-later](lib/WebServer/COPYING.LESSER) |
+| [JPEGDEC](https://github.com/bitbank2/JPEGDEC) | JPEG 解码，修复了[渐进式灰度图解码问题](lib/JPEGDEC/LOCAL_PATCHES.md) | [Apache-2.0](lib/JPEGDEC/LICENSE) |
+| [PNGdec](https://github.com/bitbank2/PNGdec) | PNG 解码，调整了大尺寸图片的行缓冲上限 | Apache-2.0 |
+| [FreeType](https://freetype.org/) | 矢量字体渲染，按嵌入式环境[裁剪模块](lib/FreeType/README.reader.md) | [FreeType License](lib/FreeType/upstream/docs/FTL.TXT) |
+| [QRCode](https://github.com/ricmoo/QRCode) | 生成设备绑定二维码 | MIT |
+| [PCF8563 Library](https://github.com/lewisxhe/PCF8563_Library) | 实时时钟和定时唤醒 | MIT |
+
+EPUB 的 [ZIP 解压](src/epub_zip.cpp) 使用 ESP32-S3 ROM 提供的 miniz 接口。硬件设计来源及其许可见 [EPDiy Hardware](https://github.com/vroland/epdiy-hardware#licensing)。

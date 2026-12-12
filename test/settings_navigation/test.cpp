@@ -3,10 +3,13 @@
 #include <cstdio>
 #include <initializer_list>
 #include "local_network.h"
+#include "boot_cover.h"
 #include "views.inc"
 View g_view=VIEW_ROOT;
 std::size_t g_daily_detail_index=0;
 bool g_cover_alarm=false;
+CoverPurpose g_cover_preview=CoverPurpose::Alarm;
+int g_cover_preview_parent_row=4;
 bool g_direct_section=false, radio=false, offline=false;
 bool settings_open=true, cloud_busy=false;
 constexpr int APP_MODE_SET=1;
@@ -51,15 +54,19 @@ int main(){
     g_view=VIEW_SCHEDULE;assert(!app_settings_back()&&g_view==VIEW_TIMING);
     assert(!app_settings_back()&&g_view==VIEW_SYSTEM&&selected==3);
     assert(!app_settings_back()&&g_view==VIEW_NETWORK&&selected==6);
+    g_view=VIEW_DEBUG_GRAYSCALE;
+    assert(!app_settings_back()&&g_view==VIEW_DEBUG&&selected==1);
+    g_view=VIEW_DEBUG_THIN_LINES;
+    assert(!app_settings_back()&&g_view==VIEW_DEBUG&&selected==3);
     assert(!app_settings_back()&&g_view==VIEW_ROOT&&selected==4);
     g_view=VIEW_CARD_RESET;assert(!app_settings_back()&&g_view==VIEW_STORAGE);
-    assert(!app_settings_back()&&g_view==VIEW_READER&&selected==5);
+    assert(!app_settings_back()&&g_view==VIEW_READER&&selected==7);
     assert(!app_settings_back()&&g_view==VIEW_ROOT&&selected==1);
     g_direct_section=true;
     g_view=VIEW_READING_DETAIL;g_daily_detail_index=6;
     assert(!app_settings_back()&&g_view==VIEW_READING_STATS&&selected==8);
     assert(!app_settings_back()&&g_view==VIEW_PRIVACY&&selected==1);
-    assert(!app_settings_back()&&g_view==VIEW_READER&&selected==4);
+    assert(!app_settings_back()&&g_view==VIEW_READER&&selected==6);
     assert(app_settings_back());
     g_direct_section=false;
     g_view=VIEW_SYNC;assert(!app_settings_back()&&g_view==VIEW_NETWORK&&selected==3);
