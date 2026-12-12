@@ -8,7 +8,7 @@
 矢量字体也缺字时显示缺字符号。实际生僻字覆盖取决于 SD 卡上的字体。
 
 默认 SD 点阵保留主字体汉字、通用规范字、项目补充字符和常用繁体。
-`systb.otf` 补齐的低频全角汉字及补充平面字符由矢量按需绘制。BMP 内的
+`zh2.otf` 补齐的低频全角汉字及补充平面字符由矢量按需绘制。BMP 内的
 全角标点、假名等仍可由点阵提供。SD 点阵的 FDX v4 用 Unicode 分页位图定位字形，
 按每 32 字的起始偏移读取位图。宽度和前进宽度默认等于字号，水平偏移默认是 0，
 仅例外字形记录这三个字段。固件也能读取历史 v2/v3 点阵索引。
@@ -40,16 +40,16 @@ EPUB 显式的大字号按正文基准缩放，最高 240px；分页测量与绘
 
 | 选择 | SD 路径 | 来源 |
 |---|---|---|
-| `VECTORFONT_CHINESE_1` | `/font/fzyx.otf` | 当前转换脚本的中文主字体 |
-| `VECTORFONT_CHINESE_2` | `/font/systb.otf` | 当前转换脚本的中文后备字体 |
-| `VECTORFONT_ENGLISH` | `/font/zilla-slab.light.ttf` | 当前转换脚本的英文字体 |
+| `VECTORFONT_CHINESE_1` | `/font/zh1.otf` | 当前转换脚本的中文主字体 |
+| `VECTORFONT_CHINESE_2` | `/font/zh2.otf` | 当前转换脚本的中文后备字体 |
+| `VECTORFONT_ENGLISH` | `/font/eng1.ttf` | 当前转换脚本的英文字体 |
 
 默认 VFS 目录为 `/sdcard/font`，只在实际测量或绘制时打开字体。可用
 `vectorfont_set_directory()` 指定其他 VFS 目录。
 
 执行 `python tool/prepare_vector_fonts.py` 会将这三个已有源文件复制到
 `tool/SD_MIN/font/`，供复制到 SD 卡。该步骤只复制 OTF/TTF，不转换为位图。
-英文数字使用 Zilla Slab 自带字形；原点阵转换脚本为数字单独指定的 `cour.ttf`
+英文数字使用 `eng1.ttf` 自带字形；原点阵转换脚本为数字单独指定的 `eng2.ttf`
 不参与这三个字体的运行时选择。
 
 ## 调用
@@ -102,7 +102,7 @@ surface 内。回调不应再次调用该字体模块。所有接口由同一主
   最多 64 KiB。另保留 128 项查字结果，减少重复打开字体和试查缺字。
 - 最多打开一个字体文件、保留一个字体对象；字体切换可能较慢，适合低频绘制。
 - 使用 4 KiB 读取缓存；FreeType 仍会按字体需要保留部分字体表和子程序。
-- 在主机实测中，`systb.otf` 的同一个“钟”字在 40px 和 600px 时的
+- 在主机实测中，`zh2.otf` 的同一个“钟”字在 40px 和 600px 时的
   FreeType 活跃堆分配均约 1 MB。该值不包含分配头、stdio、固定读取缓存、
   栈和现有显示缓冲；设备上的具体占用和耗时需要实测。
 - ESP32 的矢量字体动态分配全部使用 PSRAM，FreeType 和两套字形缓存共用

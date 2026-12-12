@@ -1,4 +1,4 @@
-"""Render synthetic font styles using production C++ and shipped font bitmaps."""
+"""Render synthetic font styles using production C++ and locally generated font bitmaps."""
 from pathlib import Path
 import re
 import subprocess
@@ -74,7 +74,7 @@ subprocess.run(['g++','-std=c++11','-O2','-I'+str(ROOT/'src'),'-I'+str(ROOT/'too
 pgm=OUT/'comparison.pgm'
 subprocess.run([str(exe),str(pgm)],cwd=ROOT,check=True)
 im=Image.open(pgm).convert('RGB'); draw=ImageDraw.Draw(im)
-font=ImageFont.truetype('C:/Windows/Fonts/msyh.ttc',22)
+font=ImageFont.truetype(str(ROOT / 'tool/zh1.otf'),22)
 for size,top in [(60,0),(80,510)]:
     draw.text((30,top+8),f'{size}px | 4bpp 原始灰度 | 右倾 12° | 加粗 +{(size+15)//30}px',font=font,fill='#333333')
     for style,label in enumerate(['普通','粗体','斜体','粗斜体']):

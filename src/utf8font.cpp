@@ -1424,7 +1424,7 @@ FooterGlyphMetrics footer_glyph_metrics(uint32_t cp) {
 
 int footer_glyph_y(int y, int line_height) {
     const int em = utf8font_font_height(g_active_font);
-    // The SD and Flash glyphs are both generated against the fzyx baseline.
+    // The SD and Flash glyphs are both generated against the zh1 baseline.
     return y + max(0, (line_height * 85 + 99) / 100 - (em * 85 + 99) / 100);
 }
 }

@@ -4,7 +4,9 @@
 
 Terminator Reader is ESP32-S3 firmware for the 晨昏线 e-paper reader. It reads EPUB and TXT books, displays JPEG and PNG images, and supports bookmarks, Wi-Fi transfers, custom covers and alarms.
 
-**The device interface is currently available in Chinese only.** The reading engine lays out Chinese, English and other space-delimited alphabetic languages on the same page. It allows breaks between Chinese characters and keeps words together where possible. Character coverage depends on the fonts you supply. The fonts needed to run the reader are not bundled.
+**The device interface is currently available in Chinese only.** The reading engine lays out Chinese, English and other space-delimited alphabetic languages on the same page. It allows breaks between Chinese characters and keeps words together where possible. Character coverage depends on the fonts you supply.
+
+**Supply your own TTF/OTF fonts.** Font licenses may restrict redistribution, so the repository and release packages omit these fonts.
 
 [Font setup](#font-setup) · [Books and images](#books-and-images) · [Wi-Fi transfers](#wi-fi-transfers) · [Licenses and credits](#licenses-and-credits)
 
@@ -25,14 +27,14 @@ The reader uses two sets of assets. The microSD card holds bitmap fonts and outl
 
 ### 1. Supply the source fonts
 
-Install Python 3, PlatformIO and Inkscape. Place copies of fonts you have permission to use in `tool/` under the exact names below. These filenames are used by the default conversion scripts and firmware. Choose compatible standalone, static OTF or TTF fonts.
+Install Python 3, PlatformIO and Inkscape. Choose standalone, static fonts you have permission to use. Copy them into `tool/` and rename the copies as shown below. The names indicate each font’s role. Use the scripts from the same revision as the firmware so the filenames on the card match what the device expects.
 
 | File on your computer | Role |
 | --- | --- |
-| `tool/fzyx.otf` | Primary Chinese font and baseline reference for mixed text |
-| `tool/systb.otf` | Chinese fallback with broad Han character coverage |
-| `tool/zilla-slab.light.ttf` | English and extended Latin characters |
-| `tool/cour.ttf` | Digits, additional letters and symbol fallback during conversion only |
+| `tool/zh1.otf` | Primary Chinese font and baseline reference for mixed text |
+| `tool/zh2.otf` | Chinese fallback with broad Han character coverage |
+| `tool/eng1.ttf` | English and extended Latin characters |
+| `tool/eng2.ttf` | Digits, additional letters and symbol fallback during conversion only |
 
 ### 2. Build and copy the card fonts
 

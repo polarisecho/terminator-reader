@@ -21,7 +21,7 @@ constexpr size_t kReadCacheSize = 4096;
 constexpr size_t kAllocationLimit = 2 * 1024 * 1024;
 constexpr size_t kOutlineLimit = 32 * 1024;
 constexpr int kMaxReaderEm = 128;
-const char* const kFiles[] = {"fzyx.otf", "systb.otf", "zilla-slab.light.ttf"};
+const char* const kFiles[] = {"zh1.otf", "zh2.otf", "eng1.ttf"};
 char g_directory[192] = "/sdcard/font";
 FT_Library g_library = nullptr;
 FT_Face g_face = nullptr;
@@ -488,7 +488,7 @@ const uint8_t* vectorfont_reader_glyph(uint32_t cp, int em) {
     surface.context = victim;
     surface.width = surface.height = em;
     surface.span = cell_span;
-    // The converter aligns the bitmap sources to fzyx (ascender 850/1000 em).
+    // The fallback uses a fixed 85% baseline. The actual zh1 metrics may vary.
     const int baseline = (em * 85 + 99) / 100;
     FT_BBox box;
     FT_Outline_Get_CBox(&outline, &box);

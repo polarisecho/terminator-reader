@@ -6,7 +6,9 @@ import unicodedata
 from PIL import Image, ImageFont, ImageDraw
 
 TOOL_DIR = os.path.dirname(os.path.abspath(__file__))
-BASELINE_FONT = os.path.join(TOOL_DIR, "fzyx.otf")
+CHINESE_FONT = "zh1.otf"
+CHINESE_FALLBACK = "zh2.otf"
+BASELINE_FONT = os.path.join(TOOL_DIR, CHINESE_FONT)
 DEFAULT_OUT_DIR = os.path.join(TOOL_DIR, "SD_MIN", "font")
 DEFAULT_ASCII_DIR = os.path.join(TOOL_DIR, "..", "tmp", "ascii-fonts")
 DEFAULT_COMBINED_NAME = "default_font_80"
@@ -14,13 +16,13 @@ DEFAULT_FONT_SIZES = (40, 60, 72, 80, 100)
 FLASH_SOURCE_SIZES = (40, 60, 80, 100, 120)
 GENERAL_STANDARD_CHINESE = os.path.join(TOOL_DIR, "general_standard_chinese_bmp.txt")
 READER_EXTRA_SYMBOLS = os.path.join(TOOL_DIR, "reader_extra_symbols.txt")
-LATIN_FONT = "zilla-slab.light.ttf"
-LATIN_FALLBACK = "cour.ttf"
+LATIN_FONT = "eng1.ttf"
+LATIN_FALLBACK = "eng2.ttf"
 FONT_INDEX_VERSION = 0x0300
 PAGED_INDEX_VERSION = 0x0400
 GLYPH_GROUP_SIZE = 32
 
-# Also keep common traditional forms when they are supplied by systb.
+# Also keep common traditional forms when they are supplied by zh2.
 COMMON_TRADITIONAL = frozenset(map(ord,
     "臺灣裏裡爲衆眾說讀寫學國體書車馬門風長萬與為廳廠廣關開時對頭會"
     "畫話點網檔線頁圖片標題號數種總實際從讓應當這個們來過還進連邊選擇"
@@ -39,8 +41,8 @@ FONT_JOBS = [
 	{
 		"name": "default_font_80",
 		"ranges": "30-39",
-		"font": "cour.ttf",
-		"fallback": "cour.ttf",
+		"font": LATIN_FALLBACK,
+		"fallback": LATIN_FALLBACK,
 		"height": 80,
 	},
 	{
@@ -60,8 +62,8 @@ FONT_JOBS = [
 	{
 		"name": "default_font_50",
 		"ranges": "0370-04FF",
-		"font": "cour.ttf",
-		"fallback": "cour.ttf",
+		"font": LATIN_FALLBACK,
+		"fallback": LATIN_FALLBACK,
 		"height": 80,
 	},
 	{
@@ -91,8 +93,8 @@ FONT_JOBS = [
 		"name": "default_font_50",
 		# Complete the same symbol categories from the Chinese font pair.
 		"unicode_category_prefixes": "PSN",
-		"font": "fzyx.otf",
-		"fallback": "systb.otf",
+		"font": CHINESE_FONT,
+		"fallback": CHINESE_FALLBACK,
 		"height": 80,
 	},
 
@@ -100,52 +102,52 @@ FONT_JOBS = [
 	{
 		"name": "default_font_50",
 		"ranges": "3000-303F",
-		"font": "fzyx.otf",
-		"fallback": "systb.otf",
+		"font": CHINESE_FONT,
+		"fallback": CHINESE_FALLBACK,
 		"height": 80,
 	},
 	{
 		"name": "default_font_50",
 		"codepoints_file": GENERAL_STANDARD_CHINESE,
-		"font": "fzyx.otf",
-		"fallback": "systb.otf",
+		"font": CHINESE_FONT,
+		"fallback": CHINESE_FALLBACK,
 		"height": 80,
 	},
 	{
 		"name": "default_font_50",
-		# Fill the complete original CJK Unified Ideographs block. fzyx keeps
+		# Fill the complete original CJK Unified Ideographs block. zh1 keeps
 		# its established glyphs; Source Han Serif supplies uncommon entries.
 		"ranges": "4E00-9FFF",
-		"font": "fzyx.otf",
-		"fallback": "systb.otf",
+		"font": CHINESE_FONT,
+		"fallback": CHINESE_FALLBACK,
 		"height": 80,
 	},
 	{
 		"name": "default_font_50",
 		"ranges": "0300-036F,2150-215F",
-		"font": "cour.ttf",
-		"fallback": "cour.ttf",
+		"font": LATIN_FALLBACK,
+		"fallback": LATIN_FALLBACK,
 		"height": 80,
 	},
 	{
 		"name": "default_font_50",
 		"ranges": "3040-309F,30A0-30FF",
-		"font": "fzyx.otf",
-		"fallback": "systb.otf",
+		"font": CHINESE_FONT,
+		"fallback": CHINESE_FALLBACK,
 		"height": 80,
 	},
 	{
 		"name": "default_font_50",
 		"codepoints_file": READER_EXTRA_SYMBOLS,
-		"font": "fzyx.otf",
-		"fallback": "systb.otf",
+		"font": CHINESE_FONT,
+		"fallback": CHINESE_FALLBACK,
 		"height": 80,
 	},
 	{
 		"name": "default_font_50",
 		"ranges": "FF00-FFEF",
-		"font": "fzyx.otf",
-		"fallback": "systb.otf",
+		"font": CHINESE_FONT,
+		"fallback": CHINESE_FALLBACK,
 		"height": 80,
 	},
 
@@ -629,7 +631,7 @@ def build_jobs_combined(jobs, out_dir: str, auto_split: bool, dump_ranges: bool,
 	for cp in sorted(glyph_sources):
 		font, fallback_font = glyph_sources[cp]
 		if (paged and is_bmp_han(cp) and cp not in keep_han and
-				fallback_font and os.path.basename(fallback_font.path) == "systb.otf" and
+				fallback_font and os.path.basename(fallback_font.path) == CHINESE_FALLBACK and
 				not font_has_codepoint(font, cp) and measure_advance(font, fallback_font, cp) == height):
 			continue
 		gw, ox, oy, adv, data = render_glyph(font, fallback_font, cp, height)
@@ -672,7 +674,7 @@ def build_jobs_combined(jobs, out_dir: str, auto_split: bool, dump_ranges: bool,
 
 
 def build_flash_ascii(height, out_dir):
-	jobs = make_font_jobs(height)[:2]  # Courier digits followed by the Latin font pair.
+	jobs = make_font_jobs(height)[:2]  # eng2 digits followed by the Latin font pair.
 	for job in jobs:
 		job["name"] = f"ascii{height}"
 	jobs[1]["ranges"] = "20-7E"
@@ -695,6 +697,12 @@ def main():
 	args = parser.parse_args()
 
 	if args.ascii_only or args.use_jobs or not (args.font and args.name and args.ranges and args.height):
+		required = (CHINESE_FONT, LATIN_FONT, LATIN_FALLBACK)
+		if not args.ascii_only:
+			required += (CHINESE_FALLBACK,)
+		missing = [name for name in required if not os.path.isfile(os.path.join(TOOL_DIR, name))]
+		if missing:
+			parser.error("Supply your own TTF/OTF files in tool/ (see README). Missing: " + ", ".join(missing))
 		os.makedirs(args.ascii_out, exist_ok=True)
 		for height in FLASH_SOURCE_SIZES:
 			build_flash_ascii(height, args.ascii_out)

@@ -7,9 +7,9 @@ class FASTEPD;
 
 // Original outline files in /font on the SD card (VFS: /sdcard/font).
 enum VectorFont : uint8_t {
-    VECTORFONT_CHINESE_1 = 0, // fzyx.otf
-    VECTORFONT_CHINESE_2 = 1, // systb.otf
-    VECTORFONT_ENGLISH = 2,   // zilla-slab.light.ttf
+    VECTORFONT_CHINESE_1 = 0, // zh1.otf
+    VECTORFONT_CHINESE_2 = 1, // zh2.otf
+    VECTORFONT_ENGLISH = 2,   // eng1.ttf
     VECTORFONT_AUTO = 3,      // Latin first for Latin text; Chinese 1 -> 2 otherwise
 };
 

@@ -43,8 +43,8 @@
 *.sldasm
 *.slddrw
 
-# 字体原件和点阵产物，FastEPD 上游字体除外
-*.[ot]t[fc]
+# 全仓库忽略 TTF/OTF 及字体集合。其他格式保留 FastEPD 随库资源。
+*.[oOtT][tT][fFcC]
 *.woff
 *.woff2
 *.fnt
@@ -56,7 +56,6 @@
 *.pfa
 *.pfb
 *.afm
-!/lib/FastEPD-*/**/*.[ot]t[fc]
 !/lib/FastEPD-*/**/*.woff
 !/lib/FastEPD-*/**/*.woff2
 !/lib/FastEPD-*/**/*.fnt

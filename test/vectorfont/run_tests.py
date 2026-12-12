@@ -82,8 +82,8 @@ with tempfile.TemporaryDirectory(prefix='vectorfont-') as folder:
                     str(HERE / 'test.cpp'), *objects, '-o', str(exe)], check=True)
     failures = temp / 'font-failures'
     failures.mkdir()
-    (failures / 'fzyx.otf').write_bytes(b'This is not an OTF file.\n')
-    shutil.copy2(ROOT / 'tool/systb.otf', failures / 'systb.otf')
+    (failures / 'zh1.otf').write_bytes(b'This is not an OTF file.\n')
+    shutil.copy2(ROOT / 'tool/zh2.otf', failures / 'zh2.otf')
     subprocess.run([str(exe), str(ROOT / 'tool'), str(OUT), str(failures)], check=True, timeout=90)
 
 png_from_pgm(OUT / 'preview.pgm', OUT / 'preview.png')

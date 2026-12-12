@@ -4,7 +4,7 @@ from pathlib import Path
 import shutil
 
 TOOL = Path(__file__).resolve().parent
-FONT_FILES = ('fzyx.otf', 'systb.otf', 'zilla-slab.light.ttf')
+FONT_FILES = ('zh1.otf', 'zh2.otf', 'eng1.ttf')
 
 
 def main():
